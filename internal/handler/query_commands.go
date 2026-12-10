@@ -13,10 +13,10 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/bsontype"
@@ -419,18 +419,72 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	responseBytes, err := bson.Marshal(bson.M{"results": results})
-	if err != nil {
-		slog.Error("Error marshalling query results",
-			"user", h.AuthenticatedUser,
-			"collection", collectionName,
-			"error", err,
-		)
-		h.writeResponse(conn, protocol.StatusError, "Failed to marshal query results", nil)
-		return
+	var responseBytes []byte
+	if rawDocs, isRaw := results.([]bson.Raw); isRaw {
+		responseBytes = marshalRawResultsEnvelope(rawDocs)
+	} else {
+		var mErr error
+		responseBytes, mErr = bson.Marshal(bson.M{"results": results})
+		if mErr != nil {
+			slog.Error("Error marshalling query results",
+				"user", h.AuthenticatedUser,
+				"collection", collectionName,
+				"error", mErr,
+			)
+			h.writeResponse(conn, protocol.StatusError, "Failed to marshal query results", nil)
+			return
+		}
 	}
 
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Query executed on collection '%s'", collectionName), responseBytes)
+}
+
+// marshalRawResultsEnvelope ensambla directamente el documento BSON {"results": [doc0, doc1, ...]}
+// a partir de []bson.Raw ya validados en disco, eliminando el ciclo bson.Unmarshal -> bson.M -> bson.Marshal.
+func marshalRawResultsEnvelope(rawDocs []bson.Raw) []byte {
+	var idxBuf [20]byte
+	arrayBodyLen := 0
+	validCount := 0
+	for _, doc := range rawDocs {
+		if len(doc) < 5 {
+			continue
+		}
+		idxBytes := strconv.AppendInt(idxBuf[:0], int64(validCount), 10)
+		// 1 (bsontype.EmbeddedDocument) + len(idx) + 1 (0x00) + len(doc)
+		arrayBodyLen += 1 + len(idxBytes) + 1 + len(doc)
+		validCount++
+	}
+	arrayLen := 4 + arrayBodyLen + 1
+	// 4 (doc len) + 1 (0x04 Array) + len("results") + 1 (0x00) + arrayLen + 1 (0x00)
+	totalLen := 4 + 1 + 7 + 1 + arrayLen + 1
+
+	buf := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(totalLen))
+	buf[4] = byte(bsontype.Array)
+	copy(buf[5:12], "results")
+	buf[12] = 0x00
+	binary.LittleEndian.PutUint32(buf[13:17], uint32(arrayLen))
+
+	pos := 17
+	idx := 0
+	for _, doc := range rawDocs {
+		if len(doc) < 5 {
+			continue
+		}
+		buf[pos] = byte(bsontype.EmbeddedDocument)
+		pos++
+		idxBytes := strconv.AppendInt(idxBuf[:0], int64(idx), 10)
+		copy(buf[pos:], idxBytes)
+		pos += len(idxBytes)
+		buf[pos] = 0x00
+		pos++
+		copy(buf[pos:], doc)
+		pos += len(doc)
+		idx++
+	}
+	buf[pos] = 0x00   // fin del array "results"
+	buf[pos+1] = 0x00 // fin del documento envolvente
+	return buf
 }
 
 func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
@@ -569,6 +623,10 @@ func applyAggregatedPostProcessing(rows []bson.M, query *Query) []bson.M {
 
 func (h *ConnectionHandler) processCollectionQuery(collectionName string, query *Query) (any, error) {
 	colStore := h.CollectionManager.GetCollection(collectionName)
+	return h.processCollectionQueryWithStore(collectionName, colStore, query)
+}
+
+func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName string, colStore store.DataStore, query *Query) (any, error) {
 
 	if query.Explain {
 		return h.explainQuery(collectionName, colStore, query)
@@ -636,15 +694,25 @@ func (h *ConnectionHandler) processCollectionQuery(collectionName string, query 
 	var paginatedRaw []bson.Raw
 	usedFastPath := false
 
-	// 4. OPTIMIZACIÓN DE PAGINACIÓN PROFUNDA: B-TREE ORDER SCAN FAST PATH (P2-02)
+	// Permite reutilizar llaves ya obtenidas en el sondeo rápido (1 solo escaneo de índice en igualdad / LIKE prefijo).
+	var precomputedKeys []string
+	var hasPrecomputedKeys bool
+	var precomputedRemaining map[string]any
+
+	// 4. OPTIMIZACIÓN DE PAGINACIÓN PROFUNDA: B-TREE ORDER SCAN FAST PATH + INDEX-ONLY OFFSET SKIPPING (P2-02)
 	if len(query.OrderBy) == 1 && !isAggregationOrCount {
 		orderField := query.OrderBy[0].Field
 		isDesc := strings.EqualFold(query.OrderBy[0].Direction, globalconst.SortDesc)
 
 		if colStore.HasIndex(orderField) {
-			filterCost := h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
+			orderBounds, residualFilter := extractOrderFieldBounds(query.Filter, orderField)
 
-			if filterCost > 5000 || filterCost == maxInt || len(query.Filter) == 0 {
+			if orderBounds.empty {
+				paginatedRaw = []bson.Raw{}
+				usedFastPath = true
+			} else if len(residualFilter) == 0 {
+				// El filtro (vacío o 100% acotado sobre orderField) se satisface íntegramente con el índice:
+				// saltar OFFSET directamente en el K-Way Merge sin leer ni descomprimir documentos del bucket principal.
 				limit := -1
 				if query.Limit != nil {
 					limit = *query.Limit
@@ -654,38 +722,166 @@ func (h *ConnectionHandler) processCollectionQuery(collectionName string, query 
 					usedFastPath = true
 				} else {
 					offset := query.Offset
+					seenKeys := make(map[string]struct{}, safePreallocCap(offset+max(limit, 0)))
+					var targetKeys []string
+					if limit > 0 {
+						targetKeys = make([]string, 0, safePreallocCap(limit))
+					}
 					matchCount := 0
-					seenKeys := make(map[string]struct{})
-					compiledEvaluator := h.compileFilter(query.Filter)
-					hasFilter := len(query.Filter) > 0
+					stoppedEarly := false
 
-					if streamOk := colStore.StreamByIndex(orderField, isDesc, func(key string) bool {
+					streamFn := func(cb func(string) bool) bool {
+						if orderBounds.hasBounds {
+							return colStore.StreamByIndexRange(orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
+						}
+						return colStore.StreamByIndex(orderField, isDesc, cb)
+					}
+
+					if streamOk := streamFn(func(key string) bool {
 						if _, seen := seenKeys[key]; seen {
 							return true
 						}
 						seenKeys[key] = struct{}{}
-
-						vBytes, found := colStore.Get(key)
-						if !found {
-							return true
-						}
-						rawDoc := bson.Raw(vBytes)
-						if hasFilter && !compiledEvaluator(rawDoc) {
-							return true
-						}
-
 						matchCount++
 						if matchCount > offset {
-							paginatedRaw = append(paginatedRaw, rawDoc)
-							if limit != -1 && len(paginatedRaw) >= limit {
+							targetKeys = append(targetKeys, key)
+							if limit != -1 && len(targetKeys) >= limit {
+								stoppedEarly = true
 								return false
 							}
 						}
 						return true
 					}); streamOk {
-						// Como todos los documentos (incluidos campos Null) están en el índice,
-						// el recorrido completo es exacto incluso cuando len(paginatedRaw) < limit (elimina doble escaneo P2-02).
+						if len(targetKeys) > 0 {
+							fetchedDocs := colStore.GetMany(targetKeys)
+							paginatedRaw = make([]bson.Raw, 0, len(targetKeys))
+							for _, k := range targetKeys {
+								if vBytes, found := fetchedDocs[k]; found {
+									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
+								}
+							}
+						} else {
+							paginatedRaw = []bson.Raw{}
+						}
+
+						// Si una eliminación concurrente borró alguna llave entre el índice y GetMany,
+						// ejecutar respaldo con verificación viva para garantizar exactitud de LIMIT/OFFSET.
+						if stoppedEarly && limit != -1 && len(paginatedRaw) < limit {
+							paginatedRaw = make([]bson.Raw, 0, safePreallocCap(limit))
+							seenFallback := make(map[string]struct{}, safePreallocCap(offset+limit))
+							liveCount := 0
+							streamFn(func(key string) bool {
+								if _, seen := seenFallback[key]; seen {
+									return true
+								}
+								seenFallback[key] = struct{}{}
+								vBytes, found := colStore.Get(key)
+								if !found {
+									return true
+								}
+								liveCount++
+								if liveCount > offset {
+									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
+									if len(paginatedRaw) >= limit {
+										return false
+									}
+								}
+								return true
+							})
+						}
 						usedFastPath = true
+					}
+				}
+			} else {
+				// El filtro tiene predicados residuales fuera de orderField.
+				// Sondeo de 1 sola pasada para filtros simples indexados (=, IS_NULL, LIKE prefijo):
+				// si caben en <= 5000 llaves, evitamos el doble escaneo IndexCount + Lookup.
+				useOrderScan := false
+				if keys, rem, handled, truncated := h.trySinglePassCappedLookup(colStore, query.Filter, 5000); handled {
+					if truncated {
+						useOrderScan = true
+					} else {
+						precomputedKeys = keys
+						precomputedRemaining = rem
+						hasPrecomputedKeys = true
+					}
+				} else {
+					filterCost := h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
+					if filterCost > 5000 || filterCost == maxInt {
+						useOrderScan = true
+					}
+				}
+
+				if useOrderScan {
+					limit := -1
+					if query.Limit != nil {
+						limit = *query.Limit
+					}
+					if limit == 0 {
+						paginatedRaw = []bson.Raw{}
+						usedFastPath = true
+					} else {
+						offset := query.Offset
+						matchCount := 0
+						seenKeys := make(map[string]struct{})
+						compiledEvaluator := h.compileFilter(residualFilter)
+
+						// Lectura por micro-lotes (GetMany) para amortizar transacciones bbolt.View.
+						const fetchChunkSize = 128
+						pendingKeys := make([]string, 0, fetchChunkSize)
+						done := false
+
+						flushPending := func() bool {
+							if len(pendingKeys) == 0 {
+								return true
+							}
+							fetched := colStore.GetMany(pendingKeys)
+							for _, k := range pendingKeys {
+								vBytes, found := fetched[k]
+								if !found {
+									continue
+								}
+								rawDoc := bson.Raw(vBytes)
+								if !compiledEvaluator(rawDoc) {
+									continue
+								}
+								matchCount++
+								if matchCount > offset {
+									paginatedRaw = append(paginatedRaw, rawDoc)
+									if limit != -1 && len(paginatedRaw) >= limit {
+										done = true
+										pendingKeys = pendingKeys[:0]
+										return false
+									}
+								}
+							}
+							pendingKeys = pendingKeys[:0]
+							return true
+						}
+
+						streamFn := func(cb func(string) bool) bool {
+							if orderBounds.hasBounds {
+								return colStore.StreamByIndexRange(orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
+							}
+							return colStore.StreamByIndex(orderField, isDesc, cb)
+						}
+
+						if streamOk := streamFn(func(key string) bool {
+							if _, seen := seenKeys[key]; seen {
+								return true
+							}
+							seenKeys[key] = struct{}{}
+							pendingKeys = append(pendingKeys, key)
+							if len(pendingKeys) >= fetchChunkSize {
+								return flushPending()
+							}
+							return true
+						}); streamOk {
+							if !done {
+								flushPending()
+							}
+							usedFastPath = true
+						}
 					}
 				}
 			}
@@ -699,13 +895,19 @@ func (h *ConnectionHandler) processCollectionQuery(collectionName string, query 
 		var usedIndex bool
 		var remainingFilter map[string]any
 
-		_, hasOr := query.Filter[globalconst.OpOr]
-
-		if canShortCircuit && hasOr {
-			usedIndex = false
-			remainingFilter = query.Filter
+		if hasPrecomputedKeys {
+			candidateKeys = precomputedKeys
+			usedIndex = true
+			remainingFilter = precomputedRemaining
 		} else {
-			candidateKeys, usedIndex, remainingFilter = h.findCandidateKeysFromFilter(colStore, query.Filter, cardCache)
+			_, hasOr := query.Filter[globalconst.OpOr]
+
+			if canShortCircuit && hasOr {
+				usedIndex = false
+				remainingFilter = query.Filter
+			} else {
+				candidateKeys, usedIndex, remainingFilter = h.findCandidateKeysFromFilter(colStore, query.Filter, cardCache)
+			}
 		}
 
 		compiledEvaluator := h.compileFilter(remainingFilter)
@@ -721,60 +923,46 @@ func (h *ConnectionHandler) processCollectionQuery(collectionName string, query 
 			}
 			candidateKeys = dedupedKeys
 			numKeys := len(candidateKeys)
+			needFilter := len(remainingFilter) > 0
 
-			if numKeys > 1000 && !canShortCircuit {
-				const numWorkers = 4
-				chunkSize := (numKeys + numWorkers - 1) / numWorkers
-				var wg sync.WaitGroup
-				var mu sync.Mutex
+			if numKeys == 0 {
+				finalRawResults = []bson.Raw{}
+			} else if !canShortCircuit {
+				// Lectura agrupada por shard vía GetMany (máx. 1 bbolt.View por shard en vez de N transacciones).
+				const batchChunk = 512
+				initCap := safePreallocCap(numKeys)
+				finalRawResults = make([]bson.Raw, 0, initCap)
 
-				finalRawResults = make([]bson.Raw, 0, safePreallocCap(numKeys/2))
-
-				for i := 0; i < numWorkers; i++ {
-					start := i * chunkSize
-					if start >= numKeys {
-						break
-					}
-					end := min(start+chunkSize, numKeys)
-
-					wg.Add(1)
-					go func(keysChunk []string) {
-						defer wg.Done()
-						localResults := make([]bson.Raw, 0, safePreallocCap(len(keysChunk)/2))
-						needFilter := len(remainingFilter) > 0
-
-						for _, k := range keysChunk {
-							if vBytes, found := colStore.Get(k); found {
-								rawDoc := bson.Raw(vBytes)
-								if !needFilter || compiledEvaluator(rawDoc) {
-									localResults = append(localResults, rawDoc)
-								}
+				for start := 0; start < numKeys; start += batchChunk {
+					end := min(start+batchChunk, numKeys)
+					chunk := candidateKeys[start:end]
+					fetched := colStore.GetMany(chunk)
+					for _, k := range chunk {
+						if vBytes, found := fetched[k]; found {
+							rawDoc := bson.Raw(vBytes)
+							if !needFilter || compiledEvaluator(rawDoc) {
+								finalRawResults = append(finalRawResults, rawDoc)
 							}
 						}
-
-						if len(localResults) > 0 {
-							mu.Lock()
-							finalRawResults = append(finalRawResults, localResults...)
-							mu.Unlock()
-						}
-					}(candidateKeys[start:end])
+					}
 				}
-				wg.Wait()
 			} else {
-				initCap := 256
-				if canShortCircuit {
-					initCap = safePreallocCap(limitTarget)
-				}
+				initCap := safePreallocCap(limitTarget)
 				finalRawResults = make([]bson.Raw, 0, initCap)
-				needFilter := len(remainingFilter) > 0
+				const batchChunk = 128
 
-				for _, k := range candidateKeys {
-					if vBytes, found := colStore.Get(k); found {
-						rawDoc := bson.Raw(vBytes)
-						if !needFilter || compiledEvaluator(rawDoc) {
-							finalRawResults = append(finalRawResults, rawDoc)
-							if canShortCircuit && len(finalRawResults) >= limitTarget {
-								break
+				for start := 0; start < numKeys && len(finalRawResults) < limitTarget; start += batchChunk {
+					end := min(start+batchChunk, numKeys)
+					chunk := candidateKeys[start:end]
+					fetched := colStore.GetMany(chunk)
+					for _, k := range chunk {
+						if vBytes, found := fetched[k]; found {
+							rawDoc := bson.Raw(vBytes)
+							if !needFilter || compiledEvaluator(rawDoc) {
+								finalRawResults = append(finalRawResults, rawDoc)
+								if len(finalRawResults) >= limitTarget {
+									break
+								}
 							}
 						}
 					}
@@ -898,6 +1086,14 @@ func (h *ConnectionHandler) processCollectionQuery(collectionName string, query 
 		if query.Limit != nil && *query.Limit >= 0 && *query.Limit < len(paginatedRaw) {
 			paginatedRaw = paginatedRaw[:*query.Limit]
 		}
+	}
+
+	// --- ZERO-COPY RAW BSON FAST PATH (sin Lookups ni Projection) ---
+	if len(query.Lookups) == 0 && len(query.Projection) == 0 {
+		if paginatedRaw == nil {
+			return []bson.Raw{}, nil
+		}
+		return paginatedRaw, nil
 	}
 
 	// --- LATE UNMARSHAL ---
@@ -1173,67 +1369,427 @@ func (h *ConnectionHandler) executeLookups(finalDocs []bson.M, lookups []LookupC
 }
 
 // =========================================================
-// QUERY OPTIMIZER & LIKE CASE-FOLDING INDEX RANGES
+// QUERY OPTIMIZER, BOUNDED ORDER SCAN & CI LIKE PREFIX INDEX
 // =========================================================
 
-// nextStringPrefix devuelve la menor cadena estrictamente mayor que toda cadena que empiece por `prefix`,
-// o ("", false) si todos los bytes de `prefix` son 0xFF.
-func nextStringPrefix(prefix string) (string, bool) {
-	b := []byte(prefix)
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] < 0xFF {
-			out := make([]byte, i+1)
-			copy(out, b[:i+1])
-			out[i]++
-			return string(out), true
-		}
-	}
-	return "", false
+type orderRangeBounds struct {
+	hasBounds bool
+	low       any
+	high      any
+	lInc      bool
+	hInc      bool
+	empty     bool
 }
 
-// expandLikeIndexPrefixes genera un conjunto pequeño (<= 8) de prefijos de string que cubren todas las
-// variantes case-insensitive (incluyendo unicode.SimpleFold de Go regexp) del prefijo literal de LIKE.
-func expandLikeIndexPrefixes(pattern string) ([]string, bool) {
+func isValidRangeBoundValue(v any) bool {
+	cat := classifyValue(v)
+	if cat == catNil || cat == catOther {
+		return false
+	}
+	if cat == catNumber {
+		if _, f, isInt, ok := asExactNumber(v); !ok || (!isInt && math.IsNaN(f)) {
+			return false
+		}
+	}
+	return true
+}
+
+func intersectOrderBounds(cur *orderRangeBounds, low, high any, lInc, hInc bool) bool {
+	var newCat bsonCategory
+	if low != nil {
+		if !isValidRangeBoundValue(low) {
+			return false
+		}
+		newCat = classifyValue(low)
+	}
+	if high != nil {
+		if !isValidRangeBoundValue(high) {
+			return false
+		}
+		hCat := classifyValue(high)
+		if newCat == 0 {
+			newCat = hCat
+		} else if newCat != hCat {
+			return false
+		}
+	}
+	if newCat == 0 {
+		return false
+	}
+
+	if cur.hasBounds {
+		var curCat bsonCategory
+		if cur.low != nil {
+			curCat = classifyValue(cur.low)
+		} else if cur.high != nil {
+			curCat = classifyValue(cur.high)
+		}
+		if curCat != 0 && curCat != newCat {
+			cur.empty = true
+			return true
+		}
+	}
+
+	if low != nil {
+		if cur.low == nil {
+			cur.low = low
+			cur.lInc = lInc
+		} else {
+			cmp, ok := compareValuesSameCategory(low, cur.low)
+			if !ok {
+				cur.empty = true
+				return true
+			}
+			if cmp > 0 || (cmp == 0 && !lInc) {
+				cur.low = low
+				cur.lInc = lInc
+			}
+		}
+	}
+
+	if high != nil {
+		if cur.high == nil {
+			cur.high = high
+			cur.hInc = hInc
+		} else {
+			cmp, ok := compareValuesSameCategory(high, cur.high)
+			if !ok {
+				cur.empty = true
+				return true
+			}
+			if cmp < 0 || (cmp == 0 && !hInc) {
+				cur.high = high
+				cur.hInc = hInc
+			}
+		}
+	}
+
+	cur.hasBounds = true
+	if cur.low != nil && cur.high != nil {
+		cmp, ok := compareValuesSameCategory(cur.low, cur.high)
+		if !ok || cmp > 0 || (cmp == 0 && (!cur.lInc || !cur.hInc)) {
+			cur.empty = true
+		}
+	}
+	return true
+}
+
+func absorbLeafOrderBound(leaf map[string]any, orderField string, cur *orderRangeBounds) bool {
+	if _, hasNot := leaf[globalconst.OpNot]; hasNot {
+		return false
+	}
+	if _, hasAnd := leaf[globalconst.OpAnd]; hasAnd {
+		return false
+	}
+	if _, hasOr := leaf[globalconst.OpOr]; hasOr {
+		return false
+	}
+	field, fieldOk := leaf["field"].(string)
+	op, opOk := leaf["op"].(string)
+	if !fieldOk || !opOk || field != orderField {
+		return false
+	}
+	val := leaf["value"]
+	switch op {
+	case globalconst.OpGreaterThan:
+		return intersectOrderBounds(cur, val, nil, false, false)
+	case globalconst.OpGreaterThanOrEqual:
+		return intersectOrderBounds(cur, val, nil, true, false)
+	case globalconst.OpLessThan:
+		return intersectOrderBounds(cur, nil, val, false, false)
+	case globalconst.OpLessThanOrEqual:
+		return intersectOrderBounds(cur, nil, val, false, true)
+	case globalconst.OpEqual:
+		return intersectOrderBounds(cur, val, val, true, true)
+	case globalconst.OpBetween:
+		bounds := asSlice(val)
+		if len(bounds) != 2 {
+			return false
+		}
+		return intersectOrderBounds(cur, bounds[0], bounds[1], true, true)
+	default:
+		return false
+	}
+}
+
+// extractOrderFieldBounds extrae límites de rango/igualdad sobre orderField (directos o dentro de un AND)
+// y devuelve el filtro residual que no quedó cubierto por el índice de ordenamiento.
+func extractOrderFieldBounds(filter map[string]any, orderField string) (orderRangeBounds, map[string]any) {
+	var bounds orderRangeBounds
+	if len(filter) == 0 {
+		return bounds, nil
+	}
+
+	if absorbLeafOrderBound(filter, orderField, &bounds) {
+		return bounds, nil
+	}
+
+	if andRaw, hasAnd := filter[globalconst.OpAnd]; hasAnd && len(filter) == 1 {
+		andConditions := asSlice(andRaw)
+		if len(andConditions) > 0 {
+			remaining := make(bson.A, 0, len(andConditions))
+			absorbedAny := false
+			for i, cond := range andConditions {
+				condMap, ok := asMap(cond)
+				if !ok {
+					remaining = append(remaining, cond)
+					continue
+				}
+				andConditions[i] = condMap
+				if absorbLeafOrderBound(condMap, orderField, &bounds) {
+					absorbedAny = true
+				} else {
+					remaining = append(remaining, condMap)
+				}
+			}
+			if absorbedAny {
+				if len(remaining) == 0 {
+					return bounds, nil
+				}
+				if len(remaining) == 1 {
+					if singleMap, ok := asMap(remaining[0]); ok {
+						return bounds, singleMap
+					}
+				}
+				return bounds, map[string]any{globalconst.OpAnd: remaining}
+			}
+		}
+	}
+
+	return bounds, filter
+}
+
+// extractLikePrefix extrae el prefijo literal inicial de un patrón LIKE (antes del primer '%').
+// Si el patrón empieza con '%' o está vacío, devuelve ok=false (no acelerable por prefijo B-Tree).
+func extractLikePrefix(pattern string) (prefix string, isPurePrefix bool, ok bool) {
+	if pattern == "" {
+		return "", false, false
+	}
 	pctIdx := strings.IndexByte(pattern, '%')
-	if pctIdx <= 0 {
-		return nil, false
+	if pctIdx == 0 {
+		return "", false, false
 	}
-	rawPrefix := pattern[:pctIdx]
+	if pctIdx == -1 {
+		return pattern, false, true
+	}
+	return pattern[:pctIdx], pctIdx == len(pattern)-1, true
+}
 
-	// Recolectar variantes de case-folding hasta acumular un máximo de 8 combinaciones.
-	prefixes := []string{""}
-	const maxVariants = 8
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
 
-	for _, r := range rawPrefix {
-		var variants []rune
-		variants = append(variants, r)
-		for f := unicode.SimpleFold(r); f != r && f != 0; f = unicode.SimpleFold(f) {
-			variants = append(variants, f)
-			if len(variants) > maxVariants {
-				break
+func asciiEqualLower(s, lowerNeedle string) bool {
+	if len(s) != len(lowerNeedle) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiContainsLower(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	firstLow := lowerNeedle[0]
+	firstUp := firstLow
+	if firstLow >= 'a' && firstLow <= 'z' {
+		firstUp = firstLow - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c == firstLow || c == firstUp {
+			if asciiEqualLower(s[i:i+n], lowerNeedle) {
+				return true
 			}
 		}
-
-		if len(prefixes)*len(variants) > maxVariants {
-			// Nos detenemos en este punto del prefijo: los prefijos más cortos son un superconjunto válido,
-			// y el filtro regex restante descartará los falsos positivos manteniendo 100% de exactitud.
-			break
-		}
-
-		next := make([]string, 0, len(prefixes)*len(variants))
-		for _, base := range prefixes {
-			for _, vr := range variants {
-				next = append(next, base+string(vr))
-			}
-		}
-		prefixes = next
 	}
+	return false
+}
 
-	if len(prefixes) == 0 || prefixes[0] == "" {
+// buildFastLikeMatcher construye un evaluador LIKE libre de regex (0 asignaciones en ASCII)
+// para los patrones comunes (exact, prefix%, %suffix, %contains%) manteniendo 100% equivalencia
+// con (?i)^...$ (incluida exclusión de '\n' y equivalencia unicode.SimpleFold).
+func buildFastLikeMatcher(pattern string) (func(string) bool, bool) {
+	if strings.IndexByte(pattern, '\n') >= 0 {
 		return nil, false
 	}
-	sort.Strings(prefixes)
-	return prefixes, true
+	pctCount := strings.Count(pattern, "%")
+	switch {
+	case pctCount == 0:
+		folded := store.CanonicalCaseFold(pattern)
+		if isASCIIString(pattern) {
+			return func(s string) bool {
+				if strings.IndexByte(s, '\n') >= 0 {
+					return false
+				}
+				if isASCIIString(s) {
+					return asciiEqualLower(s, folded)
+				}
+				return store.CanonicalCaseFold(s) == folded
+			}, true
+		}
+		return func(s string) bool {
+			return strings.IndexByte(s, '\n') < 0 && store.CanonicalCaseFold(s) == folded
+		}, true
+
+	case pctCount == 1 && strings.HasSuffix(pattern, "%"):
+		raw := pattern[:len(pattern)-1]
+		folded := store.CanonicalCaseFold(raw)
+		if isASCIIString(raw) {
+			return func(s string) bool {
+				if strings.IndexByte(s, '\n') >= 0 {
+					return false
+				}
+				if isASCIIString(s) {
+					return len(s) >= len(folded) && asciiEqualLower(s[:len(folded)], folded)
+				}
+				return strings.HasPrefix(store.CanonicalCaseFold(s), folded)
+			}, true
+		}
+		return func(s string) bool {
+			return strings.IndexByte(s, '\n') < 0 && strings.HasPrefix(store.CanonicalCaseFold(s), folded)
+		}, true
+
+	case pctCount == 1 && strings.HasPrefix(pattern, "%"):
+		raw := pattern[1:]
+		folded := store.CanonicalCaseFold(raw)
+		if isASCIIString(raw) {
+			return func(s string) bool {
+				if strings.IndexByte(s, '\n') >= 0 {
+					return false
+				}
+				if isASCIIString(s) {
+					return len(s) >= len(folded) && asciiEqualLower(s[len(s)-len(folded):], folded)
+				}
+				return strings.HasSuffix(store.CanonicalCaseFold(s), folded)
+			}, true
+		}
+		return func(s string) bool {
+			return strings.IndexByte(s, '\n') < 0 && strings.HasSuffix(store.CanonicalCaseFold(s), folded)
+		}, true
+
+	case pctCount == 2 && strings.HasPrefix(pattern, "%") && strings.HasSuffix(pattern, "%"):
+		raw := pattern[1 : len(pattern)-1]
+		if raw == "" {
+			return func(s string) bool { return strings.IndexByte(s, '\n') < 0 }, true
+		}
+		folded := store.CanonicalCaseFold(raw)
+		if isASCIIString(raw) {
+			return func(s string) bool {
+				if strings.IndexByte(s, '\n') >= 0 {
+					return false
+				}
+				if isASCIIString(s) {
+					return asciiContainsLower(s, folded)
+				}
+				return strings.Contains(store.CanonicalCaseFold(s), folded)
+			}, true
+		}
+		return func(s string) bool {
+			return strings.IndexByte(s, '\n') < 0 && strings.Contains(store.CanonicalCaseFold(s), folded)
+		}, true
+
+	default:
+		return nil, false
+	}
+}
+
+// trySinglePassCappedLookup ejecuta en una sola pasada (sin IndexCount previo) filtros simples indexados
+// (=, IS_NULL, LIKE prefijo), evitando el doble escaneo B-Tree en la ruta más caliente de consultas.
+func (h *ConnectionHandler) trySinglePassCappedLookup(
+	colStore store.DataStore,
+	filter map[string]any,
+	maxKeys int,
+) (keys []string, remainingFilter map[string]any, handled bool, truncated bool) {
+	if len(filter) == 0 {
+		return nil, nil, false, false
+	}
+	if _, hasAnd := filter[globalconst.OpAnd]; hasAnd {
+		return nil, nil, false, false
+	}
+	if _, hasOr := filter[globalconst.OpOr]; hasOr {
+		return nil, nil, false, false
+	}
+	_, hasNot := filter[globalconst.OpNot]
+	field, fieldOk := filter["field"].(string)
+	op, opOk := filter["op"].(string)
+	if !fieldOk || !opOk || !colStore.HasIndex(field) {
+		return nil, nil, false, false
+	}
+	value := filter["value"]
+
+	switch op {
+	case globalconst.OpEqual:
+		var lookupVal any
+		if value == nil {
+			lookupVal = store.IndexNull()
+		} else {
+			lookupVal = value
+		}
+		foundKeys, used, trunc := colStore.LookupCapped(field, lookupVal, maxKeys+1)
+		if !used {
+			return nil, nil, false, false
+		}
+		if trunc {
+			return nil, nil, true, true
+		}
+		if hasNot {
+			return foundKeys, filter, true, false
+		}
+		return foundKeys, nil, true, false
+
+	case globalconst.OpIsNull:
+		foundKeys, used, trunc := colStore.LookupCapped(field, store.IndexNull(), maxKeys+1)
+		if !used {
+			return nil, nil, false, false
+		}
+		if trunc {
+			return nil, nil, true, true
+		}
+		if hasNot {
+			return foundKeys, filter, true, false
+		}
+		return foundKeys, nil, true, false
+
+	case globalconst.OpLike:
+		strVal, isStr := value.(string)
+		if !isStr {
+			return nil, nil, false, false
+		}
+		prefix, _, ok := extractLikePrefix(strVal)
+		if !ok {
+			return nil, nil, false, false
+		}
+		foundKeys, used, trunc := colStore.LookupPrefixCICapped(field, prefix, maxKeys+1)
+		if !used {
+			return nil, nil, false, false
+		}
+		if trunc {
+			return nil, nil, true, true
+		}
+		return foundKeys, filter, true, false
+	}
+
+	return nil, nil, false, false
 }
 
 func (h *ConnectionHandler) findCandidateKeysFromFilter(
@@ -1414,32 +1970,11 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 
 		case globalconst.OpLike:
 			if strVal, isStr := value.(string); isStr {
-				if prefixes, ok := expandLikeIndexPrefixes(strVal); ok {
-					unionKeys := make(map[string]struct{})
-					allOk := true
-					for _, p := range prefixes {
-						var rangeKeys []string
-						var rOk bool
-						if highStr, hasHigh := nextStringPrefix(p); hasHigh {
-							rangeKeys, rOk = colStore.LookupRange(field, p, highStr, true, false)
-						} else {
-							rangeKeys, rOk = colStore.LookupRange(field, p, nil, true, false)
-						}
-						if !rOk {
-							allOk = false
-							break
-						}
-						for _, k := range rangeKeys {
-							unionKeys[k] = struct{}{}
-						}
-					}
-					if allOk {
-						foundKeys = make([]string, 0, len(unionKeys))
-						for k := range unionKeys {
-							foundKeys = append(foundKeys, k)
-						}
-						used = true
-						// Siempre post-evaluamos la expresión regular completa sobre el conjunto reducido de candidatos (P1-03).
+				if prefix, _, ok := extractLikePrefix(strVal); ok {
+					foundKeys, used = colStore.LookupPrefixCI(field, prefix)
+					if used {
+						// Post-evaluar el patrón LIKE completo sobre el conjunto exacto del prefijo
+						// (cubre comodines internos '%', exact match sin '%' y exclusión de '\n').
 						keepFilterForPostCheck = true
 					}
 				}
@@ -1680,6 +2215,16 @@ func compileLeafCondition(keys []string, op string, value any) func(bson.Raw) bo
 		pattern, isStrPattern := value.(string)
 		if !isStrPattern {
 			return func(bson.Raw) bool { return false }
+		}
+		// Caminos rápidos sin regex (0 asignaciones en ASCII) con semántica 100% idéntica a (?i)^...$ (incl. exclusión de '\n').
+		if fastMatcher, ok := buildFastLikeMatcher(pattern); ok {
+			return func(doc bson.Raw) bool {
+				rawVal, err := doc.LookupErr(keys...)
+				if err != nil || rawVal.Type != bsontype.String {
+					return false
+				}
+				return fastMatcher(rawVal.StringValue())
+			}
 		}
 		re, err := getCompiledLikeRegex(pattern)
 		if err != nil || re == nil {
@@ -2485,21 +3030,8 @@ func (h *ConnectionHandler) estimateFilterCardinality(
 
 		case globalconst.OpLike:
 			if strVal, isStr := value.(string); isStr {
-				if prefixes, ok := expandLikeIndexPrefixes(strVal); ok {
-					sum := 0
-					for _, p := range prefixes {
-						var c int
-						if highStr, hasHigh := nextStringPrefix(p); hasHigh {
-							c = colStore.IndexRangeCount(field, p, highStr, true, false)
-						} else {
-							c = colStore.IndexRangeCount(field, p, nil, true, false)
-						}
-						if c > maxInt-sum {
-							return maxInt
-						}
-						sum += c
-					}
-					return sum
+				if prefix, _, ok := extractLikePrefix(strVal); ok {
+					return colStore.IndexPrefixCICount(field, prefix)
 				}
 			}
 		}
@@ -2756,32 +3288,44 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
 	cardCache := make(map[uintptr]int)
 
-	// 4. B-Tree Order Scan Fast Path
+	// 4. B-Tree Order Scan Fast Path (acotado y con Index-Only Offset Skipping)
+	indexOnlyOffsetSkip := false
+	caseInsensitiveIndex := false
 	if !indexOnlyScan && !isPureAggregation && len(query.OrderBy) == 1 && !isAggregationOrCount {
 		orderField := query.OrderBy[0].Field
 		if colStore.HasIndex(orderField) {
-			filterCost = h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
-			if filterCost > 5000 || filterCost == maxInt || len(query.Filter) == 0 {
+			_, residualFilter := extractOrderFieldBounds(query.Filter, orderField)
+			if len(residualFilter) == 0 {
 				scanType = "B-Tree Order Scan (Deep Pagination Fast Path)"
 				indexUsed = orderField
+				indexOnlyOffsetSkip = true
+			} else {
+				filterCost = h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
+				if filterCost > 5000 || filterCost == maxInt {
+					scanType = "B-Tree Order Scan (Deep Pagination Fast Path)"
+					indexUsed = orderField
+				}
 			}
 		}
 	}
 
-	// 5. Index Lookup Scan / Index Merge / Filtered Full Scan
+	// 5. Index Lookup Scan / Case-Insensitive Index Prefix Scan / Index Merge / Filtered Full Scan
 	if !indexOnlyScan && scanType == "Full Table Scan (Sequential)" {
 		_, hasOr := query.Filter[globalconst.OpOr]
 		canShortCircuit := query.Limit != nil && !isAggregationOrCount && len(query.OrderBy) == 0
 
 		if !(canShortCircuit && hasOr) && len(query.Filter) > 0 {
 			estCost := h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
-			selectedIdx := h.determineSelectedFilterIndex(colStore, query.Filter, cardCache)
+			selectedIdx, usedCIPrefix := h.determineSelectedFilterIndexWithMode(colStore, query.Filter, cardCache)
 			if estCost != maxInt {
 				filterCost = estCost
 				indexUsed = selectedIdx
 				if hasOr && len(asSlice(query.Filter[globalconst.OpOr])) > 0 {
 					usedIndexMerge = true
 					scanType = "Index Merge (OR) Scan"
+				} else if usedCIPrefix {
+					caseInsensitiveIndex = true
+					scanType = "Case-Insensitive Index Prefix Scan"
 				} else {
 					scanType = "Index Lookup Scan"
 				}
@@ -2794,13 +3338,15 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	}
 
 	explainResult := bson.M{
-		"collection":            collectionName,
-		"index_only_scan":       indexOnlyScan,
-		"scan_type":             scanType,
-		"index_used":            indexUsed,
-		"estimated_filter_cost": filterCost,
-		"used_index_merge":      usedIndexMerge,
-		"execution_time":        time.Since(startTime).String(),
+		"collection":             collectionName,
+		"index_only_scan":        indexOnlyScan,
+		"index_only_offset_skip": indexOnlyOffsetSkip,
+		"case_insensitive_index": caseInsensitiveIndex,
+		"scan_type":              scanType,
+		"index_used":             indexUsed,
+		"estimated_filter_cost":  filterCost,
+		"used_index_merge":       usedIndexMerge,
+		"execution_time":         time.Since(startTime).String(),
 	}
 
 	return []bson.M{explainResult}, nil
@@ -2811,8 +3357,17 @@ func (h *ConnectionHandler) determineSelectedFilterIndex(
 	filter map[string]any,
 	cardCache map[uintptr]int,
 ) string {
+	idx, _ := h.determineSelectedFilterIndexWithMode(colStore, filter, cardCache)
+	return idx
+}
+
+func (h *ConnectionHandler) determineSelectedFilterIndexWithMode(
+	colStore store.DataStore,
+	filter map[string]any,
+	cardCache map[uintptr]int,
+) (string, bool) {
 	if len(filter) == 0 {
-		return ""
+		return "", false
 	}
 	const maxInt = int(^uint(0) >> 1)
 
@@ -2820,19 +3375,23 @@ func (h *ConnectionHandler) determineSelectedFilterIndex(
 		orConds := asSlice(orRaw)
 		if len(orConds) > 0 {
 			var parts []string
+			anyCI := false
 			for i, c := range orConds {
 				cm, ok := asMap(c)
 				if !ok {
-					return ""
+					return "", false
 				}
 				orConds[i] = cm
-				sub := h.determineSelectedFilterIndex(colStore, cm, cardCache)
+				sub, subCI := h.determineSelectedFilterIndexWithMode(colStore, cm, cardCache)
 				if sub == "" {
-					return ""
+					return "", false
+				}
+				if subCI {
+					anyCI = true
 				}
 				parts = append(parts, sub)
 			}
-			return strings.Join(parts, ",")
+			return strings.Join(parts, ","), anyCI
 		}
 	}
 
@@ -2854,12 +3413,19 @@ func (h *ConnectionHandler) determineSelectedFilterIndex(
 		}
 		if bestIdx != -1 && minCost != maxInt {
 			bestCond, _ := asMap(andConditions[bestIdx])
-			return h.determineSelectedFilterIndex(colStore, bestCond, cardCache)
+			return h.determineSelectedFilterIndexWithMode(colStore, bestCond, cardCache)
 		}
 	}
 
 	if field, ok := filter["field"].(string); ok && colStore.HasIndex(field) {
-		return field
+		if op, okOp := filter["op"].(string); okOp && op == globalconst.OpLike {
+			if pat, isStr := filter["value"].(string); isStr {
+				if _, _, hasPref := extractLikePrefix(pat); hasPref {
+					return field, true
+				}
+			}
+		}
+		return field, false
 	}
-	return ""
+	return "", false
 }

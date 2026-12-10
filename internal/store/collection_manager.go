@@ -91,6 +91,7 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 	}
 
 	canonicalPrefix := fmt.Appendf(nil, "_idx_%d:%s_", len(name), name)
+	ciPrefix := fmt.Appendf(nil, "_idx_ci_%d:%s_", len(name), name)
 
 	for i := 0; i < TotalShards; i++ {
 		err := GlobalDBs[i].Update(func(tx *bbolt.Tx) error {
@@ -102,21 +103,27 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 			shardIdxBuckets := make(map[string]struct{}, len(knownIndexBuckets))
 			for bName := range knownIndexBuckets {
 				shardIdxBuckets[bName] = struct{}{}
+				if ciB, okCI := CIIndexBucketFromCanonical(bName); okCI {
+					shardIdxBuckets[ciB] = struct{}{}
+				}
 			}
 			if catEntry != nil {
 				for _, idx := range catEntry.Indexes {
 					if idx.BucketName != "" {
 						shardIdxBuckets[idx.BucketName] = struct{}{}
+						if ciB, okCI := CIIndexBucketFromCanonical(idx.BucketName); okCI {
+							shardIdxBuckets[ciB] = struct{}{}
+						}
 					}
 				}
 			}
 
-			// 2. Escanear también buckets con el prefijo canónico biyectivo _idx_<len(name)>:<name>_
+			// 2. Escanear también buckets con los prefijos canónicos biyectivos _idx_<len>:<name>_ y _idx_ci_<len>:<name>_
 			// copiando los bytes del nombre ANTES de ejecutar DeleteBucket (evita corrupción de slices mmap).
 			var bucketsToDelete [][]byte
 			_ = tx.ForEach(func(bName []byte, _ *bbolt.Bucket) error {
 				bStr := string(bName)
-				if _, listed := shardIdxBuckets[bStr]; listed || bytes.HasPrefix(bName, canonicalPrefix) {
+				if _, listed := shardIdxBuckets[bStr]; listed || bytes.HasPrefix(bName, canonicalPrefix) || bytes.HasPrefix(bName, ciPrefix) {
 					nameCopy := append([]byte(nil), bName...)
 					bucketsToDelete = append(bucketsToDelete, nameCopy)
 				}
@@ -391,12 +398,16 @@ func (cm *CollectionManager) reloadFromDiskLocked() error {
 		}
 	}
 
-	// 2b. Reconciliar buckets _idx_* encontrados en disco: canónicos directos o migración de legacy con backfill.
+	// 2b. Reconciliar buckets _idx_* encontrados en disco: canónicos directos, auxiliares _idx_ci_ o migración de legacy con backfill.
 	for _, idxBucket := range rawIndexBuckets {
 		if colName, fieldName, ok := ParseIndexBucketName(idxBucket); ok {
 			if colName != "" && !IsInternalBucketName(colName) && fieldName != "" {
 				setCanonicalIndex(colName, fieldName, idxBucket)
 			}
+			continue
+		}
+		if _, _, ok := ParseCIIndexBucketName(idxBucket); ok {
+			// Bucket auxiliar case-folded reconocido; su ciclo de vida sigue al bucket canónico correspondiente.
 			continue
 		}
 
@@ -472,6 +483,13 @@ func (cm *CollectionManager) reloadFromDiskLocked() error {
 					if forced || !bucketExistsOnShard {
 						if err := backfillIndexBucketTx(tx, colName, idx.Field, idx.BucketName); err != nil {
 							return err
+						}
+					} else if ciBucket, hasCI := CIIndexBucketFromCanonical(idx.BucketName); hasCI {
+						if _, ciExists := shardExisting[ciBucket]; !ciExists {
+							// Migración automática transparente de índices preexistentes sin bucket auxiliar _idx_ci_.
+							if err := backfillCIIndexBucketTx(tx, colName, idx.Field, ciBucket); err != nil {
+								return err
+							}
 						}
 					}
 				}

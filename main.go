@@ -181,8 +181,11 @@ func (s *Server) serveConn(conn net.Conn) {
 		s.connWG.Done()
 	}()
 
-	// Enforzar deadline explícito para el handshake TLS contra ataques Slowloris pre-TLS (P0-11).
+	// Desactivar algoritmo de Nagle (TCP_NODELAY) antes del handshake TLS para eliminar Delayed ACK en tramas pequeñas.
 	if tlsConn, ok := conn.(*tls.Conn); ok {
+		if tcpConn, okTCP := tlsConn.NetConn().(*net.TCPConn); okTCP {
+			_ = tcpConn.SetNoDelay(true)
+		}
 		handshakeTimeout := s.cfg.TLSHandshakeTimeout
 		if handshakeTimeout <= 0 {
 			handshakeTimeout = 10 * time.Second
@@ -194,6 +197,8 @@ func (s *Server) serveConn(conn net.Conn) {
 			return
 		}
 		_ = tlsConn.SetDeadline(time.Time{})
+	} else if tcpConn, okTCP := conn.(*net.TCPConn); okTCP {
+		_ = tcpConn.SetNoDelay(true)
 	}
 
 	h := handler.GetConnectionHandlerFromPool(

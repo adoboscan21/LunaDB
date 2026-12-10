@@ -349,14 +349,20 @@ func computeIndexMutations(
 
 	for _, field := range fields {
 		bucketName := indexBuckets[field]
+		var oldVal, newVal any
+		var hasOldVal, hasNewVal bool
 		var oldIdxKey, newIdxKey []byte
 		if hadOld {
 			if v, ok := oldData[field]; ok {
+				oldVal = v
+				hasOldVal = true
 				oldIdxKey = encodeIndexKey(v, docKey)
 			}
 		}
 		if hasNew {
 			if v, ok := newData[field]; ok {
+				newVal = v
+				hasNewVal = true
 				newIdxKey = encodeIndexKey(v, docKey)
 			}
 		}
@@ -379,6 +385,39 @@ func computeIndexMutations(
 					Value:    []byte{},
 					IsDelete: false,
 				})
+			}
+
+			// Mantener sincronizado el índice auxiliar case-folded (_idx_ci_) únicamente cuando el valor
+			// canónico cambió y al menos uno de los extremos es string (0 costo en updates de otros campos).
+			if ciBucketName, hasCI := CIIndexBucketFromCanonical(bucketName); hasCI {
+				var oldCIKey, newCIKey []byte
+				if hasOldVal {
+					oldCIKey, _ = encodeCIIndexKey(oldVal, docKey)
+				}
+				if hasNewVal {
+					newCIKey, _ = encodeCIIndexKey(newVal, docKey)
+				}
+				if len(newCIKey) > MaxBboltKeySize {
+					return nil, nil, fmt.Errorf("%w: case-insensitive index key on field '%s' exceeds %d bytes", ErrInvalidKey, field, MaxBboltKeySize)
+				}
+				if !bytes.Equal(oldCIKey, newCIKey) {
+					ciBytes := []byte(ciBucketName)
+					if len(oldCIKey) > 0 && len(oldCIKey) <= MaxBboltKeySize {
+						deletes = append(deletes, ShardMutation{
+							Bucket:   ciBytes,
+							Key:      oldCIKey,
+							IsDelete: true,
+						})
+					}
+					if len(newCIKey) > 0 {
+						puts = append(puts, ShardMutation{
+							Bucket:   ciBytes,
+							Key:      newCIKey,
+							Value:    []byte{},
+							IsDelete: false,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -800,21 +839,27 @@ func NewWriteBatcher(shardID int, db *bbolt.DB) *WriteBatcher {
 	}
 }
 
-// Start inicia la gorutina de Group Commit con reutilización de memoria (0 churn de GC en reposo/carga moderada).
+// Start inicia la gorutina de Group Commit adaptativo:
+// - En reposo (tráfico secuencial o tras >2ms sin actividad), la escritura entra de inmediato (0ms de espera).
+// - Bajo contención concurrente activa (lote previo >= 2 dentro de los últimos 2ms), aplica un micro-linger
+//   acotado (400µs, terminando anticipadamente al alcanzar el tamaño del lote previo) para evitar burbujas [1, K-1]
+//   y maximizar la coalescencia de fsyncs entre workers concurrentes.
 func (wb *WriteBatcher) Start() {
 	wb.wg.Add(1)
 	go func() {
 		defer wb.wg.Done()
 
 		const (
-			initialCap   = 128
-			maxRetainCap = 4096
-			maxBatch     = 50000
+			initialCap       = 128
+			maxRetainCap     = 4096
+			maxBatch         = 50000
+			activeWindow     = 2 * time.Millisecond
+			concurrentLinger = 400 * time.Microsecond
 		)
 		batch := make([]*BatchOp, 0, initialCap)
-
-		var timeoutCh <-chan time.Time
 		var timer *time.Timer
+		lastBatchSize := 0
+		var lastFlushEnd time.Time
 
 		stopTimer := func() {
 			if timer != nil {
@@ -825,14 +870,16 @@ func (wb *WriteBatcher) Start() {
 					}
 				}
 			}
-			timeoutCh = nil
 		}
 
 		flush := func() {
-			if len(batch) == 0 {
+			n := len(batch)
+			if n == 0 {
 				return
 			}
 			wb.commitBatch(batch)
+			lastBatchSize = n
+			lastFlushEnd = time.Now()
 			clear(batch)
 			if cap(batch) > maxRetainCap {
 				batch = make([]*BatchOp, 0, initialCap)
@@ -841,34 +888,65 @@ func (wb *WriteBatcher) Start() {
 			}
 		}
 
+		drainReady := func() bool {
+			for len(batch) < maxBatch {
+				select {
+				case next, nextOk := <-wb.ops:
+					if !nextOk {
+						return false
+					}
+					batch = append(batch, next)
+				default:
+					return true
+				}
+			}
+			return true
+		}
+
 		for {
-			select {
-			case op, ok := <-wb.ops:
-				if !ok {
-					stopTimer()
+			op, ok := <-wb.ops
+			if !ok {
+				stopTimer()
+				return
+			}
+			batch = append(batch, op)
+
+			if !drainReady() {
+				stopTimer()
+				flush()
+				return
+			}
+
+			// Solo aplicar micro-linger si el shard está bajo concurrencia activa reciente y aún faltan
+			// escritores de la ola anterior por regresar del round-trip de red.
+			if lastBatchSize >= 2 && len(batch) < lastBatchSize && time.Since(lastFlushEnd) <= activeWindow {
+				if timer == nil {
+					timer = time.NewTimer(concurrentLinger)
+				} else {
+					timer.Reset(concurrentLinger)
+				}
+			lingerLoop:
+				for len(batch) < lastBatchSize && len(batch) < maxBatch {
+					select {
+					case next, nextOk := <-wb.ops:
+						if !nextOk {
+							stopTimer()
+							flush()
+							return
+						}
+						batch = append(batch, next)
+					case <-timer.C:
+						break lingerLoop
+					}
+				}
+				stopTimer()
+				if !drainReady() {
 					flush()
 					return
 				}
-				batch = append(batch, op)
-
-				if len(batch) == 1 {
-					if timer == nil {
-						timer = time.NewTimer(5 * time.Millisecond)
-					} else {
-						timer.Reset(5 * time.Millisecond)
-					}
-					timeoutCh = timer.C
-				}
-
-				if len(batch) >= maxBatch {
-					stopTimer()
-					flush()
-				}
-
-			case <-timeoutCh:
-				timeoutCh = nil
-				flush()
 			}
+
+			flush()
 		}
 	}()
 }
@@ -904,22 +982,32 @@ func (wb *WriteBatcher) SubmitOp(op *BatchOp) error {
 	return <-op.Done
 }
 
+var errBatchNoOp = errors.New("batch had no physical mutations")
+
 // commitBatch valida y aplica secuencialmente cada operación sobre el estado vivo de la transacción bbolt,
 // garantizando consistencia intra-batch, mantenimiento exacto de índices y propagación total de errores.
 func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 	ShardLocks[wb.shardID].Lock()
 	defer ShardLocks[wb.shardID].Unlock()
 
-	validationErrors := make(map[*BatchOp]error)
+	var validationErrors map[*BatchOp]error
+	setValErr := func(op *BatchOp, err error) {
+		if validationErrors == nil {
+			validationErrors = make(map[*BatchOp]error, 4)
+		}
+		validationErrors[op] = err
+	}
+
+	mutated := false
 
 	txErr := wb.db.Update(func(tx *bbolt.Tx) error {
 		for _, op := range batch {
 			if len(op.Collection) == 0 {
-				validationErrors[op] = ErrInvalidCollection
+				setValErr(op, ErrInvalidCollection)
 				continue
 			}
 			if len(op.Key) == 0 || len(op.Key) > MaxBboltKeySize {
-				validationErrors[op] = ErrInvalidKey
+				setValErr(op, ErrInvalidKey)
 				continue
 			}
 
@@ -933,25 +1021,25 @@ func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 			switch op.Kind {
 			case DocOpInsert:
 				if exists {
-					validationErrors[op] = fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyExists, op.Key, op.Collection)
+					setValErr(op, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyExists, op.Key, op.Collection))
 					continue
 				}
 			case DocOpUpdate, DocOpPatch, DocOpDelete:
 				if !exists {
-					validationErrors[op] = fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, op.Key, op.Collection)
+					setValErr(op, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, op.Key, op.Collection))
 					continue
 				}
 			case DocOpUpsert:
 				// Permitido exista o no.
 			default:
-				validationErrors[op] = fmt.Errorf("unknown document operation kind: %d", op.Kind)
+				setValErr(op, fmt.Errorf("unknown document operation kind: %d", op.Kind))
 				continue
 			}
 
 			var oldRec ItemRecord
 			if exists {
 				if err := UnmarshalRecord(existingBytes, &oldRec); err != nil {
-					validationErrors[op] = fmt.Errorf("failed to decode existing record '%s': %w", op.Key, err)
+					setValErr(op, fmt.Errorf("failed to decode existing record '%s': %w", op.Key, err))
 					continue
 				}
 			}
@@ -961,7 +1049,7 @@ func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 			if op.Kind == DocOpDelete {
 				idxDeletes, _, idxErr := computeIndexMutations(docKey, oldRec.Value, true, nil, false, op.IndexBuckets)
 				if idxErr != nil {
-					validationErrors[op] = idxErr
+					setValErr(op, idxErr)
 					continue
 				}
 				if err := b.Delete(op.Key); err != nil {
@@ -974,18 +1062,19 @@ func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 						}
 					}
 				}
+				mutated = true
 				continue
 			}
 
 			targetValue := op.Value
 			if op.Kind == DocOpPatch {
 				if op.PatchFn == nil {
-					validationErrors[op] = errors.New("missing patch function")
+					setValErr(op, errors.New("missing patch function"))
 					continue
 				}
 				patchedVal, pErr := op.PatchFn(oldRec.Value)
 				if pErr != nil {
-					validationErrors[op] = pErr
+					setValErr(op, pErr)
 					continue
 				}
 				targetValue = patchedVal
@@ -1010,13 +1099,13 @@ func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 				Version:   newVersion,
 			})
 			if mErr != nil {
-				validationErrors[op] = mErr
+				setValErr(op, mErr)
 				continue
 			}
 
 			idxDeletes, idxPuts, idxErr := computeIndexMutations(docKey, oldRec.Value, exists, targetValue, true, op.IndexBuckets)
 			if idxErr != nil {
-				validationErrors[op] = idxErr
+				setValErr(op, idxErr)
 				continue
 			}
 
@@ -1048,22 +1137,31 @@ func (wb *WriteBatcher) commitBatch(batch []*BatchOp) {
 				}
 			}
 
+			mutated = true
 			if op.Kind == DocOpPatch {
 				op.ResultValue = targetValue
 			}
 		}
+		if !mutated {
+			return errBatchNoOp
+		}
 		return nil
 	})
+	if errors.Is(txErr, errBatchNoOp) {
+		txErr = nil
+	}
 
 	for _, op := range batch {
-		if valErr, hasErr := validationErrors[op]; hasErr {
-			op.ResultValue = nil
-			op.Done <- valErr
-		} else {
-			if txErr != nil {
+		if validationErrors != nil {
+			if valErr, hasErr := validationErrors[op]; hasErr {
 				op.ResultValue = nil
+				op.Done <- valErr
+				continue
 			}
-			op.Done <- txErr
 		}
+		if txErr != nil {
+			op.ResultValue = nil
+		}
+		op.Done <- txErr
 	}
 }

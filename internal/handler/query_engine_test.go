@@ -504,8 +504,11 @@ func TestNegativeAndHugeLimitOffsetExplainRegexLRUAndConcurrentWhereMutations(t 
 
 type countingDataStore struct {
 	store.DataStore
-	indexCountCalls      int64
-	indexRangeCountCalls int64
+	indexCountCalls         int64
+	indexRangeCountCalls    int64
+	indexPrefixCICountCalls int64
+	getCalls                int64
+	getManyKeyCount         int64
 }
 
 func (c *countingDataStore) IndexCount(field string, value any) int {
@@ -516,6 +519,21 @@ func (c *countingDataStore) IndexCount(field string, value any) int {
 func (c *countingDataStore) IndexRangeCount(field string, low, high any, lowInclusive, highInclusive bool) int {
 	atomic.AddInt64(&c.indexRangeCountCalls, 1)
 	return c.DataStore.IndexRangeCount(field, low, high, lowInclusive, highInclusive)
+}
+
+func (c *countingDataStore) IndexPrefixCICount(field string, prefix string) int {
+	atomic.AddInt64(&c.indexPrefixCICountCalls, 1)
+	return c.DataStore.IndexPrefixCICount(field, prefix)
+}
+
+func (c *countingDataStore) Get(key string) ([]byte, bool) {
+	atomic.AddInt64(&c.getCalls, 1)
+	return c.DataStore.Get(key)
+}
+
+func (c *countingDataStore) GetMany(keys []string) map[string][]byte {
+	atomic.AddInt64(&c.getManyKeyCount, int64(len(keys)))
+	return c.DataStore.GetMany(keys)
 }
 
 func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
@@ -566,15 +584,17 @@ func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
 	h := &ConnectionHandler{CollectionManager: env.cm}
 	cardCache := make(map[uintptr]int)
 
-	// 1. Primera evaluación (como OrderBy Fast Path): escanea status (=) una vez y label (LIKE -> exactamente 8 prefijos).
+	// 1. Primera evaluación: escanea status (=) una vez y label (LIKE -> exactamente 1 llamada O(1) a IndexPrefixCICount, sin explosión 2^3).
 	cost1 := h.estimateFilterCardinalityCached(spy, q.Filter, cardCache)
 	if cost1 <= 0 {
 		t.Fatalf("expected positive estimated cost, got %d", cost1)
 	}
 	icAfter1 := atomic.LoadInt64(&spy.indexCountCalls)
 	ircAfter1 := atomic.LoadInt64(&spy.indexRangeCountCalls)
-	if icAfter1 != 1 || ircAfter1 != 8 {
-		t.Fatalf("expected exactly 1 IndexCount and 8 bounded LIKE IndexRangeCount calls on first pass, got ic=%d irc=%d", icAfter1, ircAfter1)
+	ciAfter1 := atomic.LoadInt64(&spy.indexPrefixCICountCalls)
+	if icAfter1 != 1 || ircAfter1 != 0 || ciAfter1 != 1 {
+		t.Fatalf("expected 1 IndexCount, 0 IndexRangeCount and 1 IndexPrefixCICount on first pass, got ic=%d irc=%d ci=%d",
+			icAfter1, ircAfter1, ciAfter1)
 	}
 
 	// 2. Segunda evaluación (AND planner + EXPLAIN) compartiendo cardCache: DEBE acertar al 100% sin repetir scans en disco (2.2).
@@ -590,8 +610,185 @@ func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
 
 	icAfter2 := atomic.LoadInt64(&spy.indexCountCalls)
 	ircAfter2 := atomic.LoadInt64(&spy.indexRangeCountCalls)
-	if icAfter2 != icAfter1 || ircAfter2 != ircAfter1 {
-		t.Fatalf("CARDCACHE MISS BUG: redundant disk scans detected after memoization: before=(%d,%d) after=(%d,%d)",
-			icAfter1, ircAfter1, icAfter2, ircAfter2)
+	ciAfter2 := atomic.LoadInt64(&spy.indexPrefixCICountCalls)
+	if icAfter2 != icAfter1 || ircAfter2 != ircAfter1 || ciAfter2 != ciAfter1 {
+		t.Fatalf("CARDCACHE MISS BUG: redundant disk scans detected after memoization: before=(%d,%d,%d) after=(%d,%d,%d)",
+			icAfter1, ircAfter1, ciAfter1, icAfter2, ircAfter2, ciAfter2)
+	}
+}
+
+func TestIndexOnlyOffsetSkippingCILikeExplainAndRawBSONEnvelope(t *testing.T) {
+	env := setupHandlerTestEnv(t)
+	col := env.cm.GetCollection("opt_orders")
+	if err := col.CreateIndex("seq"); err != nil {
+		t.Fatalf("CreateIndex(seq) failed: %v", err)
+	}
+	if err := col.CreateIndex("title"); err != nil {
+		t.Fatalf("CreateIndex(title) failed: %v", err)
+	}
+	if err := col.CreateIndex("customer_id"); err != nil {
+		t.Fatalf("CreateIndex(customer_id) failed: %v", err)
+	}
+
+	batch := make(map[string][]byte, 500)
+	for i := 1; i <= 500; i++ {
+		k := fmt.Sprintf("ord-%04d", i)
+		title := fmt.Sprintf("Alpha-Item-%04d-desc", i)
+		if i%2 == 0 {
+			title = fmt.Sprintf("ALPHA-ITEM-%04d-DESC", i)
+		}
+		raw, _ := bson.Marshal(bson.M{
+			"_id":         k,
+			"seq":         i,
+			"customer_id": fmt.Sprintf("cust-%02d", i%25),
+			"title":       title,
+		})
+		batch[k] = raw
+	}
+	if ins, _, err := col.SetMany(batch); err != nil || ins != 500 {
+		t.Fatalf("SetMany failed: ins=%d err=%v", ins, err)
+	}
+
+	conn, cleanup := env.startSession(t, false)
+	defer cleanup()
+	_, _ = authClient(t, conn, "admin", "adminpass")
+
+	// 1. Verificar EXPLAIN para LIKE prefijo case-insensitive sobre campo indexado.
+	st, msg, expRes := execWireQuery(t, conn, "opt_orders", bson.M{
+		"explain": true,
+		"filter":  bson.M{"field": "title", "op": "like", "value": "alpha-item-01%"},
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("EXPLAIN LIKE failed: %v %s", st, msg)
+	}
+	expDoc := expRes["results"].(bson.A)[0].(bson.M)
+	if expDoc["scan_type"] != "Case-Insensitive Index Prefix Scan" || expDoc["index_used"] != "title" || expDoc["case_insensitive_index"] != true {
+		t.Fatalf("unexpected EXPLAIN for CI LIKE prefix: %v", expDoc)
+	}
+
+	// 2. Verificar resultados exactos de LIKE prefijo largo case-insensitive (0100..0199 = 100 docs).
+	st, msg, likeRes := execWireQuery(t, conn, "opt_orders", bson.M{
+		"filter": bson.M{"field": "title", "op": "like", "value": "aLpHa-ItEm-01%"},
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("LIKE prefix query failed: %v %s", st, msg)
+	}
+	if got := len(likeRes["results"].(bson.A)); got != 100 {
+		t.Fatalf("expected 100 CI LIKE prefix matches, got %d", got)
+	}
+
+	// 3. Verificar Index-Only Offset Skipping en rango + ORDER BY ASC/DESC + LIMIT/OFFSET:
+	//    seq >= 100 ORDER BY seq ASC LIMIT 10 OFFSET 50 -> seq 150..159.
+	st, msg, rangeAsc := execWireQuery(t, conn, "opt_orders", bson.M{
+		"filter":   bson.M{"field": "seq", "op": ">=", "value": 100},
+		"order_by": bson.A{bson.M{"field": "seq", "direction": "asc"}},
+		"limit":    10,
+		"offset":   50,
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("range ASC query failed: %v %s", st, msg)
+	}
+	ascRows := rangeAsc["results"].(bson.A)
+	if len(ascRows) != 10 {
+		t.Fatalf("expected 10 rows for range ASC, got %d", len(ascRows))
+	}
+	for i, r := range ascRows {
+		gotSeq := r.(bson.M)["seq"]
+		want := int32(150 + i)
+		if gotSeq != want && gotSeq != int64(want) {
+			t.Fatalf("range ASC row %d: want seq=%d, got %v", i, want, gotSeq)
+		}
+	}
+
+	// 4. Verificar $and acotado en orderField + ORDER BY DESC + LIMIT/OFFSET:
+	//    seq >= 100 AND seq <= 300 ORDER BY seq DESC LIMIT 10 OFFSET 20 -> seq 280..271.
+	st, msg, rangeDesc := execWireQuery(t, conn, "opt_orders", bson.M{
+		"filter": bson.M{
+			"and": bson.A{
+				bson.M{"field": "seq", "op": ">=", "value": 100},
+				bson.M{"field": "seq", "op": "<=", "value": 300},
+			},
+		},
+		"order_by": bson.A{bson.M{"field": "seq", "direction": "desc"}},
+		"limit":    10,
+		"offset":   20,
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("range DESC query failed: %v %s", st, msg)
+	}
+	descRows := rangeDesc["results"].(bson.A)
+	if len(descRows) != 10 {
+		t.Fatalf("expected 10 rows for range DESC, got %d", len(descRows))
+	}
+	for i, r := range descRows {
+		gotSeq := r.(bson.M)["seq"]
+		want := int32(280 - i)
+		if gotSeq != want && gotSeq != int64(want) {
+			t.Fatalf("range DESC row %d: want seq=%d, got %v", i, want, gotSeq)
+		}
+	}
+
+	// 5. Verificar con spy que Index-Only Offset Skipping lee del bucket de datos ÚNICAMENTE las `limit` llaves (0 Get para OFFSET=200).
+	spy := &countingDataStore{DataStore: col}
+	h := &ConnectionHandler{CollectionManager: env.cm}
+	lim := 10
+	spyRes, err := h.processCollectionQueryWithStore("opt_orders", spy, &Query{
+		Filter:  map[string]any{"field": "seq", "op": ">=", "value": 100},
+		OrderBy: []OrderByClause{{Field: "seq", Direction: "asc"}},
+		Limit:   &lim,
+		Offset:  200,
+	})
+	if err != nil {
+		t.Fatalf("processCollectionQueryWithStore failed: %v", err)
+	}
+	rawSlice, ok := spyRes.([]bson.Raw)
+	if !ok || len(rawSlice) != 10 {
+		t.Fatalf("expected 10 raw docs from Index-Only Offset Skipping, got %T len=%d", spyRes, len(rawSlice))
+	}
+	if gets := atomic.LoadInt64(&spy.getCalls); gets != 0 {
+		t.Fatalf("INDEX-ONLY OFFSET SKIPPING VIOLATION: expected 0 single Get calls, got %d", gets)
+	}
+	if gmKeys := atomic.LoadInt64(&spy.getManyKeyCount); gmKeys != 10 {
+		t.Fatalf("INDEX-ONLY OFFSET SKIPPING VIOLATION: expected GetMany to fetch only 10 LIMIT keys (skipping 200 OFFSET keys), got %d", gmKeys)
+	}
+	if irc := atomic.LoadInt64(&spy.indexRangeCountCalls); irc != 0 {
+		t.Fatalf("expected 0 redundant IndexRangeCount scans on bounded order scan, got %d", irc)
+	}
+
+	st, _, expRange := execWireQuery(t, conn, "opt_orders", bson.M{
+		"explain":  true,
+		"filter":   bson.M{"field": "seq", "op": ">=", "value": 100},
+		"order_by": bson.A{bson.M{"field": "seq", "direction": "asc"}},
+		"limit":    10,
+		"offset":   200,
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("EXPLAIN range failed")
+	}
+	expRangeDoc := expRange["results"].(bson.A)[0].(bson.M)
+	if expRangeDoc["index_only_offset_skip"] != true || expRangeDoc["scan_type"] != "B-Tree Order Scan (Deep Pagination Fast Path)" {
+		t.Fatalf("expected index_only_offset_skip=true on bounded order scan, got %v", expRangeDoc)
+	}
+
+	// 6. Verificar que marshalRawResultsEnvelope produce BSON 100% válido e idéntico tanto vacío como poblado.
+	emptyEnv := marshalRawResultsEnvelope(nil)
+	var emptyOut bson.M
+	if err := bson.Unmarshal(emptyEnv, &emptyOut); err != nil {
+		t.Fatalf("Unmarshal empty raw envelope failed: %v", err)
+	}
+	if arr, ok := emptyOut["results"].(bson.A); !ok || len(arr) != 0 {
+		t.Fatalf("expected empty bson.A from empty raw envelope, got %T %v", emptyOut["results"], emptyOut["results"])
+	}
+
+	raw1, _ := bson.Marshal(bson.M{"_id": "a", "n": int64(9007199254740993)})
+	raw2, _ := bson.Marshal(bson.M{"_id": "b", "s": "hola"})
+	popEnv := marshalRawResultsEnvelope([]bson.Raw{raw1, raw2})
+	var popOut bson.M
+	if err := bson.Unmarshal(popEnv, &popOut); err != nil {
+		t.Fatalf("Unmarshal populated raw envelope failed: %v", err)
+	}
+	popArr := popOut["results"].(bson.A)
+	if len(popArr) != 2 || popArr[0].(bson.M)["n"] != int64(9007199254740993) || popArr[1].(bson.M)["s"] != "hola" {
+		t.Fatalf("populated raw envelope mismatch: %v", popArr)
 	}
 }

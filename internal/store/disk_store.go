@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,6 +90,10 @@ func newDiskStoreUnlocked(name string) (*DiskStore, error) {
 			// Si el bucket de índice _id no existía en este shard, crearlo y poblarlo si había documentos previos.
 			if tx.Bucket([]byte(idBucket)) == nil {
 				if err := backfillIndexBucketTx(tx, name, globalconst.ID, idBucket); err != nil {
+					return err
+				}
+			} else if ciIDBucket, hasCI := CIIndexBucketFromCanonical(idBucket); hasCI && tx.Bucket([]byte(ciIDBucket)) == nil {
+				if err := backfillCIIndexBucketTx(tx, name, globalconst.ID, ciIDBucket); err != nil {
 					return err
 				}
 			}
@@ -222,9 +227,17 @@ func (s *DiskStore) SetMany(items map[string][]byte) (int, int, error) {
 					return fmt.Errorf("failed to ensure collection bucket '%s': %w", s.collectionName, err)
 				}
 
-				indexInserts := make(map[string][]ShardMutation)
+				// Ordenar claves lexicográficamente para inserción secuencial óptima en el B+Tree de bbolt.
+				sortedKeys := make([]string, 0, len(itemsForShard))
+				for k := range itemsForShard {
+					sortedKeys = append(sortedKeys, k)
+				}
+				sort.Strings(sortedKeys)
 
-				for key, value := range itemsForShard {
+				indexInserts := make(map[string][]ShardMutation, len(indexBuckets)*2)
+
+				for _, key := range sortedKeys {
+					value := itemsForShard[key]
 					keyBytes := []byte(key)
 					if b.Get(keyBytes) != nil {
 						localDuplicated++
@@ -255,6 +268,11 @@ func (s *DiskStore) SetMany(items map[string][]byte) (int, int, error) {
 				}
 
 				for bName, puts := range indexInserts {
+					if len(puts) > 1 {
+						sort.Slice(puts, func(i, j int) bool {
+							return bytes.Compare(puts[i].Key, puts[j].Key) < 0
+						})
+					}
 					idxB, err := tx.CreateBucketIfNotExists([]byte(bName))
 					if err != nil {
 						return fmt.Errorf("failed to ensure index bucket '%s': %w", bName, err)
@@ -424,10 +442,8 @@ func (s *DiskStore) Get(key string) ([]byte, bool) {
 
 		recordBytes := b.Get([]byte(key))
 		if recordBytes != nil {
-			var record ItemRecord
-			if err := UnmarshalRecord(recordBytes, &record); err == nil {
-				valCopy = make([]byte, len(record.Value))
-				copy(valCopy, record.Value)
+			if val, err := UnmarshalRecordValue(recordBytes); err == nil {
+				valCopy = val
 				found = true
 			}
 		}
@@ -437,7 +453,8 @@ func (s *DiskStore) Get(key string) ([]byte, bool) {
 	return valCopy, found
 }
 
-// GetMany recupera múltiples documentos ejecutando lecturas concurrentes por partición.
+// GetMany recupera múltiples documentos agrupados por partición, evitando el overhead de gorutinas
+// y mapas intermedios cuando el lote es pequeño (<= 64 llaves).
 func (s *DiskStore) GetMany(keys []string) map[string][]byte {
 	res := make(map[string][]byte, len(keys))
 	if len(keys) == 0 {
@@ -451,24 +468,65 @@ func (s *DiskStore) GetMany(keys []string) map[string][]byte {
 		return res
 	}
 
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	var stackBuckets [16][]string
+	var shardKeys [][]string
+	if TotalShards <= len(stackBuckets) {
+		shardKeys = stackBuckets[:TotalShards]
+	} else {
+		shardKeys = make([][]string, TotalShards)
+	}
 
-	shardKeys := make(map[int][]string)
+	touchedShards := 0
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
 		shardID := GetShardID(key, TotalShards)
+		if len(shardKeys[shardID]) == 0 {
+			touchedShards++
+		}
 		shardKeys[shardID] = append(shardKeys[shardID], key)
 	}
 
+	if touchedShards == 0 {
+		return res
+	}
+
+	if len(keys) <= 64 || touchedShards == 1 {
+		for sID, sKeys := range shardKeys {
+			if len(sKeys) == 0 {
+				continue
+			}
+			_ = GlobalDBs[sID].View(func(tx *bbolt.Tx) error {
+				b := tx.Bucket(s.collectionName)
+				if b == nil {
+					return nil
+				}
+				for _, k := range sKeys {
+					if recordBytes := b.Get([]byte(k)); recordBytes != nil {
+						if val, err := UnmarshalRecordValue(recordBytes); err == nil {
+							res[k] = val
+						}
+					}
+				}
+				return nil
+			})
+		}
+		return res
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
 	for shardID, sKeys := range shardKeys {
+		if len(sKeys) == 0 {
+			continue
+		}
 		wg.Add(1)
 		go func(sID int, keysToFetch []string) {
 			defer wg.Done()
 			db := GlobalDBs[sID]
-			localRes := make(map[string][]byte)
+			localRes := make(map[string][]byte, len(keysToFetch))
 
 			_ = db.View(func(tx *bbolt.Tx) error {
 				b := tx.Bucket(s.collectionName)
@@ -477,11 +535,8 @@ func (s *DiskStore) GetMany(keys []string) map[string][]byte {
 				}
 				for _, k := range keysToFetch {
 					if recordBytes := b.Get([]byte(k)); recordBytes != nil {
-						var record ItemRecord
-						if err := UnmarshalRecord(recordBytes, &record); err == nil {
-							valCopy := make([]byte, len(record.Value))
-							copy(valCopy, record.Value)
-							localRes[k] = valCopy
+						if val, err := UnmarshalRecordValue(recordBytes); err == nil {
+							localRes[k] = val
 						}
 					}
 				}
@@ -560,11 +615,10 @@ func (s *DiskStore) streamAllInternal(serializeCallback bool, cb func(key string
 							return nil
 						}
 						lastKey = append(lastKey[:0], k...)
-						var record ItemRecord
-						if err := UnmarshalRecord(v, &record); err == nil {
+						if val, err := UnmarshalRecordValue(v); err == nil {
 							chunk = append(chunk, decodedDocKV{
 								key: string(k),
-								val: record.Value,
+								val: val,
 							})
 						}
 					}
@@ -684,10 +738,17 @@ func (s *DiskStore) UpdateMany(items map[string][]byte) (int, []string, error) {
 					return nil
 				}
 
+				sortedKeys := make([]string, 0, len(itemsForShard))
+				for k := range itemsForShard {
+					sortedKeys = append(sortedKeys, k)
+				}
+				sort.Strings(sortedKeys)
+
 				indexDeletes := make(map[string][][]byte)
 				indexInserts := make(map[string][][]byte)
 
-				for key, newValue := range itemsForShard {
+				for _, key := range sortedKeys {
+					newValue := itemsForShard[key]
 					keyBytes := []byte(key)
 					existing := b.Get(keyBytes)
 					if existing == nil {
@@ -788,28 +849,48 @@ func (s *DiskStore) UpdateMany(items map[string][]byte) (int, []string, error) {
 // MÉTODOS DE BÚSQUEDA POR ÍNDICE DIRECTO EN DISCO (B-TREE)
 // =========================================================
 
-// Lookup ejecuta la búsqueda exacta en los índices B-Tree del disco de manera concurrente en todos los Shards.
-func (s *DiskStore) Lookup(field string, value any) ([]string, bool) {
-	bucketName, ok := s.indexes.GetBucketName(field)
-	if !ok {
-		return nil, false
-	}
-	prefix := encodeIndexPrefix(value)
-	if prefix == nil {
-		return nil, false
-	}
-
+// lookupByPrefixCapped escanea un bucket de índice por prefijo binario en todos los shards,
+// deteniéndose inmediatamente si maxKeys > 0 y se alcanza el tope.
+// Para TotalShards <= 8 o búsquedas acotadas ejecuta en línea sin overhead de gorutinas/mutex.
+func (s *DiskStore) lookupByPrefixCapped(bucketName string, prefix []byte, maxKeys int) ([]string, bool, bool) {
 	engineMu.RLock()
 	defer engineMu.RUnlock()
 
 	if !engineOpen {
-		return nil, false
+		return nil, false, false
+	}
+
+	idxBucketName := []byte(bucketName)
+
+	if TotalShards <= 8 || maxKeys > 0 {
+		var keys []string
+		truncated := false
+		for shardID := 0; shardID < TotalShards; shardID++ {
+			_ = GlobalDBs[shardID].View(func(tx *bbolt.Tx) error {
+				b := tx.Bucket(idxBucketName)
+				if b == nil {
+					return nil
+				}
+				c := b.Cursor()
+				for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+					if maxKeys > 0 && len(keys) >= maxKeys {
+						truncated = true
+						return nil
+					}
+					keys = append(keys, decodeDocID(k))
+				}
+				return nil
+			})
+			if truncated {
+				break
+			}
+		}
+		return keys, true, truncated
 	}
 
 	var keys []string
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	idxBucketName := []byte(bucketName)
 
 	for i := 0; i < TotalShards; i++ {
 		wg.Add(1)
@@ -838,7 +919,51 @@ func (s *DiskStore) Lookup(field string, value any) ([]string, bool) {
 	}
 
 	wg.Wait()
-	return keys, true
+	return keys, true, false
+}
+
+// Lookup ejecuta la búsqueda exacta en los índices B-Tree del disco en todos los Shards.
+func (s *DiskStore) Lookup(field string, value any) ([]string, bool) {
+	keys, used, _ := s.LookupCapped(field, value, 0)
+	return keys, used
+}
+
+// LookupCapped ejecuta una búsqueda exacta en el índice deteniéndose si alcanza maxKeys (> 0).
+func (s *DiskStore) LookupCapped(field string, value any, maxKeys int) ([]string, bool, bool) {
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return nil, false, false
+	}
+	prefix := encodeIndexPrefix(value)
+	if prefix == nil {
+		return nil, false, false
+	}
+	return s.lookupByPrefixCapped(bucketName, prefix, maxKeys)
+}
+
+// LookupPrefixCI ejecuta un único range scan por shard sobre el índice case-folded (_idx_ci_)
+// para consultas LIKE 'prefijo%' de longitud arbitraria sin explosión combinatoria de variantes.
+func (s *DiskStore) LookupPrefixCI(field string, prefix string) ([]string, bool) {
+	keys, used, _ := s.LookupPrefixCICapped(field, prefix, 0)
+	return keys, used
+}
+
+// LookupPrefixCICapped ejecuta un único range scan por shard sobre el índice case-folded (_idx_ci_)
+// deteniéndose si alcanza maxKeys (> 0).
+func (s *DiskStore) LookupPrefixCICapped(field string, prefix string, maxKeys int) ([]string, bool, bool) {
+	if prefix == "" {
+		return nil, false, false
+	}
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return nil, false, false
+	}
+	ciBucket, hasCI := CIIndexBucketFromCanonical(bucketName)
+	if !hasCI {
+		return nil, false, false
+	}
+	rawPrefix := encodeStringPrefixRaw(CanonicalCaseFold(prefix))
+	return s.lookupByPrefixCapped(ciBucket, rawPrefix, maxKeys)
 }
 
 // LookupRange ejecuta la búsqueda por rangos de forma concurrente restringida al tipo del límite buscado.
@@ -968,14 +1093,49 @@ func (h *kWayIndexHeap) Pop() any {
 }
 
 type shardIndexReader struct {
-	shardID    int
-	bucketName []byte
-	desc       bool
-	buf        [][]byte
-	pos        int
-	lastKey    []byte
-	started    bool
-	eof        bool
+	shardID       int
+	bucketName    []byte
+	desc          bool
+	bounded       bool
+	expectedType  byte
+	lowPrefix     []byte
+	highPrefix    []byte
+	lowInclusive  bool
+	highInclusive bool
+	buf           [][]byte
+	pos           int
+	lastKey       []byte
+	started       bool
+	eof           bool
+}
+
+func (r *shardIndexReader) checkBounds(k []byte) (inRange bool, stopScan bool) {
+	if !r.bounded {
+		return true, false
+	}
+	if len(k) == 0 || k[0] != r.expectedType {
+		return false, true
+	}
+	valBytes := extractValueFromIndexKey(k)
+	if r.lowPrefix != nil {
+		cmp := bytes.Compare(valBytes, r.lowPrefix)
+		if cmp < 0 || (!r.lowInclusive && cmp == 0) {
+			if r.desc {
+				return false, true
+			}
+			return false, false
+		}
+	}
+	if r.highPrefix != nil {
+		cmp := bytes.Compare(valBytes, r.highPrefix)
+		if cmp > 0 || (!r.highInclusive && cmp == 0) {
+			if !r.desc {
+				return false, true
+			}
+			return false, false
+		}
+	}
+	return true, false
 }
 
 func (r *shardIndexReader) nextKey() ([]byte, bool) {
@@ -1008,10 +1168,39 @@ func (r *shardIndexReader) nextKey() ([]byte, bool) {
 		c := b.Cursor()
 		var k []byte
 		if !r.started {
-			if r.desc {
-				k, _ = c.Last()
+			if !r.bounded {
+				if r.desc {
+					k, _ = c.Last()
+				} else {
+					k, _ = c.First()
+				}
+			} else if !r.desc {
+				if r.lowPrefix != nil {
+					if r.lowInclusive {
+						k, _ = c.Seek(r.lowPrefix)
+					} else {
+						k, _ = c.Seek(afterIndexPrefix(r.lowPrefix))
+					}
+				} else {
+					k, _ = c.Seek([]byte{r.expectedType})
+				}
 			} else {
-				k, _ = c.First()
+				var seekTarget []byte
+				if r.highPrefix != nil {
+					if r.highInclusive {
+						seekTarget = afterIndexPrefix(r.highPrefix)
+					} else {
+						seekTarget = r.highPrefix
+					}
+				} else {
+					seekTarget = []byte{r.expectedType + 1}
+				}
+				k, _ = c.Seek(seekTarget)
+				if k == nil {
+					k, _ = c.Last()
+				} else {
+					k, _ = c.Prev()
+				}
 			}
 		} else {
 			k, _ = c.Seek(r.lastKey)
@@ -1029,10 +1218,17 @@ func (r *shardIndexReader) nextKey() ([]byte, bool) {
 		}
 
 		for len(r.buf) < batchSize && k != nil {
-			keyCopy := make([]byte, len(k))
-			copy(keyCopy, k)
-			r.buf = append(r.buf, keyCopy)
-			r.lastKey = append(r.lastKey[:0], k...)
+			inRange, stopScan := r.checkBounds(k)
+			if stopScan {
+				r.eof = true
+				return nil
+			}
+			if inRange {
+				keyCopy := make([]byte, len(k))
+				copy(keyCopy, k)
+				r.buf = append(r.buf, keyCopy)
+				r.lastKey = append(r.lastKey[:0], k...)
+			}
 			if r.desc {
 				k, _ = c.Prev()
 			} else {
@@ -1056,14 +1252,15 @@ func (r *shardIndexReader) nextKey() ([]byte, bool) {
 	return k, true
 }
 
-// StreamByIndex itera globalmente ordenado mediante un K-Way Merge con Heap (O(log K)) y lectura por lotes,
-// evitando retener transacciones bbolt.View o bloqueos del motor mientras se ejecuta el callback.
-func (s *DiskStore) StreamByIndex(field string, desc bool, cb func(key string) bool) bool {
-	bucketName, ok := s.indexes.GetBucketName(field)
-	if !ok {
-		return false
-	}
-
+func (s *DiskStore) streamByIndexInternal(
+	bucketName string,
+	bounded bool,
+	expectedType byte,
+	lowPrefix, highPrefix []byte,
+	lInc, hInc bool,
+	desc bool,
+	cb func(key string) bool,
+) bool {
 	engineMu.RLock()
 	if !engineOpen {
 		engineMu.RUnlock()
@@ -1081,9 +1278,15 @@ func (s *DiskStore) StreamByIndex(field string, desc bool, cb func(key string) b
 
 	for i := 0; i < numShards; i++ {
 		readers[i] = &shardIndexReader{
-			shardID:    i,
-			bucketName: idxBucketBytes,
-			desc:       desc,
+			shardID:       i,
+			bucketName:    idxBucketBytes,
+			desc:          desc,
+			bounded:       bounded,
+			expectedType:  expectedType,
+			lowPrefix:     lowPrefix,
+			highPrefix:    highPrefix,
+			lowInclusive:  lInc,
+			highInclusive: hInc,
 		}
 		if k, hasKey := readers[i].nextKey(); hasKey {
 			pq.entries = append(pq.entries, mergeHeapEntry{shardID: i, key: k})
@@ -1107,12 +1310,66 @@ func (s *DiskStore) StreamByIndex(field string, desc bool, cb func(key string) b
 	return true
 }
 
+// StreamByIndex itera globalmente ordenado mediante un K-Way Merge con Heap (O(log K)) y lectura por lotes,
+// evitando retener transacciones bbolt.View o bloqueos del motor mientras se ejecuta el callback.
+func (s *DiskStore) StreamByIndex(field string, desc bool, cb func(key string) bool) bool {
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return false
+	}
+	return s.streamByIndexInternal(bucketName, false, 0, nil, nil, false, false, desc, cb)
+}
+
+// StreamByIndexRange itera globalmente ordenado en ASC o DESC buscando directamente los límites [low, high]
+// en cada shard en O(log N) mediante K-Way Merge, permitiendo saltar OFFSET directamente sobre el índice.
+func (s *DiskStore) StreamByIndexRange(field string, low, high any, lInc, hInc bool, desc bool, cb func(key string) bool) bool {
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return false
+	}
+	if low == nil && high == nil {
+		return s.streamByIndexInternal(bucketName, false, 0, nil, nil, false, false, desc, cb)
+	}
+
+	var lowPrefix, highPrefix []byte
+	var expectedType byte
+	if low != nil {
+		lowPrefix = encodeIndexPrefix(low)
+		if lowPrefix == nil {
+			return false
+		}
+		expectedType = lowPrefix[0]
+	}
+	if high != nil {
+		highPrefix = encodeIndexPrefix(high)
+		if highPrefix == nil {
+			return false
+		}
+		if expectedType == 0 {
+			expectedType = highPrefix[0]
+		} else if expectedType != highPrefix[0] {
+			return false
+		}
+	}
+	if expectedType == 0 {
+		return false
+	}
+	if lowPrefix != nil && highPrefix != nil {
+		cmp := bytes.Compare(lowPrefix, highPrefix)
+		if cmp > 0 || (cmp == 0 && (!lInc || !hInc)) {
+			return true
+		}
+	}
+
+	return s.streamByIndexInternal(bucketName, true, expectedType, lowPrefix, highPrefix, lInc, hInc, desc, cb)
+}
+
 // =========================================================
 // MÉTODOS DE CONTROL DE ÍNDICES Y CATÁLOGO CON BACKFILL
 // =========================================================
 
-// backfillIndexBucketTx crea/reinicia el bucket de índice canónico en una transacción bbolt
-// y lo puebla completamente desde los documentos actuales del shard usando el formato binario actual.
+// backfillIndexBucketTx crea/reinicia el bucket de índice canónico (y su bucket auxiliar case-folded _idx_ci_)
+// en una transacción bbolt y los puebla completamente desde los documentos actuales del shard.
 func backfillIndexBucketTx(tx *bbolt.Tx, colName, field, bucketName string) error {
 	colB, err := tx.CreateBucketIfNotExists([]byte(colName))
 	if err != nil {
@@ -1128,6 +1385,19 @@ func backfillIndexBucketTx(tx *bbolt.Tx, colName, field, bucketName string) erro
 		return fmt.Errorf("failed to create index bucket '%s': %w", bucketName, err)
 	}
 
+	var ciB *bbolt.Bucket
+	if ciBucketName, hasCI := CIIndexBucketFromCanonical(bucketName); hasCI {
+		ciBucketBytes := []byte(ciBucketName)
+		if err := tx.DeleteBucket(ciBucketBytes); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+			return fmt.Errorf("failed to reset case-insensitive index bucket '%s': %w", ciBucketName, err)
+		}
+		ciB, err = tx.CreateBucket(ciBucketBytes)
+		if err != nil {
+			return fmt.Errorf("failed to create case-insensitive index bucket '%s': %w", ciBucketName, err)
+		}
+	}
+
+	fieldsSlice := []string{field}
 	c := colB.Cursor()
 	for k, v := c.First(); k != nil; k, v = c.Next() {
 		var rec ItemRecord
@@ -1135,7 +1405,7 @@ func backfillIndexBucketTx(tx *bbolt.Tx, colName, field, bucketName string) erro
 			return fmt.Errorf("failed to decode document '%s' during index backfill: %w", string(k), err)
 		}
 		docKey := string(k)
-		vals := extractIndexedValuesWithID(docKey, rec.Value, []string{field})
+		vals := extractIndexedValuesWithID(docKey, rec.Value, fieldsSlice)
 		if val, hasVal := vals[field]; hasVal {
 			if idxKey := encodeIndexKey(val, docKey); len(idxKey) > 0 {
 				if len(idxKey) > MaxBboltKeySize {
@@ -1143,6 +1413,55 @@ func backfillIndexBucketTx(tx *bbolt.Tx, colName, field, bucketName string) erro
 				}
 				if err := idxB.Put(idxKey, []byte{}); err != nil {
 					return fmt.Errorf("failed to insert backfilled index key: %w", err)
+				}
+			}
+			if ciB != nil {
+				if ciKey, isStr := encodeCIIndexKey(val, docKey); isStr {
+					if len(ciKey) > MaxBboltKeySize {
+						return fmt.Errorf("%w: case-insensitive index key on field '%s' for doc '%s' exceeds %d bytes", ErrInvalidKey, field, docKey, MaxBboltKeySize)
+					}
+					if err := ciB.Put(ciKey, []byte{}); err != nil {
+						return fmt.Errorf("failed to insert backfilled case-insensitive index key: %w", err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// backfillCIIndexBucketTx crea/migra únicamente el bucket auxiliar case-folded (_idx_ci_) para discos
+// o backups preexistentes que ya tenían el bucket canónico poblado.
+func backfillCIIndexBucketTx(tx *bbolt.Tx, colName, field, ciBucketName string) error {
+	colB, err := tx.CreateBucketIfNotExists([]byte(colName))
+	if err != nil {
+		return fmt.Errorf("failed to ensure collection bucket '%s': %w", colName, err)
+	}
+	ciBucketBytes := []byte(ciBucketName)
+	if err := tx.DeleteBucket(ciBucketBytes); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+		return fmt.Errorf("failed to reset case-insensitive index bucket '%s': %w", ciBucketName, err)
+	}
+	ciB, err := tx.CreateBucket(ciBucketBytes)
+	if err != nil {
+		return fmt.Errorf("failed to create case-insensitive index bucket '%s': %w", ciBucketName, err)
+	}
+
+	fieldsSlice := []string{field}
+	c := colB.Cursor()
+	for k, v := c.First(); k != nil; k, v = c.Next() {
+		var rec ItemRecord
+		if err := UnmarshalRecord(v, &rec); err != nil {
+			return fmt.Errorf("failed to decode document '%s' during CI index backfill: %w", string(k), err)
+		}
+		docKey := string(k)
+		vals := extractIndexedValuesWithID(docKey, rec.Value, fieldsSlice)
+		if val, hasVal := vals[field]; hasVal {
+			if ciKey, isStr := encodeCIIndexKey(val, docKey); isStr {
+				if len(ciKey) > MaxBboltKeySize {
+					return fmt.Errorf("%w: case-insensitive index key on field '%s' for doc '%s' exceeds %d bytes", ErrInvalidKey, field, docKey, MaxBboltKeySize)
+				}
+				if err := ciB.Put(ciKey, []byte{}); err != nil {
+					return fmt.Errorf("failed to insert backfilled case-insensitive index key: %w", err)
 				}
 			}
 		}
@@ -1174,6 +1493,7 @@ func (s *DiskStore) CreateIndex(field string) error {
 		bucketName = FormatIndexBucketName(colName, field)
 	}
 	idxBucketBytes := []byte(bucketName)
+	ciBucketName, hasCI := CIIndexBucketFromCanonical(bucketName)
 	now := time.Now().UTC()
 
 	prevCatalogByShard := make(map[int]*CollectionCatalogEntry, TotalShards)
@@ -1186,6 +1506,11 @@ func (s *DiskStore) CreateIndex(field string) error {
 				if !alreadyTracked {
 					if err := tx.DeleteBucket(idxBucketBytes); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
 						return err
+					}
+					if hasCI {
+						if err := tx.DeleteBucket([]byte(ciBucketName)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+							return err
+						}
 					}
 				}
 				if prevCat != nil {
@@ -1273,11 +1598,17 @@ func (s *DiskStore) DeleteIndex(field string) error {
 		bucketName = FormatIndexBucketName(colName, field)
 	}
 	idxBucketBytes := []byte(bucketName)
+	ciBucketName, hasCI := CIIndexBucketFromCanonical(bucketName)
 
 	for i := 0; i < TotalShards; i++ {
 		err := GlobalDBs[i].Update(func(tx *bbolt.Tx) error {
 			if err := tx.DeleteBucket(idxBucketBytes); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
 				return fmt.Errorf("failed to delete index bucket '%s': %w", bucketName, err)
+			}
+			if hasCI {
+				if err := tx.DeleteBucket([]byte(ciBucketName)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+					return fmt.Errorf("failed to delete case-insensitive index bucket '%s': %w", ciBucketName, err)
+				}
 			}
 
 			catEntry, err := loadCatalogEntryTx(tx, colName)
@@ -1291,6 +1622,11 @@ func (s *DiskStore) DeleteIndex(field string) error {
 						if idx.BucketName != "" && idx.BucketName != bucketName {
 							if err := tx.DeleteBucket([]byte(idx.BucketName)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
 								return err
+							}
+							if altCI, okAlt := CIIndexBucketFromCanonical(idx.BucketName); okAlt {
+								if err := tx.DeleteBucket([]byte(altCI)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+									return err
+								}
 							}
 						}
 						continue
@@ -1470,17 +1806,7 @@ func (s *DiskStore) GetGroupedCount(field string) (map[any]int, bool) {
 // MÉTODOS DE CARDINALIDAD (PARA EL QUERY PLANNER)
 // =========================================================
 
-// IndexCount cuenta cuántos documentos coinciden con un valor exacto en el índice.
-func (s *DiskStore) IndexCount(field string, value any) int {
-	bucketName, ok := s.indexes.GetBucketName(field)
-	if !ok {
-		return 0
-	}
-	prefix := encodeIndexPrefix(value)
-	if prefix == nil {
-		return 0
-	}
-
+func (s *DiskStore) countByPrefix(bucketName string, prefix []byte) int {
 	engineMu.RLock()
 	defer engineMu.RUnlock()
 
@@ -1488,10 +1814,29 @@ func (s *DiskStore) IndexCount(field string, value any) int {
 		return 0
 	}
 
+	idxBucketName := []byte(bucketName)
+
+	if TotalShards <= 8 {
+		count := 0
+		for shardID := 0; shardID < TotalShards; shardID++ {
+			_ = GlobalDBs[shardID].View(func(tx *bbolt.Tx) error {
+				b := tx.Bucket(idxBucketName)
+				if b == nil {
+					return nil
+				}
+				c := b.Cursor()
+				for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+					count++
+				}
+				return nil
+			})
+		}
+		return count
+	}
+
 	count := 0
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	idxBucketName := []byte(bucketName)
 
 	for i := 0; i < TotalShards; i++ {
 		wg.Add(1)
@@ -1516,6 +1861,36 @@ func (s *DiskStore) IndexCount(field string, value any) int {
 	}
 	wg.Wait()
 	return count
+}
+
+// IndexCount cuenta cuántos documentos coinciden con un valor exacto en el índice.
+func (s *DiskStore) IndexCount(field string, value any) int {
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return 0
+	}
+	prefix := encodeIndexPrefix(value)
+	if prefix == nil {
+		return 0
+	}
+	return s.countByPrefix(bucketName, prefix)
+}
+
+// IndexPrefixCICount cuenta cuántos documentos string coinciden con un prefijo case-insensitive en _idx_ci_.
+func (s *DiskStore) IndexPrefixCICount(field string, prefix string) int {
+	if prefix == "" {
+		return 0
+	}
+	bucketName, ok := s.indexes.GetBucketName(field)
+	if !ok {
+		return 0
+	}
+	ciBucket, hasCI := CIIndexBucketFromCanonical(bucketName)
+	if !hasCI {
+		return 0
+	}
+	rawPrefix := encodeStringPrefixRaw(CanonicalCaseFold(prefix))
+	return s.countByPrefix(ciBucket, rawPrefix)
 }
 
 // IndexRangeCount cuenta cuántos documentos caen dentro de un rango del mismo tipo en el índice.

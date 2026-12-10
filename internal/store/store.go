@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"compress/zlib"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 )
 
 const (
@@ -137,6 +139,101 @@ func UnmarshalRecord(data []byte, rec *ItemRecord) error {
 	}
 }
 
+// UnmarshalRecordValue extrae el payload BSON del documento almacenado en ItemRecord sin reflexión,
+// devolviendo siempre una copia segura e independiente de mmap (y descomprimiendo si comp == 1).
+func UnmarshalRecordValue(data []byte) ([]byte, error) {
+	if len(data) < 5 {
+		return nil, errors.New("truncated record BSON")
+	}
+	docLen := int(int32(binary.LittleEndian.Uint32(data[:4])))
+	if docLen != len(data) || data[docLen-1] != 0x00 {
+		return nil, errors.New("corrupted record BSON envelope")
+	}
+
+	var valSlice []byte
+	var compType int32
+	pos := 4
+	end := docLen - 1
+
+	for pos < end {
+		t := bsontype.Type(data[pos])
+		pos++
+
+		// Leer nombre del campo terminado en 0x00.
+		nulRel := bytes.IndexByte(data[pos:end], 0x00)
+		if nulRel < 0 {
+			return nil, errors.New("corrupted record field name")
+		}
+		keyStart := pos
+		keyEnd := pos + nulRel
+		pos = keyEnd + 1
+
+		switch t {
+		case bsontype.Binary:
+			if pos+5 > end {
+				return nil, errors.New("truncated binary field in record")
+			}
+			binLen := int(int32(binary.LittleEndian.Uint32(data[pos : pos+4])))
+			pos += 5 // length (4) + subtype (1)
+			if binLen < 0 || pos+binLen > end {
+				return nil, errors.New("invalid binary length in record")
+			}
+			if keyEnd-keyStart == 1 && data[keyStart] == 'v' {
+				valSlice = data[pos : pos+binLen]
+			}
+			pos += binLen
+
+		case bsontype.DateTime, bsontype.Int64, bsontype.Double, bsontype.Timestamp:
+			if pos+8 > end {
+				return nil, errors.New("truncated 64-bit field in record")
+			}
+			if keyEnd-keyStart == 4 && string(data[keyStart:keyEnd]) == "comp" && t == bsontype.Int64 {
+				compType = int32(binary.LittleEndian.Uint64(data[pos : pos+8]))
+			}
+			pos += 8
+
+		case bsontype.Int32:
+			if pos+4 > end {
+				return nil, errors.New("truncated int32 field in record")
+			}
+			if keyEnd-keyStart == 4 && string(data[keyStart:keyEnd]) == "comp" {
+				compType = int32(binary.LittleEndian.Uint32(data[pos : pos+4]))
+			}
+			pos += 4
+
+		case bsontype.Boolean:
+			if pos+1 > end {
+				return nil, errors.New("truncated bool field in record")
+			}
+			pos++
+
+		case bsontype.Null, bsontype.Undefined:
+			// 0 bytes
+
+		default:
+			// Fallback seguro al decodificador BSON completo ante cualquier tipo inesperado.
+			var rec ItemRecord
+			if err := UnmarshalRecord(data, &rec); err != nil {
+				return nil, err
+			}
+			out := make([]byte, len(rec.Value))
+			copy(out, rec.Value)
+			return out, nil
+		}
+	}
+
+	switch compType {
+	case 0:
+		out := make([]byte, len(valSlice))
+		copy(out, valSlice)
+		return out, nil
+	case 1:
+		return decompressBytes(valSlice)
+	default:
+		return nil, fmt.Errorf("unsupported record compression type: %d", compType)
+	}
+}
+
 // DataStore define el contrato de almacenamiento particionado e indexado en disco.
 type DataStore interface {
 	Set(key string, value []byte) error
@@ -154,8 +251,12 @@ type DataStore interface {
 	ListIndexes() []string
 	HasIndex(field string) bool
 	Lookup(field string, value any) ([]string, bool)
+	LookupCapped(field string, value any, maxKeys int) ([]string, bool, bool)
 	LookupRange(field string, low, high any, lowInclusive, highInclusive bool) ([]string, bool)
+	LookupPrefixCI(field string, prefix string) ([]string, bool)
+	LookupPrefixCICapped(field string, prefix string, maxKeys int) ([]string, bool, bool)
 	StreamByIndex(field string, descending bool, callback func(key string) bool) bool
+	StreamByIndexRange(field string, low, high any, lowInclusive, highInclusive bool, descending bool, callback func(key string) bool) bool
 	Update(key string, newValue []byte) error
 	Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error)
 	UpdateMany(patches map[string][]byte) (int, []string, error)
@@ -163,4 +264,5 @@ type DataStore interface {
 	GetGroupedCount(field string) (map[any]int, bool)
 	IndexCount(field string, value any) int
 	IndexRangeCount(field string, low, high any, lowInclusive, highInclusive bool) int
+	IndexPrefixCICount(field string, prefix string) int
 }

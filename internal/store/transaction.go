@@ -253,13 +253,221 @@ type colKey struct {
 	key string
 }
 
-// Commit ejecuta un protocolo Two-Phase Commit (2PC) real coordinado mediante GlobalWALDB con LSN monotónico:
+var errTxNoOp = errors.New("transaction produced no physical mutations")
+
+type txKeyOpsGroup struct {
+	target colKey
+	ops    []WriteOperation
+}
+
+// buildShardMutationsTx valida el estado vivo en dbTx, pliega el WriteSet con read-your-own-writes
+// y genera el conjunto determinista de mutaciones de datos e índices para una partición.
+func buildShardMutationsTx(
+	dbTx *bbolt.Tx,
+	shardGroups []*txKeyOpsGroup,
+	colIndexSnapshots map[string]map[string]string,
+	now time.Time,
+) ([]ShardMutation, error) {
+	shardMutations := make([]ShardMutation, 0, len(shardGroups)*2)
+
+	for _, grp := range shardGroups {
+		colBytes := []byte(grp.target.col)
+		keyBytes := []byte(grp.target.key)
+
+		var oldRec ItemRecord
+		var originallyExisted bool
+		if b := dbTx.Bucket(colBytes); b != nil {
+			if existingBytes := b.Get(keyBytes); existingBytes != nil {
+				if err := UnmarshalRecord(existingBytes, &oldRec); err != nil {
+					return nil, fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, err)
+				}
+				originallyExisted = true
+			}
+		}
+
+		currExists := originallyExisted
+		var currVal []byte
+		if originallyExisted {
+			currVal = oldRec.Value
+		}
+		var currDoc bson.M
+		docDirty := false
+
+		// Simular secuencia cronológica de operaciones sobre esta clave (Read-Your-Own-Writes)
+		// manteniendo currDoc en memoria para evitar marshals/unmarshals intermedios redundantes.
+		for _, op := range grp.ops {
+			switch op.OpType {
+			case OpTypeSet:
+				if currExists {
+					return nil, fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
+				}
+				var data bson.M
+				if err := bson.Unmarshal(op.Value, &data); err != nil || data == nil {
+					return nil, fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+				}
+				data[globalconst.ID] = op.Key
+				data[globalconst.CREATED_AT] = now
+				data[globalconst.UPDATED_AT] = now
+				currDoc = data
+				currVal = nil
+				docDirty = true
+				currExists = true
+
+			case OpTypeUpdate:
+				if !currExists {
+					return nil, fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+				}
+				var patchDoc bson.M
+				if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
+					return nil, fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+				}
+				if currDoc == nil {
+					if len(currVal) > 0 {
+						if err := bson.Unmarshal(currVal, &currDoc); err != nil || currDoc == nil {
+							return nil, fmt.Errorf("commit failed: corrupted current document '%s': %w", op.Key, err)
+						}
+					} else {
+						currDoc = make(bson.M)
+					}
+				}
+				preservedCreated, hasPreservedCreated := currDoc[globalconst.CREATED_AT]
+				for k, v := range patchDoc {
+					if k != globalconst.ID && k != globalconst.CREATED_AT {
+						currDoc[k] = v
+					}
+				}
+				currDoc[globalconst.ID] = op.Key
+				if hasPreservedCreated && preservedCreated != nil {
+					currDoc[globalconst.CREATED_AT] = preservedCreated
+				} else if originallyExisted && !oldRec.CreatedAt.IsZero() {
+					currDoc[globalconst.CREATED_AT] = oldRec.CreatedAt
+				} else {
+					currDoc[globalconst.CREATED_AT] = now
+				}
+				currDoc[globalconst.UPDATED_AT] = now
+				docDirty = true
+				currExists = true
+
+			case OpTypeDelete:
+				if !currExists {
+					return nil, fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+				}
+				currDoc = nil
+				currVal = nil
+				docDirty = false
+				currExists = false
+			}
+		}
+
+		if currExists && docDirty {
+			encoded, err := bson.Marshal(currDoc)
+			if err != nil {
+				return nil, fmt.Errorf("commit failed: marshal error for key '%s': %w", grp.target.key, err)
+			}
+			currVal = encoded
+		}
+
+		idxBuckets := colIndexSnapshots[grp.target.col]
+
+		switch {
+		case !originallyExisted && !currExists:
+			// Ejemplo: SET seguido de DELETE sobre una clave nueva -> efecto neto nulo.
+			continue
+
+		case !originallyExisted && currExists:
+			recBytes, err := MarshalRecord(ItemRecord{
+				Value:     currVal,
+				CreatedAt: now,
+				Version:   1,
+			})
+			if err != nil {
+				return nil, err
+			}
+			_, idxPuts, err := computeIndexMutations(grp.target.key, nil, false, currVal, true, idxBuckets)
+			if err != nil {
+				return nil, err
+			}
+			shardMutations = append(shardMutations, ShardMutation{
+				Bucket: colBytes,
+				Key:    keyBytes,
+				Value:  recBytes,
+			})
+			shardMutations = append(shardMutations, idxPuts...)
+
+		case originallyExisted && currExists:
+			preservedRecCreated := oldRec.CreatedAt
+			if preservedRecCreated.IsZero() {
+				preservedRecCreated = now
+			}
+			recBytes, err := MarshalRecord(ItemRecord{
+				Value:     currVal,
+				CreatedAt: preservedRecCreated,
+				Version:   oldRec.Version + 1,
+			})
+			if err != nil {
+				return nil, err
+			}
+			idxDels, idxPuts, err := computeIndexMutations(grp.target.key, oldRec.Value, true, currVal, true, idxBuckets)
+			if err != nil {
+				return nil, err
+			}
+			shardMutations = append(shardMutations, ShardMutation{
+				Bucket: colBytes,
+				Key:    keyBytes,
+				Value:  recBytes,
+			})
+			shardMutations = append(shardMutations, idxDels...)
+			shardMutations = append(shardMutations, idxPuts...)
+
+		case originallyExisted && !currExists:
+			idxDels, _, err := computeIndexMutations(grp.target.key, oldRec.Value, true, nil, false, idxBuckets)
+			if err != nil {
+				return nil, err
+			}
+			shardMutations = append(shardMutations, ShardMutation{
+				Bucket:   colBytes,
+				Key:      keyBytes,
+				IsDelete: true,
+			})
+			shardMutations = append(shardMutations, idxDels...)
+		}
+	}
+
+	return shardMutations, nil
+}
+
+// applyShardMutationsTx aplica directamente un lote de mutaciones dentro de una bbolt.Tx abierta.
+func applyShardMutationsTx(dbTx *bbolt.Tx, mutations []ShardMutation) error {
+	for _, m := range mutations {
+		if m.IsDelete {
+			if b := dbTx.Bucket(m.Bucket); b != nil {
+				if err := b.Delete(m.Key); err != nil {
+					return fmt.Errorf("failed to delete key in bucket '%s': %w", m.Bucket, err)
+				}
+			}
+		} else {
+			b, err := dbTx.CreateBucketIfNotExists(m.Bucket)
+			if err != nil {
+				return fmt.Errorf("failed to ensure bucket '%s': %w", m.Bucket, err)
+			}
+			if err := b.Put(m.Key, m.Value); err != nil {
+				return fmt.Errorf("failed to put key in bucket '%s': %w", m.Bucket, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Commit aplica la transacción de forma atómica y duradera:
 //
 //	0. Pre-crea colecciones nuevas (si aún no existen) fuera de engineMu.RLock() sin alterar tx.State.
 //	1. Adquiere engineMu.RLock() ANTES de verificar tx.State == StateActive, pasar a StateCommitted,
 //	   validar colecciones y capturar colIndexSnapshots (elimina TOCTOU con DDL/UnifiedRestore).
+//	   Si 0 shards tienen mutaciones (TX vacía / solo lectura), confirma en memoria sin I/O.
 //	2. Adquiere ShardLocks en orden estrictamente ascendente (0..N-1).
-//	3. Fase 1 (PREPARE): Valida cada clave (soportando read-your-own-writes), calcula el plan físico exacto
+//	2b. Fast-Path 1PC (1 único shard): ejecuta validación RYW + escritura de documentos e índices en una
+//	   única transacción bbolt.Update atómica y duradera sobre ese shard (1 fsync, sin WAL coordinador).
+//	3. Fase 1 (PREPARE, 2+ shards): Valida cada clave (soportando read-your-own-writes), calcula el plan físico exacto
 //	   (documento + diff de índices + Version++ + CreatedAt preservado) y persiste en _2pc_prepared y GlobalWALDB (LSN).
 //	4. Punto de Commit Atómico: Transición PREPARED -> COMMITTED con fsync en GlobalWALDB bajo clave LSN monotónica.
 //	5. Fase 2 (APPLY): Aplica los planes con reintentos breves manteniendo ShardLocks; ante fallo persistente o error al
@@ -380,12 +588,8 @@ func (tm *TransactionManager) Commit(txID string) error {
 	tm.cm.mu.RUnlock()
 
 	// Agrupar operaciones cronológicamente por (colección, llave) y partición.
-	type keyOpsGroup struct {
-		target colKey
-		ops    []WriteOperation
-	}
-	groupsByShard := make(map[int][]*keyOpsGroup)
-	groupLookup := make(map[colKey]*keyOpsGroup)
+	groupsByShard := make(map[int][]*txKeyOpsGroup)
+	groupLookup := make(map[colKey]*txKeyOpsGroup)
 	var touchedShards []int
 
 	for _, op := range writeSetToProcess {
@@ -396,7 +600,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 			if _, shardSeen := groupsByShard[shardID]; !shardSeen {
 				touchedShards = append(touchedShards, shardID)
 			}
-			grp = &keyOpsGroup{target: ck}
+			grp = &txKeyOpsGroup{target: ck}
 			groupLookup[ck] = grp
 			groupsByShard[shardID] = append(groupsByShard[shardID], grp)
 		}
@@ -416,6 +620,37 @@ func (tm *TransactionManager) Commit(txID string) error {
 	}()
 
 	now := time.Now().UTC()
+
+	// 2b. FAST-PATH 1PC (1 único shard):
+	// La atomicidad y durabilidad ACID ya están garantizadas por el B+Tree Copy-on-Write y fsync
+	// del propio archivo bbolt del shard, omitiendo los fsyncs redundantes del WAL coordinador 2PC.
+	if len(touchedShards) == 1 {
+		sID := touchedShards[0]
+		shardGroups := groupsByShard[sID]
+
+		err := GlobalDBs[sID].Update(func(dbTx *bbolt.Tx) error {
+			shardMutations, err := buildShardMutationsTx(dbTx, shardGroups, colIndexSnapshots, now)
+			if err != nil {
+				return err
+			}
+			if len(shardMutations) == 0 {
+				return errTxNoOp
+			}
+			return applyShardMutationsTx(dbTx, shardMutations)
+		})
+		if err != nil && !errors.Is(err, errTxNoOp) {
+			_ = tm.Rollback(txID)
+			return err
+		}
+
+		tm.mu.Lock()
+		delete(tm.transactions, txID)
+		tm.mu.Unlock()
+
+		slog.Debug("Transaction committed atomically via 1PC single-shard fast-path", "txID", txID, "shard", sID)
+		return nil
+	}
+
 	preparedPlans := make([]ShardPreparedPlan, 0, len(touchedShards))
 	var preparedShardIDs []int
 	var lsn uint64
@@ -444,7 +679,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 		}
 	}
 
-	// 3. FASE 1 (PREPARE): Validar estado, plegar WriteSet con read-your-own-writes y persistir plan en _2pc_prepared.
+	// 3. FASE 1 (PREPARE, 2+ shards): Validar estado, plegar WriteSet con read-your-own-writes y persistir plan en _2pc_prepared.
 	for _, sID := range touchedShards {
 		if hookErr := run2PCFaultHook("before_shard_prepare", sID); hookErr != nil {
 			if !errors.Is(hookErr, errSimulated2PCCrash) {
@@ -455,178 +690,11 @@ func (tm *TransactionManager) Commit(txID string) error {
 		}
 
 		shardGroups := groupsByShard[sID]
-		var shardMutations []ShardMutation
 
 		prepErr := GlobalDBs[sID].Update(func(dbTx *bbolt.Tx) error {
-			for _, grp := range shardGroups {
-				colBytes := []byte(grp.target.col)
-				keyBytes := []byte(grp.target.key)
-
-				var oldRec ItemRecord
-				var originallyExisted bool
-				if b := dbTx.Bucket(colBytes); b != nil {
-					if existingBytes := b.Get(keyBytes); existingBytes != nil {
-						if err := UnmarshalRecord(existingBytes, &oldRec); err != nil {
-							return fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, err)
-						}
-						originallyExisted = true
-					}
-				}
-
-				// extraer created_at original del BSON previo si existía.
-				var originalDocCreatedAt any
-				if originallyExisted && len(oldRec.Value) > 0 {
-					var prevDoc bson.M
-					if err := bson.Unmarshal(oldRec.Value, &prevDoc); err == nil && prevDoc != nil {
-						originalDocCreatedAt = prevDoc[globalconst.CREATED_AT]
-					}
-				}
-
-				currExists := originallyExisted
-				var currVal []byte
-				if originallyExisted {
-					currVal = oldRec.Value
-				}
-
-				// Simular secuencia cronológica de operaciones sobre esta clave (Read-Your-Own-Writes).
-				for _, op := range grp.ops {
-					switch op.OpType {
-					case OpTypeSet:
-						if currExists {
-							return fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
-						}
-						var data bson.M
-						if err := bson.Unmarshal(op.Value, &data); err != nil || data == nil {
-							return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
-						}
-						data[globalconst.ID] = op.Key
-						data[globalconst.CREATED_AT] = now
-						data[globalconst.UPDATED_AT] = now
-						if originalDocCreatedAt == nil {
-							originalDocCreatedAt = now
-						}
-						encoded, err := bson.Marshal(data)
-						if err != nil {
-							return fmt.Errorf("commit failed: marshal error for key '%s': %w", op.Key, err)
-						}
-						currVal = encoded
-						currExists = true
-
-					case OpTypeUpdate:
-						if !currExists {
-							return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
-						}
-						var patchDoc bson.M
-						if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
-							return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
-						}
-						// Fusionar sobre currVal actual para soportar múltiples UPDATE o SET+UPDATE en la misma TX.
-						var baseDoc bson.M
-						if len(currVal) > 0 {
-							if err := bson.Unmarshal(currVal, &baseDoc); err != nil || baseDoc == nil {
-								return fmt.Errorf("commit failed: corrupted current document '%s': %w", op.Key, err)
-							}
-						} else {
-							baseDoc = make(bson.M)
-						}
-						preservedCreated, hasPreservedCreated := baseDoc[globalconst.CREATED_AT]
-						for k, v := range patchDoc {
-							if k != globalconst.ID && k != globalconst.CREATED_AT {
-								baseDoc[k] = v
-							}
-						}
-						baseDoc[globalconst.ID] = op.Key
-						if hasPreservedCreated && preservedCreated != nil {
-							baseDoc[globalconst.CREATED_AT] = preservedCreated
-						} else if originalDocCreatedAt != nil {
-							baseDoc[globalconst.CREATED_AT] = originalDocCreatedAt
-						} else if originallyExisted && !oldRec.CreatedAt.IsZero() {
-							baseDoc[globalconst.CREATED_AT] = oldRec.CreatedAt
-						} else {
-							baseDoc[globalconst.CREATED_AT] = now
-						}
-						baseDoc[globalconst.UPDATED_AT] = now
-
-						encoded, err := bson.Marshal(baseDoc)
-						if err != nil {
-							return fmt.Errorf("commit failed: marshal error for key '%s': %w", op.Key, err)
-						}
-						currVal = encoded
-						currExists = true
-
-					case OpTypeDelete:
-						if !currExists {
-							return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
-						}
-						currVal = nil
-						currExists = false
-					}
-				}
-
-				idxBuckets := colIndexSnapshots[grp.target.col]
-
-				switch {
-				case !originallyExisted && !currExists:
-					// Ejemplo: SET seguido de DELETE sobre una clave nueva -> efecto neto nulo.
-					continue
-
-				case !originallyExisted && currExists:
-					recBytes, err := MarshalRecord(ItemRecord{
-						Value:     currVal,
-						CreatedAt: now,
-						Version:   1,
-					})
-					if err != nil {
-						return err
-					}
-					_, idxPuts, err := computeIndexMutations(grp.target.key, nil, false, currVal, true, idxBuckets)
-					if err != nil {
-						return err
-					}
-					shardMutations = append(shardMutations, ShardMutation{
-						Bucket: colBytes,
-						Key:    keyBytes,
-						Value:  recBytes,
-					})
-					shardMutations = append(shardMutations, idxPuts...)
-
-				case originallyExisted && currExists:
-					preservedRecCreated := oldRec.CreatedAt
-					if preservedRecCreated.IsZero() {
-						preservedRecCreated = now
-					}
-					recBytes, err := MarshalRecord(ItemRecord{
-						Value:     currVal,
-						CreatedAt: preservedRecCreated,
-						Version:   oldRec.Version + 1,
-					})
-					if err != nil {
-						return err
-					}
-					idxDels, idxPuts, err := computeIndexMutations(grp.target.key, oldRec.Value, true, currVal, true, idxBuckets)
-					if err != nil {
-						return err
-					}
-					shardMutations = append(shardMutations, ShardMutation{
-						Bucket: colBytes,
-						Key:    keyBytes,
-						Value:  recBytes,
-					})
-					shardMutations = append(shardMutations, idxDels...)
-					shardMutations = append(shardMutations, idxPuts...)
-
-				case originallyExisted && !currExists:
-					idxDels, _, err := computeIndexMutations(grp.target.key, oldRec.Value, true, nil, false, idxBuckets)
-					if err != nil {
-						return err
-					}
-					shardMutations = append(shardMutations, ShardMutation{
-						Bucket:   colBytes,
-						Key:      keyBytes,
-						IsDelete: true,
-					})
-					shardMutations = append(shardMutations, idxDels...)
-				}
+			shardMutations, err := buildShardMutationsTx(dbTx, shardGroups, colIndexSnapshots, now)
+			if err != nil {
+				return err
 			}
 
 			plan := ShardPreparedPlan{

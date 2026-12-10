@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"strings"
 	"time"
+	"unicode"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -158,6 +160,104 @@ func encodeInt64Components(i int64) (uint64, uint64, bool) {
 // IndexNull devuelve el marcador tipado para consultar entradas Null/ausentes en un índice secundario.
 func IndexNull() any {
 	return indexNullValue
+}
+
+// CanonicalCaseFold normaliza un string a su representante canónico bajo equivalencia
+// unicode.SimpleFold (100% consistente con Go regexp (?i)), con camino rápido sin decodificación UTF-8 para ASCII.
+func CanonicalCaseFold(s string) string {
+	asciiOnly := true
+	needsFold := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			asciiOnly = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			needsFold = true
+		}
+	}
+	if asciiOnly {
+		if !needsFold {
+			return s
+		}
+		buf := make([]byte, len(s))
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return string(buf)
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(canonicalFoldRune(r))
+	}
+	return b.String()
+}
+
+// canonicalFoldRune devuelve un representante determinista único para toda la órbita unicode.SimpleFold de r.
+// Para letras ASCII ('A'..'Z', 'a'..'z', 'ſ', 'K') selecciona el carácter ASCII minúsculo ('a'..'z');
+// para otras órbitas selecciona el rune mínimo de la órbita (invariante bajo permutación de entrada).
+func canonicalFoldRune(r rune) rune {
+	if r < 0x80 {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}
+	best := r
+	var asciiLower rune
+	for f := unicode.SimpleFold(r); f != r && f != 0; f = unicode.SimpleFold(f) {
+		if f >= 'a' && f <= 'z' {
+			asciiLower = f
+		}
+		if f < best {
+			best = f
+		}
+	}
+	if asciiLower != 0 {
+		return asciiLower
+	}
+	return best
+}
+
+// encodeStringPrefixRaw codifica un prefijo de string SIN terminador 0x00,
+// de modo que bytes.HasPrefix(indexKey, prefix) coincida exactamente con todos los strings
+// que comienzan por s (independientemente de su longitud o de si contienen bytes nulos).
+func encodeStringPrefixRaw(s string) []byte {
+	escaped := escapeString([]byte(s))
+	res := make([]byte, 1+len(escaped))
+	res[0] = idxTypeString
+	copy(res[1:], escaped)
+	return res
+}
+
+// encodeCIIndexKey codifica la clave del índice auxiliar case-folded únicamente para valores string.
+// Valores no-string (números, booleanos, fechas, null) retornan (nil, false) sin ocupar espacio ni I/O.
+func encodeCIIndexKey(val any, docID string) ([]byte, bool) {
+	strVal, ok := val.(string)
+	if !ok {
+		return nil, false
+	}
+	return encodeIndexKey(CanonicalCaseFold(strVal), docID), true
+}
+
+// afterIndexPrefix devuelve el menor slice de bytes estrictamente mayor que cualquier clave
+// [prefix][docID] para el prefijo exacto dado (que siempre termina en 0x00), permitiendo Seek O(log N)
+// sobre límites exclusivos (>) y búsqueda descendente (<=).
+func afterIndexPrefix(prefix []byte) []byte {
+	if len(prefix) == 0 {
+		return nil
+	}
+	out := make([]byte, len(prefix))
+	copy(out, prefix)
+	out[len(out)-1] = 0x01
+	return out
 }
 
 // encodeIndexPrefix genera el prefijo binario tipado y ordenable para un valor escalar BSON.

@@ -183,7 +183,9 @@ func validateBackupFile(backupPath string) (*validatedBackupInfo, error) {
 				}
 
 			case strings.HasPrefix(bName, "_idx_"):
-				if _, _, isCanonical := ParseIndexBucketName(bName); isCanonical {
+				_, _, isCanonical := ParseIndexBucketName(bName)
+				_, _, isCI := ParseCIIndexBucketName(bName)
+				if isCanonical || isCI {
 					for k, _ := c.First(); k != nil; k, _ = c.Next() {
 						if len(k) == 0 || len(k) > MaxBboltKeySize {
 							return fmt.Errorf("%w: invalid index key length in '%s'", ErrInvalidBackup, bName)
@@ -362,6 +364,12 @@ func UnifiedRestore(backupPath string) error {
 		for _, idx := range entry.Indexes {
 			if _, presentInBackup := validated.canonicalIdxBuckets[idx.BucketName]; !presentInBackup {
 				markRebuild(colName, idx.Field, idx.BucketName)
+				continue
+			}
+			if ciBucket, hasCI := CIIndexBucketFromCanonical(idx.BucketName); hasCI {
+				if _, ciPresent := validated.canonicalIdxBuckets[ciBucket]; !ciPresent {
+					markRebuild(colName, idx.Field, idx.BucketName)
+				}
 			}
 		}
 	}
@@ -433,6 +441,11 @@ func UnifiedRestore(backupPath string) error {
 						if _, bErr := tx.CreateBucketIfNotExists([]byte(idx.BucketName)); bErr != nil {
 							return bErr
 						}
+						if ciBucket, hasCI := CIIndexBucketFromCanonical(idx.BucketName); hasCI {
+							if _, bErr := tx.CreateBucketIfNotExists([]byte(ciBucket)); bErr != nil {
+								return bErr
+							}
+						}
 					}
 				}
 				if cErr := saveCatalogEntryTx(tx, *entry); cErr != nil {
@@ -457,6 +470,9 @@ func UnifiedRestore(backupPath string) error {
 			if isIndex {
 				// Saltar buckets legacy o índices que serán reconstruidos por backfill desde los documentos reales.
 				colName, fieldName, isCanonical := ParseIndexBucketName(bucketName)
+				if !isCanonical {
+					colName, fieldName, isCanonical = ParseCIIndexBucketName(bucketName)
+				}
 				if !isCanonical {
 					return nil
 				}

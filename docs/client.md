@@ -1,174 +1,322 @@
-# 🚀 LunaDB CLI Client Documentation 🚀
+# LunaDB Interactive CLI Client Guide
 
-The `lunadb-client` is an interactive command-line interface (CLI) for direct, secure interaction with `lunadb-server` via its custom TLS-encrypted (TLS 1.2+) binary TCP protocol. Designed for speed, safety, and developer ergonomics, it seamlessly converts JSON to binary BSON while preserving exact 64-bit integer precision (`int64`).
-
-## ▶️ How to Run
-
-Start the client by providing the server address (`host:port` or `[ipv6]:port`, defaulting to `localhost:5876`) and optional username flag `-u`. Omitting `-p` prompts interactively for the password without exposing credentials in `ps` or shell history (or reads `LUNADB_PASSWORD` if set).
-
-**Locally:**
-
-> `./bin/lunadb-client`
->
-> `./bin/lunadb-client -u admin localhost:5876`
-
-**Docker 🐳:**
-
-> `docker exec -it <containerId> lunadb-client -u root localhost:5876`
-
-*💡 Pro-Tip for Payloads: You can pass inline JSON containing spaces directly on the command line (e.g. `{"status": "Pending Review"}`), quote arguments containing spaces (`"my secret password"`), or place `.json` files inside `./json/` (e.g. `payload.json`) for automatic resolution and tab-autocompletion.*
+The LunaDB CLI (`lunadb-client`) is an interactive, TLS-encrypted terminal client for managing collections, indexes, BSON documents, queries, ACID transactions, RBAC users, and server backups/restores.
 
 ---
 
-## 👥 User and Permission Management (`root` Only)
+## Table of Contents
 
-Authentication is required before executing any database command. Internal collections prefixed with `_` (`_system`, `_catalog`, `_idx_*`) are strictly isolated from direct CRUD, DDL, Query, and Lookup operations; user accounts are managed exclusively through these dedicated commands (which also trigger immediate session revocation on changes):
-
-- 🔐 **`login <username> [<password>]`**: Authenticates the connection with the server. Omit `<password>` for a hidden interactive prompt, or wrap passwords containing spaces in quotes (`"..."`). Sensitive commands are never written to the CLI history file.
-
-- ➕ **`user create <username> <password> <permissions_json|path>`**: Creates a new user with `"read"` or `"write"` collection permissions. Example: `user create salesuser "Strong Pass!" {"sales": "write", "products": "read"}`
-
-- 🔄 **`user update <username> <permissions_json|path>`**: Replaces an existing non-root user's permissions and refreshes active sessions. Example: `user update salesuser {"*": "read"}` *(Note: `"*"` applies only to user collections, never internal `_*` collections).*
-
-- 🗑️ **`user delete <username>`**: Permanently deletes a non-root user and immediately invalidates any active sessions for that user.
-
-- 🔑 **`update password <target_username> [<new_password>]`**: Updates a user's password (prompts interactively if `<new_password>` is omitted). Users can rotate their own password; `root` can rotate any user's password.
-
----
-
-## 🛡️ Admin & Maintenance (`root` Only)
-
-Low-level administrative operations restricted to `root` connected from `localhost`.
-
-- 📦 **`backup`**: Triggers an atomic, cross-shard consistent **Hot Backup** into the `backups/` directory without overwriting previous backup files.
-
-- 🔙 **`restore <backup_filename>`**: **Destructive Action!** Pre-validates the entire backup archive for structural and BSON/zlib integrity before acquiring a global write barrier, aborting active transactions, restoring all shards (including empty collections and `_catalog` metadata), and reloading all on-disk B-Tree index definitions.
+1. [Building & Launching the CLI](#1-building--launching-the-cli)
+2. [TLS Connection, Flags & Environment Variables](#2-tls-connection-flags--environment-variables)
+3. [Shell Features (Autocompletion, Quoting, JSON Files, History & `int64`)](#3-shell-features-autocompletion-quoting-json-files-history--int64)
+4. [Authentication & Session Commands](#4-authentication--session-commands)
+5. [Collection Management](#5-collection-management)
+6. [Index Management](#6-index-management)
+7. [Single & Bulk Document Operations](#7-single--bulk-document-operations)
+8. [Querying & `EXPLAIN`](#8-querying--explain)
+9. [ACID Transactions](#9-acid-transactions)
+10. [User Management (RBAC)](#10-user-management-rbac)
+11. [Server Backup & Restore (`root` Only)](#11-server-backup--restore-root-only)
 
 ---
 
-## 📦 Stateful Multi-Shard ACID Transactions
+## 1. Building & Launching the CLI
 
-LunaDB supports strict multi-shard ACID transactions backed by an on-disk **2PC Coordinator WAL** (`PREPARED` → `COMMITTED` → `DONE`) with automatic crash recovery at boot and *read-your-own-writes* support.
+Build the CLI binary from the `LunaDB` repository root:
 
-- **`begin`**: Starts a new transaction block (`[TX]` prompt). Within a transaction, `collection item get`, `set`, `update`, `delete`, bulk mutations, and `update where` / `delete where` fold and observe uncommitted changes in the transaction's `WriteSet` (*read-your-own-writes*). *(Full-collection `list` and `query` commands require committing or rolling back first).*
+```bash
+go build -o ./bin/lunadb-client ./cmd/client
+```
 
-- **`commit`**: Executes the Two-Phase Commit protocol across all participating shards in deterministic shard lock order, validating MVCC document versions and existence constraints atomically before persisting via the 2PC WAL.
+Connect to a local server (prompts securely for your password without echoing it to the terminal or exposing it in `ps`):
 
-- **`rollback`**: Discards all queued transaction operations and releases the transaction state safely. Exiting the CLI (`exit`, `Ctrl+C`, `EOF`) automatically rolls back any active transaction.
+```bash
+./bin/lunadb-client -u admin
+```
 
----
+Connect to a running Docker container as `root` (over container `localhost`):
 
-## 🗂️ Collection Commands
+```bash
+docker exec -it <container-id> lunadb-client -u root
+```
 
-### Collection Management
+Connect to a remote host or IPv6 loopback:
 
-- ✨ **`collection create <collection_name>`**: Initializes a new user collection across all shards and registers it in `_catalog` (names starting with `_` are reserved).
-
-- 🔥 **`collection delete <collection_name>`**: Prompts for `(y/N)` confirmation and atomically drops the collection, its `_catalog` entry, and its exact on-disk secondary index buckets without affecting other collections that share prefixes with underscores.
-
-- 📜 **`collection list`**: Lists all user collections you have `read` or `write` access to.
-
-### 📄 Collection Item Operations
-
-*The `<value_json>` or `<patch_json>` can be inline JSON (spaces supported) or a `.json` file path / filename inside `json/`.*
-
-- ✅ **`collection item set <collection> [<key>] <value_json|path>`**: Inserts a new document atomically (`MustNotExist`). Omitting `<key>` uses the string `_id` field from the JSON or auto-generates a UUID. Example: `collection item set products laptop-01 {"name": "Pro", "serial": 9007199254740993}`
-
-- 📤 **`collection item get <collection> <key>`**: Retrieves an item by its key (reflecting uncommitted changes if inside `[TX]`).
-
-- ✍️ **`collection item update <collection> <key> <patch_json|path>`**: Atomically patches an existing document on disk, preserving `created_at`, incrementing its MVCC version, and updating all affected on-disk secondary indexes in the same shard transaction.
-
-- 🗑️ **`collection item delete <collection> <key>`**: Atomically deletes an item and removes its entries from all on-disk secondary indexes.
-
-- 📋 **`collection item list <collection>`**: **(`root` only)** Streams all items in the specified collection.
-
-### ⚡ Batch & Conditional Operations (High-Throughput)
-
-Powered by LunaDB's `WriteBatcher` and bounded batch streaming, these commands execute server-side with strict error and count reporting after physical `fsync`:
-
-- **`collection item set many <collection> <json_array|path>`**: Atomically inserts multiple documents, enforcing `_id` consistency and reporting exact inserted, duplicate, and invalid counts. Example: `collection item set many products batch_insert.json`
-
-- **`collection item update many <collection> <patch_json_array|path>`**: Applies atomic patches to multiple items (`[{"_id": "...", "patch": {...}}]`).
-
-- **`collection item delete many <collection> <keys_json_array|path>`**: Mass deletes multiple items using a JSON array of string keys (up to 100,000 keys per frame).
-
-- 🎯 **`collection update where <collection> <query_json|path> <patch_json|path>`**: Streams matching keys in bounded chunks and patches all matching documents server-side. Inline JSON with spaces is fully supported:
-  `collection update where orders {"filter": {"field": "status", "op": "=", "value": "Pending"}} {"status": "Shipped"}`
-
-- 🧨 **`collection delete where <collection> <query_json|path>`**: Streams matching keys in bounded chunks and deletes all matching documents cleanly along with their index entries:
-  `collection delete where orders {"filter": {"field": "status", "op": "=", "value": "Cancelled"}}`
+```bash
+./bin/lunadb-client -u admin -cert /path/to/ca.crt db.example.com:5876
+./bin/lunadb-client -u root '[::1]:5876'
+```
 
 ---
 
-## 🔍 Index Commands
+## 2. TLS Connection, Flags & Environment Variables
 
-Secondary indexes are persisted as order-preserving B-Tree buckets on disk inside `bbolt` and tracked in `_catalog`.
+```text
+Usage: lunadb-client [flags] [host:port]
+```
 
-- 📈 **`collection index create <collection> <field_name>`**: Creates an on-disk B-Tree secondary index for `<field_name>` across all shards and performs a transactional backfill of all existing documents before exposing the index to the query planner.
+| Flag / Argument | Environment Variable | Default | Description |
+|---|---|---|---|
+| `-u <username>` | — | `""` | Username for automatic login at startup. If omitted, connect first and run `login <username>` inside the shell. |
+| `-p <password>` | `LUNADB_PASSWORD` | `""` | Password for automatic login. Prefer omitting `-p` to use the masked interactive prompt or passing `LUNADB_PASSWORD` in non-shared automation scripts. |
+| `-cert <path>` | `LUNADB_CERT` | `certificates/server.crt` | CA or server certificate file used to verify the server's TLS 1.2+ certificate. |
+| `[host:port]` | — | `localhost:5876` | Target server address. Supports hostnames, IPv4 (`127.0.0.1:5876`), and bracketed IPv6 (`[::1]:5876`). |
 
-- 📜 **`collection index list <collection>`**: Lists all active on-disk secondary indexes registered on the collection.
+### Certificate Path Resolution Order
 
-- 🔥 **`collection index delete <collection> <field_name>`**: Drops the secondary index from `_catalog` and removes its physical B-Tree buckets across all shards.
-
----
-
-## ❓ Collection Query Command
-
-Execute complex queries with strict BSON category comparisons, index range scans, 1-to-N joins, and streaming aggregations.
-
-- **`collection query <collection> <query_json|path>`**: Executes a query and renders tabular results (including scalar `count` summaries and 1-to-N `lookups` arrays). Example: `collection query products query1.json`
-
-### Query JSON Structure
-
-| **Key** | **Type** | **Description** |
-| :--- | :--- | :--- |
-| `filter` | object | Conditions to select items (`WHERE` clause). Leverages on-disk B-Tree indexes. |
-| `order_by` | array | Sorts results deterministically (`[{"field": "price", "direction": "desc"}]`). |
-| `limit` | number | Non-negative result limit (defaults to `1000` for document queries; never truncates `count`, `distinct`, or `aggregations`). |
-| `offset` | number | Non-negative row skip count (applied across normal queries, `distinct`, and `aggregations`). |
-| `count` | boolean | Returns exact total matching count `{"count": N}` rendered directly in the CLI table. |
-| `distinct` | string | Returns unique values for a field across the full matching dataset. |
-| `group_by` | array | Groups results by top-level or nested (`a.b`) fields with numeric equivalence (`int32`/`int64`/`float64`). |
-| `aggregations` | object | Mathematical functions (`sum`, `avg`, `min`, `max`, `count`), ignoring non-numeric values in `sum`/`avg` and returning `null` when no numeric values exist. |
-| `having` | object | Filters grouped rows *after* aggregations are calculated. |
-| `projection` | array | Selects which top-level or nested fields (including fields inside 1-to-N `lookups` arrays) to return. |
-| `lookups` | array | Performs RBAC-checked **1-to-N joins** with other user collections, placing an array of matched documents in `as`. |
-| `explain` | boolean | Returns the query execution plan without mutating data. |
-
-### Supported Filter Operators
-
-| **Operator** | **Syntax** | **Description** |
-| :--- | :--- | :--- |
-| **Comparisons** | `=`, `!=`, `>`, `>=`, `<`, `<=` | Strict BSON category comparisons (numeric equivalence among `int32`/`int64`/`float64` with exact `> 2^53` precision; zero string-to-number coercion). |
-| **Pattern** | `like` | Case-insensitive SQL pattern matching (`%` wildcard; `_` is treated as a literal character), accelerated safely on string indexes and backed by a bounded LRU regex cache. |
-| **Inclusion** | `in`, `between` | Set membership and inclusive range checks across numbers, strings, and timestamps. |
-| **Nullity** | `is null`, `is not null` | Checks for null or missing fields. |
-| **Logical** | `and`, `or`, `not` | Arbitrary recursive boolean combinations. |
-
-### 🧠 Deep Query Examples
-
-- **Complex Nested Filtering (`AND` / `OR` / `NOT`)**:
-
-> `collection query sales {"filter": {"and": [{"field": "region", "op": "=", "value": "North"}, {"not": {"field": "cancelled", "op": "=", "value": true}}, {"or": [{"field": "status", "op": "=", "value": "pending"}, {"field": "amount", "op": ">", "value": 1000}]}]}}`
-
-- **Pattern Matching & Range Testing**:
-
-> `collection query users {"filter": {"and": [{"field": "email", "op": "like", "value": "%@gmail.com"}, {"field": "age", "op": "between", "value": [25, 40]}]}}`
-
-- **Multi-Aggregation Query**:
-
-> `collection query sales {"aggregations": {"total_sold": {"func": "sum", "field": "amount"}, "average_sale": {"func": "avg", "field": "amount"}, "deal_count": {"func": "count", "field": "_id"}}, "group_by": ["salesperson"]}`
-
-- **Chained 1-to-N Lookups & Nested Projections**: Joins `inventory_status` → `products` → `suppliers` (where each `as` field holds an array of matched foreign documents and chained `localField` / `projection` paths traverse into the joined arrays automatically):
-
-> `collection query inventory_status {"lookups": [{"from": "products", "localField": "productId", "foreignField": "_id", "as": "product"}, {"from": "suppliers", "localField": "product.supplierId", "foreignField": "_id", "as": "supplier"}], "projection": ["product.name", "stock", "supplier.name"]}`
+1. If `-cert` is passed explicitly on the command line, that exact path is used (fail-closed; no fallback search).
+2. Otherwise, if `LUNADB_CERT` is set, that exact path is used.
+3. Otherwise, the CLI searches for `certificates/server.crt` in:
+   - the current working directory,
+   - the repository root (walking up to 5 parent directories looking for `go.mod`),
+   - the directory containing the `lunadb-client` binary (and its parent directory if placed inside `bin/`).
 
 ---
 
-## 💻 Client-Side Commands
+## 3. Shell Features (Autocompletion, Quoting, JSON Files, History & `int64`)
 
-- ℹ️ **`help`**: Displays the built-in local CLI command reference grouped by category.
+- **Dynamic Prompt:** Displays `<username>> ` once authenticated, and `<username>[TX]> ` while a transaction is active.
+- **Tab Autocompletion:** Press `Tab` to autocomplete all multi-word commands and cached collection names (automatically refreshed after `login`, `collection create`, `collection delete`, and `restore`).
+- **Argument Quoting & Inline JSON:**
+  - Inline JSON objects (`{...}`) and arrays (`[...]`) may contain arbitrary spaces without outer shell quoting:
+    ```text
+    admin> collection item set users u1 {"name": "Alice Smith", "age": 30}
+    ```
+  - Passwords or keys containing spaces can be wrapped in single or double quotes (`"my secret pass"` or `'my key'`).
+- **Loading JSON from Files:**
+  - Any `<..._json|path>` argument ending in `.json` is loaded from disk.
+  - If a bare filename is given (e.g., `query.json`), the CLI first checks the current directory and then automatically looks inside the `json/` directory (resolved from CWD, repository root, or binary directory).
+- **Exact `int64 > 2^53` Precision:**
+  - The CLI decodes JSON numbers with `encoding/json.Decoder.UseNumber()`, converting integer literals directly to BSON `int64` without routing through IEEE-754 `float64`. Large 64-bit identifiers (e.g., `9007199254740993`) are transmitted and displayed with full precision.
+- **Private Command History & Credential Filtering:**
+  - Command history is persisted privately per user at `<os.UserConfigDir()>/lunadb/cli_history` (fallback: `~/lunadb/cli_history`) with `0700` directory and `0600` file permissions.
+  - Sensitive commands (**`login`**, **`user create`**, and **`update password`**) are **never** written to the history file.
+- **Safe Transaction Exit:**
+  - Pressing `Ctrl+C` or `Ctrl+D` (`EOF`) while a transaction is open automatically issues a `rollback` before exiting.
 
-- 💨 **`clear`**: Clears the terminal screen.
+---
 
-- 🚪 **`exit`**: Closes the TLS connection and exits the client safely (automatically rolling back any active transaction).
+## 4. Authentication & Session Commands
+
+| Command | Syntax | Description |
+|---|---|---|
+| `login` | `login <username> [<password>]` | Authenticates the session. Omit `<password>` for a masked prompt. |
+| `help` | `help` | Prints all available commands grouped by category. |
+| `clear` | `clear` | Clears the terminal screen. |
+| `exit` | `exit` | Closes the CLI session (rolls back any active transaction). |
+
+```text
+> login admin
+Password: ********
+√ Login successful. Welcome, admin!
+admin> help
+```
+
+---
+
+## 5. Collection Management
+
+| Command | Syntax | Required Permission | Description |
+|---|---|---|---|
+| `collection create` | `collection create <name>` | `write` on `<name>` | Creates a user collection (cannot start with `_`, max 255 chars). |
+| `collection list` | `collection list` | Authenticated | Lists all user collections accessible to the current user. |
+| `collection delete` | `collection delete <name>` | `write` on `<name>` | Prompts `(y/N)` confirmation and drops the collection and all its indexes. |
+
+```text
+admin> collection create customers
+admin> collection create orders
+admin> collection list
+admin> collection delete temp_staging
+Are you sure you want to delete collection? (y/N): y
+```
+
+---
+
+## 6. Index Management
+
+| Command | Syntax | Required Permission | Description |
+|---|---|---|---|
+| `collection index create` | `collection index create <coll> <field>` | `write` on `<coll>` | Creates a typed B-Tree index (`_idx_*`) and case-folded index (`_idx_ci_*`) with atomic backfill. |
+| `collection index list` | `collection index list <coll>` | `read` on `<coll>` | Lists all indexed fields on `<coll>` (always includes `_id`). |
+| `collection index delete` | `collection index delete <coll> <field>` | `write` on `<coll>` | Drops a secondary index (`_id` cannot be deleted). |
+
+```text
+admin> collection index create orders customer_id
+admin> collection index create orders amount
+admin> collection index create orders code
+admin> collection index create orders meta.tier
+admin> collection index list orders
+admin> collection index delete orders meta.tier
+```
+
+---
+
+## 7. Single & Bulk Document Operations
+
+| Command | Syntax | Required Permission | Description |
+|---|---|---|---|
+| `collection item set` | `collection item set <coll> [<key>] <value_json\|path>` | `write` | Atomic `MustNotExist` insert. Omit `<key>` to auto-generate a UUIDv4. |
+| `collection item get` | `collection item get <coll> <key>` | `read` | Retrieves a document by key (supports Read-Your-Own-Writes inside a transaction). |
+| `collection item update` | `collection item update <coll> <key> <patch_json\|path>` | `write` | Shallow-merges top-level patch fields; preserves `_id`/`created_at`, refreshes `updated_at`. |
+| `collection item delete` | `collection item delete <coll> <key>` | `write` | Deletes a single document by key. |
+| `collection item list` | `collection item list <coll>` | **`root` only** | Lists every document in `<coll>`. |
+| `collection item set many` | `collection item set many <coll> <json_array\|path>` | `write` | Bulk inserts a JSON array of documents. |
+| `collection item update many` | `collection item update many <coll> <patch_json_array\|path>` | `write` | Bulk updates an array of `{"_id": "...", "patch": {...}}` entries; reports `failed_keys` if any fail. |
+| `collection item delete many` | `collection item delete many <coll> <keys_json_array\|path>` | `write` | Deletes up to `100,000` keys given as a JSON array of strings. |
+| `collection update where` | `collection update where <coll> <query_json\|path> <patch_json\|path>` | `write` | Patches all documents matching `<query_json>` in bounded 10k-key chunks. |
+| `collection delete where` | `collection delete where <coll> <query_json\|path>` | `write` | Deletes all documents matching `<query_json>` in bounded 10k-key chunks. |
+
+### Examples
+
+```text
+# Insert with explicit key (preserving int64 > 2^53)
+admin> collection item set customers cust_1 {"name": "Elena", "region": "EU", "snowflake_id": 9007199254740993}
+
+# Insert with auto-generated UUID key
+admin> collection item set customers {"name": "Marco", "region": "US"}
+
+# Retrieve by key
+admin> collection item get customers cust_1
+
+# Partial update (shallow merge)
+admin> collection item update customers cust_1 {"tier": "gold"}
+
+# Bulk insert from inline array or ./json/orders.json
+admin> collection item set many orders [{"_id": "ord_1", "customer_id": "cust_1", "code": "ORD-001", "amount": 250.5, "status": "paid"}, {"_id": "ord_2", "customer_id": "cust_1", "code": "ORD-002", "amount": 95.0, "status": "pending"}]
+admin> collection item set many orders orders.json
+
+# Bulk update
+admin> collection item update many orders [{"_id": "ord_1", "patch": {"status": "shipped"}}, {"_id": "ord_2", "patch": {"status": "paid"}}]
+
+# Conditional update and delete
+admin> collection update where orders {"filter": {"field": "status", "op": "=", "value": "pending"}} {"status": "expired"}
+admin> collection delete where orders {"filter": {"field": "status", "op": "=", "value": "expired"}}
+
+# Bulk delete by key array
+admin> collection item delete many orders ["ord_1", "ord_2"]
+
+# Delete single document
+admin> collection item delete customers cust_1
+
+# Full collection dump (root from localhost only)
+root> collection item list customers
+```
+
+---
+
+## 8. Querying & `EXPLAIN`
+
+```text
+collection query <coll> <query_json|path>
+```
+
+### Filter Operators & Logical Composition
+
+- **Leaf operators (11):** `=`, `!=`, `>`, `>=`, `<`, `<=`, `like`, `in`, `between`, `is null`, `is not null` (no `$` prefix; supports nested dot-notation like `"meta.tier"`).
+- **Logical operators (3):** `and`, `or`, `not` (no `$` prefix).
+- **`like` behavior:** Case-insensitive. `%` matches any sequence of characters (`"ord-%"`, `"%vip"`, `"%rush%"`); **`_` is matched literally**, not as a single-character wildcard.
+- **Defaults:** Document queries without `limit` default to (and cap at) `1000` rows; explicit `"limit": 0` returns `[]`. Document queries without `order_by` sort by `_id asc`.
+
+```text
+# Compound filter with and / or / not, between, in, and case-insensitive LIKE prefix
+admin> collection query orders {"filter": {"and": [{"field": "code", "op": "like", "value": "ord-%"}, {"field": "amount", "op": "between", "value": [100, 1000]}, {"or": [{"field": "status", "op": "in", "value": ["paid", "shipped"]}, {"field": "priority", "op": "is not null"}]}]}, "order_by": [{"field": "amount", "direction": "desc"}], "limit": 10, "offset": 0, "projection": ["_id", "code", "amount", "status"]}
+```
+
+### `COUNT(*)`, `DISTINCT`, `GROUP BY`, Aggregations & `HAVING`
+
+```text
+# COUNT(*)
+admin> collection query orders {"filter": {"field": "status", "op": "=", "value": "paid"}, "count": true}
+
+# DISTINCT (Index-Only when unfiltered on an indexed field)
+admin> collection query orders {"distinct": "status", "order_by": [{"field": "status", "direction": "asc"}]}
+
+# GROUP BY + all 5 aggregations (count, sum, avg, min, max) + HAVING
+admin> collection query orders {"group_by": ["status"], "aggregations": {"n": {"func": "count", "field": "*"}, "total": {"func": "sum", "field": "amount"}, "avg_amt": {"func": "avg", "field": "amount"}, "min_amt": {"func": "min", "field": "amount"}, "max_amt": {"func": "max", "field": "amount"}}, "having": {"field": "total", "op": ">", "value": 100}}
+```
+
+### 1-to-N `lookups` (Single & Chained)
+
+Every lookup populates `as` with an **array** (`[]` if no matches exist). Read permission is required on every `from` collection.
+
+```text
+admin> collection query customers {"filter": {"field": "region", "op": "=", "value": "EU"}, "lookups": [{"from": "orders", "localField": "_id", "foreignField": "customer_id", "as": "orders"}], "limit": 20}
+```
+
+### Query Plan Inspection (`EXPLAIN`)
+
+```text
+admin> collection query orders {"filter": {"field": "code", "op": "like", "value": "ORD-00%"}, "explain": true}
+```
+
+Returned fields: `collection`, `scan_type`, `index_used`, `index_only_scan`, `index_only_offset_skip`, `case_insensitive_index`, `used_index_merge`, `estimated_filter_cost`, and `execution_time`.
+
+---
+
+## 9. ACID Transactions
+
+| Command | Syntax | Description |
+|---|---|---|
+| `begin` | `begin` | Starts a transaction on the current connection (prompt changes to `<user>[TX]> `). |
+| `commit` | `commit` | Atomically commits all buffered mutations (1PC fast-path for single shard; 2PC with WAL for multiple shards). |
+| `rollback` | `rollback` | Discards buffered writes and ends the transaction. |
+
+Inside a transaction, `collection item get` observes uncommitted mutations (**Read-Your-Own-Writes**), while other sessions remain isolated until `commit`:
+
+```text
+admin> begin
+√ Transaction started.
+admin[TX]> collection item set orders ord_tx1 {"customer_id": "cust_1", "amount": 500, "status": "pending"}
+admin[TX]> collection item get orders ord_tx1
+admin[TX]> collection item update orders ord_tx1 {"status": "paid"}
+admin[TX]> commit
+√ Transaction committed successfully.
+admin>
+```
+
+If an operation inside a transaction encounters a logical error (for example, `NOT_FOUND` on update), the transaction stays open (`admin[TX]> `) so you can inspect or execute `rollback` explicitly.
+
+---
+
+## 10. User Management (RBAC)
+
+| Command | Syntax | Required Permission | Description |
+|---|---|---|---|
+| `user create` | `user create <user> <pass> <perms_json\|path>` | `root` or `_system:write` | Creates a new user (`pass <= 72` UTF-8 bytes) with granular collection permissions. Not saved to CLI history. |
+| `user update` | `user update <user> <perms_json\|path>` | `root` or `_system:write` | Replaces a non-`root` user's permissions map; live sessions refresh immediately. |
+| `user delete` | `user delete <username>` | `root` or `_system:write` | Deletes a non-`root` user and immediately invalidates their active sessions. |
+| `update password` | `update password <user> [<new_pass>]` | **`root` only** | Rotates any user's password (`<= 72` UTF-8 bytes) and invalidates existing sessions. Omit `<new_pass>` for a masked prompt. Not saved to CLI history. |
+
+> **Important RBAC Rules:**
+> - `root` may only log in from **`localhost` (`127.0.0.1` / `::1`)**.
+> - **`update password` is strictly `root`-only** (the `admin` account cannot rotate passwords).
+> - `"*": "write"` applies only to user collections and never grants access to internal `_*` collections like `_system`.
+
+```text
+# Connected as root from localhost
+root> user create analyst "StrongPass!2026" {"orders": "read", "customers": "read"}
+root> user create ops_user "OpsPass!2026" {"orders": "write", "_system": "write"}
+root> user update analyst {"orders": "read", "customers": "read", "regions": "read"}
+root> update password analyst
+New password for 'analyst': ********
+root> user delete analyst
+```
+
+---
+
+## 11. Server Backup & Restore (`root` Only)
+
+| Command | Syntax | Required Permission | Description |
+|---|---|---|---|
+| `backup` | `backup` | **`root` only** | Creates a consistent cross-shard hot backup inside `backups/lunadb_backup_YYYYMMDD_HHMMSS_<usec>_<seq>.db`. |
+| `restore` | `restore <backup_name>` | **`root` only** | Restores a backup filename inside `backups/`, re-shards to current `LUNADB_NUM_SHARDS`, aborts active TXs, rebuilds/migrates indexes, and invalidates sessions. |
+
+```text
+root> backup
+[OK] OK: Unified backup completed successfully. Saved as 'lunadb_backup_20261210_120000_123456_1.db'.
+
+root> restore lunadb_backup_20261210_120000_123456_1.db
+[OK] OK: Restore from file 'lunadb_backup_20261210_120000_123456_1.db' completed successfully. All shards re-balanced and ready.
+```
+
+> **Note:** `restore` accepts only a bare filename located inside the server's `backups/` directory (directory separators and path traversal are rejected). To change `LUNADB_NUM_SHARDS` while restoring, place the backup in `backups/`, clear `data/`, update `LUNADB_NUM_SHARDS`, and set `LUNADB_RESTORE_FILE=backups/<filename>.db` before starting `lunadb-server`.

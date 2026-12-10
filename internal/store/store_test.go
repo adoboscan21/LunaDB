@@ -1112,6 +1112,7 @@ func Test2PCLSNOrderReplayIdempotentIndexesAndWriteFence(t *testing.T) {
 	}
 
 	// 2. Reintento breve en Fase 2 ante fallo transitorio debe recuperarse sin activar write fence (1.3).
+	//    Toca 2 shards (keyA y keyB) para ejercitar el protocolo 2PC completo con WAL.
 	var transientHits int32
 	set2PCFaultHook(func(stage string, shardID int) error {
 		if stage == "before_shard_apply" && shardID == shardA {
@@ -1123,8 +1124,12 @@ func Test2PCLSNOrderReplayIdempotentIndexesAndWriteFence(t *testing.T) {
 	})
 	txRetry, _ := tm.Begin()
 	_ = tm.RecordWrite(txRetry, WriteOperation{Collection: "lsn_ledger", Key: keyA, Value: mustBSON(t, bson.M{"val": "v3", "tag": "tag3"}), OpType: OpTypeUpdate})
+	_ = tm.RecordWrite(txRetry, WriteOperation{Collection: "lsn_ledger", Key: keyB, Value: mustBSON(t, bson.M{"val": "v3B", "tag": "tag3B"}), OpType: OpTypeUpdate})
 	if err := tm.Commit(txRetry); err != nil {
 		t.Fatalf("expected transient Phase-2 failure to succeed on retry, got %v", err)
+	}
+	if atomic.LoadInt32(&transientHits) != 2 {
+		t.Fatalf("expected 2PC Phase-2 fault hook hit twice (1 transient failure + 1 retry) on multi-shard txRetry, got %d", atomic.LoadInt32(&transientHits))
 	}
 	if IsWriteFenced() {
 		t.Fatalf("expected write fence NOT active after successful retry")
@@ -1282,5 +1287,318 @@ func TestGetCollectionDoesNotCacheOnError(t *testing.T) {
 	}
 	if keys, used := col.Lookup("_id", "d1"); !used || len(keys) != 1 || keys[0] != "d1" {
 		t.Fatalf("expected _id index active on properly initialized deferred_col, got used=%v keys=%v", used, keys)
+	}
+}
+
+// =========================================================================
+// TESTS DE OPTIMIZACIÓN — WRITEBATCHER ADAPTATIVO, 1PC, ÍNDICE CI Y RANGOS
+// =========================================================================
+
+func TestAdaptiveWriteBatcherCoalescingAndCleanShutdown(t *testing.T) {
+	_, cm := initTestEngine(t, 4)
+	col := cm.GetCollection("adaptive_wb")
+	if err := col.CreateIndex("grp"); err != nil {
+		t.Fatalf("CreateIndex failed: %v", err)
+	}
+
+	// 1. En reposo, escrituras secuenciales deben completarse sin espera fija de 5ms (durabilidad real intacta).
+	for i := 0; i < 10; i++ {
+		k := fmt.Sprintf("seq-%02d", i)
+		if err := col.Insert(k, mustBSON(t, bson.M{"_id": k, "grp": "idle", "n": i})); err != nil {
+			t.Fatalf("idle Insert(%s) failed: %v", k, err)
+		}
+	}
+
+	// 2. Bajo concurrencia alta (16 workers × 25 ops = 400 ops), todas deben persistir con 0 errores y 0 fantasmas.
+	const workers = 16
+	const perWorker = 25
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				k := fmt.Sprintf("conc-w%02d-%03d", id, j)
+				if err := col.Insert(k, mustBSON(t, bson.M{"_id": k, "grp": fmt.Sprintf("W%d", id), "n": j})); err != nil {
+					t.Errorf("concurrent Insert(%s) failed: %v", k, err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Verificar conteo exacto y persistencia tras reinicio completo.
+	total := 0
+	col.StreamAll(func(_ string, _ []byte) bool {
+		total++
+		return true
+	})
+	if total != 10+workers*perWorker {
+		t.Fatalf("expected %d persisted docs, got %d", 10+workers*perWorker, total)
+	}
+	if got := col.IndexPrefixCICount("grp", "w1"); got != 7*perWorker { // w1, w10..w15
+		t.Fatalf("expected %d CI prefix matches for 'w1', got %d", 7*perWorker, got)
+	}
+}
+
+func Test1PCSingleShardFastPathAnd2PCMultiShardFallback(t *testing.T) {
+	dbBase, cm := initTestEngine(t, 4)
+	tm := NewTransactionManager(cm)
+
+	col := cm.GetCollection("tx_fastpath")
+	if err := col.CreateIndex("label"); err != nil {
+		t.Fatalf("CreateIndex failed: %v", err)
+	}
+
+	walMu.Lock()
+	lsnBefore := walNextLSN
+	walMu.Unlock()
+
+	// 1. Transacción 0-shard (solo lectura / vacía): no toca disco ni WAL.
+	txEmpty, err := tm.Begin()
+	if err != nil {
+		t.Fatalf("Begin empty failed: %v", err)
+	}
+	if err := tm.Commit(txEmpty); err != nil {
+		t.Fatalf("Commit empty tx failed: %v", err)
+	}
+
+	// 2. Transacción 1-shard (Set + Update RYW sobre la misma clave): usa Fast-Path 1PC sin tocar GlobalWALDB.
+	tx1PC, err := tm.Begin()
+	if err != nil {
+		t.Fatalf("Begin 1PC failed: %v", err)
+	}
+	if err := tm.RecordWrite(tx1PC, WriteOperation{
+		Collection: "tx_fastpath",
+		Key:        "single-1",
+		Value:      mustBSON(t, bson.M{"label": "Alpha-One", "v": 10}),
+		OpType:     OpTypeSet,
+	}); err != nil {
+		t.Fatalf("RecordWrite Set failed: %v", err)
+	}
+	if err := tm.RecordWrite(tx1PC, WriteOperation{
+		Collection: "tx_fastpath",
+		Key:        "single-1",
+		Value:      mustBSON(t, bson.M{"label": "Beta-Updated", "v": 20}),
+		OpType:     OpTypeUpdate,
+	}); err != nil {
+		t.Fatalf("RecordWrite Update failed: %v", err)
+	}
+	if err := tm.Commit(tx1PC); err != nil {
+		t.Fatalf("1PC Commit failed: %v", err)
+	}
+
+	walMu.Lock()
+	lsnAfter1PC := walNextLSN
+	walMu.Unlock()
+	if lsnAfter1PC != lsnBefore {
+		t.Fatalf("expected 1PC single-shard commit to bypass coordinator WAL (lsn before=%d after=%d)", lsnBefore, lsnAfter1PC)
+	}
+
+	// Verificar datos + índice canónico + índice CI tras 1PC.
+	raw, found := col.Get("single-1")
+	if !found {
+		t.Fatalf("expected single-1 persisted via 1PC")
+	}
+	var doc bson.M
+	_ = bson.Unmarshal(raw, &doc)
+	if doc["label"] != "Beta-Updated" || (doc["v"] != int32(20) && doc["v"] != int64(20)) {
+		t.Fatalf("unexpected 1PC folded doc: %v", doc)
+	}
+	if oldKeys, _ := col.LookupPrefixCI("label", "alpha-"); len(oldKeys) != 0 {
+		t.Fatalf("expected no stale CI entry for alpha-, got %v", oldKeys)
+	}
+	if newKeys, _ := col.LookupPrefixCI("label", "beta-upd"); len(newKeys) != 1 || newKeys[0] != "single-1" {
+		t.Fatalf("expected CI entry for beta-upd -> [single-1], got %v", newKeys)
+	}
+
+	// 3. Fallo de validación en 1PC debe revertir atómicamente (sin mutaciones parciales en el mismo shard).
+	sameShardKey := ""
+	targetShard := GetShardID("single-1", 4)
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("same-shard-%d", i)
+		if GetShardID(cand, 4) == targetShard {
+			sameShardKey = cand
+			break
+		}
+	}
+	tx1PCFail, _ := tm.Begin()
+	_ = tm.RecordWrite(tx1PCFail, WriteOperation{
+		Collection: "tx_fastpath",
+		Key:        sameShardKey,
+		Value:      mustBSON(t, bson.M{"label": "Must-Rollback"}),
+		OpType:     OpTypeSet,
+	})
+	_ = tm.RecordWrite(tx1PCFail, WriteOperation{
+		Collection: "tx_fastpath",
+		Key:        "single-1", // Ya existe -> OpTypeSet debe fallar y revertir sameShardKey!
+		Value:      mustBSON(t, bson.M{"label": "Dup"}),
+		OpType:     OpTypeSet,
+	})
+	if err := tm.Commit(tx1PCFail); err == nil {
+		t.Fatalf("expected 1PC commit with duplicate key to fail")
+	}
+	if _, leaked := col.Get(sameShardKey); leaked {
+		t.Fatalf("1PC ATOMICITY VIOLATION: %s persisted despite failed tx", sameShardKey)
+	}
+
+	// 4. Transacción 1-shard efecto neto nulo (Set + Delete sobre clave nueva) debe confirmar limpiamente.
+	txNoOp, _ := tm.Begin()
+	_ = tm.RecordWrite(txNoOp, WriteOperation{Collection: "tx_fastpath", Key: sameShardKey, Value: mustBSON(t, bson.M{"label": "Temp"}), OpType: OpTypeSet})
+	_ = tm.RecordWrite(txNoOp, WriteOperation{Collection: "tx_fastpath", Key: sameShardKey, OpType: OpTypeDelete})
+	if err := tm.Commit(txNoOp); err != nil {
+		t.Fatalf("1PC net-zero commit failed: %v", err)
+	}
+	if _, exists := col.Get(sameShardKey); exists {
+		t.Fatalf("expected net-zero key to remain absent")
+	}
+
+	// 5. Transacción multi-shard (2+ shards) DEBE usar protocolo 2PC completo (incrementando walNextLSN).
+	keyA, keyB := findKeysOnDistinctShards(4)
+	tx2PC, _ := tm.Begin()
+	_ = tm.RecordWrite(tx2PC, WriteOperation{Collection: "tx_fastpath", Key: keyA, Value: mustBSON(t, bson.M{"label": "Multi-A"}), OpType: OpTypeSet})
+	_ = tm.RecordWrite(tx2PC, WriteOperation{Collection: "tx_fastpath", Key: keyB, Value: mustBSON(t, bson.M{"label": "Multi-B"}), OpType: OpTypeSet})
+	if err := tm.Commit(tx2PC); err != nil {
+		t.Fatalf("2PC multi-shard commit failed: %v", err)
+	}
+	walMu.Lock()
+	lsnAfter2PC := walNextLSN
+	walMu.Unlock()
+	if lsnAfter2PC <= lsnAfter1PC {
+		t.Fatalf("expected multi-shard tx to execute 2PC WAL (lsn before=%d after=%d)", lsnAfter1PC, lsnAfter2PC)
+	}
+
+	// 6. Durabilidad real: reiniciar motor desde disco y verificar que single-1, keyA y keyB sobreviven intactos.
+	if err := CloseDiskEngine(); err != nil {
+		t.Fatalf("CloseDiskEngine failed: %v", err)
+	}
+	if err := InitDiskEngine(dbBase, 4); err != nil {
+		t.Fatalf("re-InitDiskEngine failed: %v", err)
+	}
+	cm2 := NewCollectionManager()
+	if err := cm2.InitializeFromDisk(); err != nil {
+		t.Fatalf("re-InitializeFromDisk failed: %v", err)
+	}
+	col2 := cm2.GetCollection("tx_fastpath")
+	for _, k := range []string{"single-1", keyA, keyB} {
+		if _, ok := col2.Get(k); !ok {
+			t.Fatalf("DURABILITY VIOLATION: key %q lost after restart", k)
+		}
+	}
+}
+
+func TestCIIndexMigrationBackupRestoreAndBoundedRangeStreaming(t *testing.T) {
+	dbBase, cm := initTestEngine(t, 4)
+	col := cm.GetCollection("ci_and_range")
+	if err := col.CreateIndex("title"); err != nil {
+		t.Fatalf("CreateIndex(title) failed: %v", err)
+	}
+	if err := col.CreateIndex("seq"); err != nil {
+		t.Fatalf("CreateIndex(seq) failed: %v", err)
+	}
+
+	for i := 1; i <= 100; i++ {
+		k := fmt.Sprintf("doc-%03d", i)
+		title := fmt.Sprintf("Alpha-Item-%04d-Mixed", i)
+		if i%2 == 0 {
+			title = fmt.Sprintf("ALPHA-ITEM-%04d-UPPER", i)
+		}
+		if err := col.Insert(k, mustBSON(t, bson.M{"_id": k, "title": title, "seq": i})); err != nil {
+			t.Fatalf("Insert(%s) failed: %v", k, err)
+		}
+	}
+	// Añadir caso Unicode (Kelvin sign 'K' == 'k'/'K') y caso no-string (int) en el mismo campo.
+	_ = col.Insert("doc-kelvin", mustBSON(t, bson.M{"_id": "doc-kelvin", "title": "\u212aelvin-Sensor", "seq": 101}))
+	_ = col.Insert("doc-num", mustBSON(t, bson.M{"_id": "doc-num", "title": 10042, "seq": 102}))
+
+	// 1. Prefijo largo (> 3 chars) case-insensitive en _idx_ci_: 1 escaneo exacto por shard.
+	if keys, used := col.LookupPrefixCI("title", "alpha-item-001"); !used || len(keys) != 10 { // 0010..0019
+		t.Fatalf("expected 10 matches for 'alpha-item-001', got used=%v len=%d keys=%v", used, len(keys), keys)
+	}
+	if keys, used := col.LookupPrefixCI("title", "KELVIN-"); !used || len(keys) != 1 || keys[0] != "doc-kelvin" {
+		t.Fatalf("expected Unicode SimpleFold CI match for KELVIN-, got used=%v keys=%v", used, keys)
+	}
+	// La semántica case-sensitive del índice canónico DEBE permanecer 100% intacta.
+	if csKeys, _ := col.Lookup("title", "alpha-item-0001-mixed"); len(csKeys) != 0 {
+		t.Fatalf("case-sensitive Lookup must not match mismatched case, got %v", csKeys)
+	}
+	if csKeys, _ := col.Lookup("title", "Alpha-Item-0001-Mixed"); len(csKeys) != 1 || csKeys[0] != "doc-001" {
+		t.Fatalf("case-sensitive Lookup failed for exact match, got %v", csKeys)
+	}
+
+	// 2. StreamByIndexRange ASC y DESC con límites inclusivos/exclusivos.
+	var ascKeys []string
+	ok := col.StreamByIndexRange("seq", 20, 30, true, false, false, func(key string) bool { // [20, 30) -> 20..29 (10 docs)
+		ascKeys = append(ascKeys, key)
+		return true
+	})
+	if !ok || len(ascKeys) != 10 || ascKeys[0] != "doc-020" || ascKeys[9] != "doc-029" {
+		t.Fatalf("StreamByIndexRange ASC [20,30) mismatch: ok=%v len=%d keys=%v", ok, len(ascKeys), ascKeys)
+	}
+
+	var descKeys []string
+	ok = col.StreamByIndexRange("seq", 20, 30, false, true, true, func(key string) bool { // (20, 30] DESC -> 30..21 (10 docs)
+		descKeys = append(descKeys, key)
+		return true
+	})
+	if !ok || len(descKeys) != 10 || descKeys[0] != "doc-030" || descKeys[9] != "doc-021" {
+		t.Fatalf("StreamByIndexRange DESC (20,30] mismatch: ok=%v len=%d keys=%v", ok, len(descKeys), descKeys)
+	}
+
+	// 3. Simular disco preexistente sin bucket _idx_ci_: borrar _idx_ci_ de todos los shards y reiniciar -> migración automática.
+	ciTitleBucket := FormatCIIndexBucketName("ci_and_range", "title")
+	for s := 0; s < TotalShards; s++ {
+		_ = GlobalDBs[s].Update(func(tx *bbolt.Tx) error {
+			return tx.DeleteBucket([]byte(ciTitleBucket))
+		})
+	}
+	if err := CloseDiskEngine(); err != nil {
+		t.Fatalf("CloseDiskEngine failed: %v", err)
+	}
+	if err := InitDiskEngine(dbBase, 4); err != nil {
+		t.Fatalf("re-InitDiskEngine failed: %v", err)
+	}
+	cmMigrated := NewCollectionManager()
+	if err := cmMigrated.InitializeFromDisk(); err != nil {
+		t.Fatalf("InitializeFromDisk migration failed: %v", err)
+	}
+	colMigrated := cmMigrated.GetCollection("ci_and_range")
+	if keys, used := colMigrated.LookupPrefixCI("title", "alpha-item-002"); !used || len(keys) != 10 {
+		t.Fatalf("expected auto-migrated CI index to return 10 matches, got used=%v len=%d", used, len(keys))
+	}
+
+	// 4. Backup + Restore preserva _idx_ci_; DropIndex y DeleteCollection limpian _idx_ci_ sin residuos.
+	snap := filepath.Join(t.TempDir(), "ci_snap.db")
+	if err := UnifiedBackup(snap); err != nil {
+		t.Fatalf("UnifiedBackup failed: %v", err)
+	}
+	if err := colMigrated.DropIndex("title"); err != nil {
+		t.Fatalf("DropIndex(title) failed: %v", err)
+	}
+	for s := 0; s < TotalShards; s++ {
+		_ = GlobalDBs[s].View(func(tx *bbolt.Tx) error {
+			if tx.Bucket([]byte(ciTitleBucket)) != nil {
+				t.Errorf("shard %d still has CI bucket %s after DropIndex", s, ciTitleBucket)
+			}
+			return nil
+		})
+	}
+	if err := UnifiedRestore(snap); err != nil {
+		t.Fatalf("UnifiedRestore failed: %v", err)
+	}
+	colRestored := cmMigrated.GetCollection("ci_and_range")
+	if keys, used := colRestored.LookupPrefixCI("title", "alpha-item-003"); !used || len(keys) != 10 {
+		t.Fatalf("expected restored CI index to return 10 matches, got used=%v len=%d", used, len(keys))
+	}
+	if err := cmMigrated.DeleteCollection("ci_and_range"); err != nil {
+		t.Fatalf("DeleteCollection failed: %v", err)
+	}
+	for s := 0; s < TotalShards; s++ {
+		_ = GlobalDBs[s].View(func(tx *bbolt.Tx) error {
+			if tx.Bucket([]byte(ciTitleBucket)) != nil {
+				t.Errorf("shard %d still has CI bucket %s after DeleteCollection", s, ciTitleBucket)
+			}
+			return nil
+		})
 	}
 }

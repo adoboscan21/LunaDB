@@ -26,12 +26,39 @@ func FormatIndexBucketName(collectionName, fieldName string) string {
 	return fmt.Sprintf("_idx_%d:%s_%s", len(collectionName), collectionName, fieldName)
 }
 
+// FormatCIIndexBucketName genera el nombre del bucket auxiliar case-folded (normalizado para LIKE 'prefijo%')
+// correspondiente a un índice secundario.
+// Formato: _idx_ci_<len(col)>:<col>_<field>
+func FormatCIIndexBucketName(collectionName, fieldName string) string {
+	return fmt.Sprintf("_idx_ci_%d:%s_%s", len(collectionName), collectionName, fieldName)
+}
+
 // ParseIndexBucketName extrae (collectionName, fieldName, true) si el bucket sigue el formato canónico.
 func ParseIndexBucketName(bucketName string) (string, string, bool) {
 	if !strings.HasPrefix(bucketName, "_idx_") {
 		return "", "", false
 	}
-	rest := bucketName[len("_idx_"):]
+	return parseScopedIndexSuffix(bucketName[len("_idx_"):])
+}
+
+// ParseCIIndexBucketName extrae (collectionName, fieldName, true) si el bucket sigue el formato canónico
+// de índice auxiliar case-insensitive (_idx_ci_<len(col)>:<col>_<field>).
+func ParseCIIndexBucketName(bucketName string) (string, string, bool) {
+	if !strings.HasPrefix(bucketName, "_idx_ci_") {
+		return "", "", false
+	}
+	return parseScopedIndexSuffix(bucketName[len("_idx_ci_"):])
+}
+
+// CIIndexBucketFromCanonical deriva el nombre del bucket auxiliar case-insensitive a partir de un bucket canónico.
+func CIIndexBucketFromCanonical(canonicalBucket string) (string, bool) {
+	if _, _, ok := ParseIndexBucketName(canonicalBucket); !ok {
+		return "", false
+	}
+	return "_idx_ci_" + canonicalBucket[len("_idx_"):], true
+}
+
+func parseScopedIndexSuffix(rest string) (string, string, bool) {
 	colonIdx := strings.IndexByte(rest, ':')
 	if colonIdx <= 0 {
 		return "", "", false
@@ -66,8 +93,13 @@ func extractIndexedValuesWithID(docID string, rawDoc []byte, indexedFields []str
 	}
 	for _, field := range indexedFields {
 		if len(raw) > 0 {
-			keys := strings.Split(field, ".")
-			val, err := raw.LookupErr(keys...)
+			var val bson.RawValue
+			var err error
+			if strings.IndexByte(field, '.') < 0 {
+				val, err = raw.LookupErr(field)
+			} else {
+				val, err = raw.LookupErr(strings.Split(field, ".")...)
+			}
 			if err == nil && val.Type != bsontype.Null && val.Type != bsontype.Undefined {
 				switch val.Type {
 				case bsontype.Double:
