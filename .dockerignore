@@ -1,10 +1,42 @@
-.dockerignore
+# Git & VCS
+.git
 .gitignore
-tmp
-database.mtdb
-LICENSE
-README.md
-docker-compose.yml
-Dockerfile
-certificates
+
+# Secrets & Environment Configurations (P2-18)
+.env
+.env.*
 .example.env
+
+# Runtime Databases, WAL, Certificates, Logs & Backups (P2-18)
+data/
+logs/
+backups/
+json/
+certificates/
+collections/
+tmp/
+bin/
+*.db
+*.mtdb
+*.wal
+*.restored
+
+# Compiled Local Binaries & Test Artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+*.coverprofile
+lunadb-server
+lunadb-client
+
+# Docker & Documentation (not needed inside Go build context)
+.dockerignore
+Dockerfile
+docker-compose.yml
+README.md
+LICENSE
+docs/

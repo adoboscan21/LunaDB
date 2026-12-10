@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"lunadb/internal/protocol"
 	"os"
@@ -11,6 +10,14 @@ import (
 	"github.com/chzyer/readline"
 	"go.mongodb.org/mongo-driver/bson"
 )
+
+// invalidateCollectionCache fuerza la recarga de nombres de colecciones tras operaciones DDL o restore.
+func (c *cli) invalidateCollectionCache() {
+	c.cacheMutex.Lock()
+	c.colCache = nil
+	c.colCacheTime = time.Time{}
+	c.cacheMutex.Unlock()
+}
 
 // getCompleter returns the readline.AutoCompleter based on the user's authentication status and transaction state.
 func (c *cli) getCompleter() readline.AutoCompleter {
@@ -23,7 +30,6 @@ func (c *cli) getCompleter() readline.AutoCompleter {
 		)
 	}
 
-	// Comandos base disponibles siempre que se está autenticado
 	baseItems := []readline.PrefixCompleterInterface{
 		readline.PcItem("user",
 			readline.PcItem("create"),
@@ -61,7 +67,6 @@ func (c *cli) getCompleter() readline.AutoCompleter {
 		readline.PcItem("exit"),
 	}
 
-	// Lógica condicional: mostrar comandos de transacción según el estado actual
 	if c.inTransaction {
 		baseItems = append(baseItems,
 			readline.PcItem("commit"),
@@ -76,58 +81,40 @@ func (c *cli) getCompleter() readline.AutoCompleter {
 	return readline.NewPrefixCompleter(baseItems...)
 }
 
-// fetchCollectionNames dynamically fetches a list of collection names from the server for autocompletion.
+// fetchCollectionNames consulta la lista de colecciones de forma sincronizada sin reintentar sobre un stream desincronizado.
 func (c *cli) fetchCollectionNames(line string) []string {
+	c.cacheMutex.Lock()
 	if time.Since(c.colCacheTime) < 5*time.Second && c.colCache != nil {
-		return filterSuggestions(c.colCache, line)
+		cached := append([]string(nil), c.colCache...)
+		c.cacheMutex.Unlock()
+		return filterSuggestions(cached, line)
+	}
+	c.cacheMutex.Unlock()
+
+	status, _, dataBytes, err := c.sendAndReadRaw(protocol.WriteCollectionListCommand)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, colorErr("Warning: Could not fetch collection names for autocompletion: %v", err))
+		return nil
+	}
+	if status != protocol.StatusOk {
+		return nil
 	}
 
-	c.connMutex.Lock()
-	defer c.connMutex.Unlock()
-
-	const maxRetries = 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		var cmdBuf bytes.Buffer
-		if err := protocol.WriteCollectionListCommand(&cmdBuf); err != nil {
-			continue
-		}
-		if _, err := c.conn.Write(cmdBuf.Bytes()); err != nil {
-			continue
-		}
-
-		statusByte := make([]byte, 1)
-		if _, err := c.conn.Read(statusByte); err != nil {
-			continue
-		}
-		status := protocol.ResponseStatus(statusByte[0])
-
-		if _, err := protocol.ReadString(c.conn); err != nil {
-			continue
-		}
-
-		dataBytes, err := protocol.ReadBytes(c.conn)
-		if err != nil || status != protocol.StatusOk {
-			continue
-		}
-
-		// Leer el BSON envuelto {"list": [...]}
-		var resp struct {
-			List []string `bson:"list"`
-		}
-		if bson.Unmarshal(dataBytes, &resp) != nil {
-			continue
-		}
-
-		c.colCache = resp.List
-		c.colCacheTime = time.Now()
-
-		return filterSuggestions(resp.List, line)
+	var resp struct {
+		List []string `bson:"list"`
 	}
-	fmt.Fprintln(os.Stderr, colorErr("Warning: Could not fetch collection names for autocompletion after %d attempts.", maxRetries))
-	return nil
+	if err := bson.Unmarshal(dataBytes, &resp); err != nil {
+		return nil
+	}
+
+	c.cacheMutex.Lock()
+	c.colCache = resp.List
+	c.colCacheTime = time.Now()
+	c.cacheMutex.Unlock()
+
+	return filterSuggestions(resp.List, line)
 }
 
-// filterSuggestions es un helper para filtrar la lista según lo que el usuario ha escrito
 func filterSuggestions(items []string, line string) []string {
 	var prefix string
 	if !strings.HasSuffix(line, " ") {
@@ -148,9 +135,8 @@ func filterSuggestions(items []string, line string) []string {
 
 // fetchJSONFileNames dynamically fetches a list of JSON file names from the 'json' directory.
 func (c *cli) fetchJSONFileNames(line string) []string {
-	const jsonDir = "json"
+	jsonDir := resolveJSONDir()
 	files, err := os.ReadDir(jsonDir)
-
 	if err != nil {
 		return nil
 	}

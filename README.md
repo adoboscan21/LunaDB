@@ -34,7 +34,7 @@ In a simulated Enterprise ERP peak load benchmark (**1,000,000** historical reco
 |**Action:** Price Adjustments (100k)|~138.8 µs|**~89.0 µs**|**PostgreSQL** (MVCC shines)|
 |**Stress:** Quincena Rush (Mixed Ops)|~7.69 s|**~6.32 s**|**PostgreSQL** (Row-level locking)|
 
-_How does it read so fast?_ By utilizing an in-memory B-Tree index mapped to a robust physical disk engine (`bbolt`), combined with Zero-Copy BSON parsing and aggressive automatic Group Commits (Write Batching).
+_How does it read so fast?_ By utilizing order-preserving on-disk B-Tree secondary indexes tracked via an explicit `_catalog` metadata bucket inside `bbolt`, combined with Zero-Copy BSON parsing, strict type-safe comparisons, and automatic Group Commits (`WriteBatcher`).
 
 ---
 
@@ -44,29 +44,29 @@ _How does it read so fast?_ By utilizing an in-memory B-Tree index mapped to a r
 
 - 🗄️ **Static Sharding:** LunaDB divides your data across multiple physical disk files (`shard_0.db`, `shard_1.db`) to bypass OS-level I/O bottlenecks. The topology is safely locked upon creation via an immutable `system_metadata.json`, preventing catastrophic human-error misconfigurations during reboots.
 
-- 🌊 **Streaming Mutations (O(1) Memory):** Execute `UPDATE WHERE` and `DELETE WHERE` on millions of documents without Out-Of-Memory (OOM) crashes. LunaDB processes bulk operations in chunks, keeping RAM usage flat and predictable.
+- 🌊 **Bounded-Memory Streaming Mutations:** Execute `UPDATE WHERE` and `DELETE WHERE` across large datasets without Out-Of-Memory (OOM) spikes. LunaDB streams matching keys and applies updates in bounded batches rather than materializing the entire keyset in RAM.
 
-- 🛡️ **Null-Byte Safe B-Trees:** Implements advanced _Order-Preserving Escape_ encoding for B-Tree text indexes. Malicious inputs or UUIDs with null bytes cannot corrupt the index boundaries or break range scans.
+- 🛡️ **Type-Safe, Null-Byte Safe On-Disk B-Trees:** Secondary indexes are persisted on disk via an explicit `_catalog` bucket (supporting transactional backfill on `CreateIndex` and arbitrary collection names with underscores). Binary keys use canonical type tags (`null`, exact `int64`/`float64` without `> 2^53` precision loss, order-preserving null-escaped UTF-8 strings, `bool`, and `DateTime`) so range scans never leak across BSON categories.
 
-- 🚦 **Massive Concurrency via Group Commit:** To solve the traditional disk I/O bottleneck, LunaDB implements an advanced **WriteBatcher**. It intelligently queues and merges thousands of concurrent micro-transactions into a single, atomic physical disk write.
+- 🚦 **Massive Concurrency via Group Commit:** To solve the traditional disk I/O bottleneck, LunaDB implements a shard-local **WriteBatcher** with sequential in-transaction OCC/MVCC validation and reusable batch buffers, merging concurrent operations into a single physical `fsync`.
 
-- 🐈 **Zero-Copy BSON Engine:** Data is streamed and patched at the byte level. LunaDB reads binary BSON directly from the memory-mapped file and evaluates queries or sends data over the network with minimal reflection or struct unmarshalling, drastically reducing Go's Garbage Collection (GC) overhead.
+- 🐈 **Zero-Copy BSON Engine:** Data is streamed and patched at the byte level. LunaDB reads binary BSON directly from memory-mapped pages in bounded chunks and evaluates queries with minimal reflection, keeping Go Garbage Collection (GC) overhead low.
 
-- 📦 **Stateful Transactions:** Go beyond simple atomic operations. LunaDB supports `BEGIN`, `COMMIT`, and `ROLLBACK` commands. Complex, multi-document mutations are queued in memory and executed atomically, ensuring perfect data integrity across collections.
+- 📦 **Multi-Shard 2PC ACID Transactions:** Supports `BEGIN`, `COMMIT`, and `ROLLBACK` across all shards backed by a durable on-disk **2PC Coordinator WAL** (`PREPARED` → `COMMITTED` → `DONE`) with automatic crash recovery on boot, deterministic shard lock ordering, and *read-your-own-writes* isolation.
 
-- 🔍 **Advanced Server-Side Query Optimizer:** Query your flexible JSON/BSON documents with a powerful execution engine supporting:
+- 🔍 **Advanced Server-Side Query Optimizer:** Query your JSON/BSON documents with a strict execution engine supporting:
 
-  - **Rich Filtering**: `AND`, `OR`, `NOT`, `LIKE` (Regex-backed), `IN`, `BETWEEN`, `IS NULL`.
+  - **Rich Filtering**: `AND`, `OR`, `NOT`, case-insensitive `LIKE` (backed by a bounded LRU regex cache), `IN`, `BETWEEN`, `IS NULL`, `IS NOT NULL`.
 
-  - **Streaming Aggregations**: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` with `GROUP BY` calculated on-the-fly using Lock Striping.
+  - **Streaming Aggregations**: Exact `COUNT`, `DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX` with nested `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and `OFFSET` using Lock Striping.
 
-  - **Zero-Copy Joins**: A powerful `lookups` pipeline to instantly join documents from different collections.
+  - **RBAC-Enforced 1-to-N Lookups**: A `lookups` join pipeline returning 1-to-N arrays with support for chained multi-collection joins and nested projections.
 
 - 🔐 **Enterprise-Grade Security:**
 
-  - **TLS Encryption:** All client-server communication is encrypted with TLS 1.2+ out of the box.
+  - **TLS Encryption:** All client-server communication is encrypted with TLS 1.2+ out of the box (with per-instance certificates generated automatically on container first boot when none are mounted).
 
-  - **Granular RBAC:** Create users and assign specific `read`/`write` permissions down to the collection level.
+  - **Hardened RBAC & Internal Isolation:** Collection-level `read`/`write` permissions, strict isolation of internal `_*` collections (`_system`, `_catalog`, `_idx_*`), constant-time authentication with per-IP rate limiting, and immediate session revocation.
 
 ---
 
@@ -94,7 +94,7 @@ _This spins up the main database server securely on port `5876`_
 
 ### Prerequisites
 
-You need **Go version 1.25 or higher** to build and run this project.
+You need **Go version 1.24.4 or higher** to build and run this project.
 
 ### 1. Generate TLS Certificates 🔒
 
@@ -129,21 +129,23 @@ Run the Server:
 
 LunaDB comes with an interactive, autocompleting CLI client to easily manage your data, collections, and users.
 
-**To connect inside Docker:**
+**To connect inside Docker (prompts securely for password without exposing it in `ps`):**
 
 ```bash
-docker exec -it <container-id> ./lunadb-client -u root -p rootpass
+docker exec -it <container-id> lunadb-client -u root
 ```
 
 **For a direct, local authenticated connection:**
 
 ```bash
-./bin/lunadb-client -u admin -p adminpass
+./bin/lunadb-client -u admin
 ```
 
-> **⚠️ Security Notice:** The default password for `admin` is `adminpass`, and for `root` (localhost only) is `rootpass`. Change these immediately in a production environment using the `update password` command.
+*(You may also supply `LUNADB_PASSWORD` via environment variable or `-p` in non-shared local test scripts).*
 
-Type `help` once connected to explore the full suite of commands. For a detailed query guide, refer to the **[`docs/client.md`](https://www.google.com/search?q=%5Bhttps://github.com/adoboscan21/lunadb/blob/main/docs/client.md%5D\(https://github.com/adoboscan21/lunadb/blob/main/docs/client.md\))** file.
+> **⚠️ Security Notice:** Set strong `LUNADB_ADMIN_PASSWORD` and `LUNADB_ROOT_PASSWORD` values in `.env` before starting the server in production, or rotate bootstrap credentials immediately using the `update password` command (`root` login is restricted exclusively to `localhost`).
+
+Type `help` once connected to explore the full suite of commands. For a detailed query guide, refer to **[`docs/client.md`](docs/client.md)**.
 
 ---
 

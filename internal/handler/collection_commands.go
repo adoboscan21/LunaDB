@@ -4,259 +4,233 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"lunadb/internal/globalconst"
-	"lunadb/internal/protocol"
 	"net"
 
 	"go.mongodb.org/mongo-driver/bson"
+
+	"lunadb/internal/globalconst"
+	"lunadb/internal/protocol"
 )
 
-// HandleCollectionCreate processes the CmdCollectionCreate command. It is a write operation.
+// HandleCollectionCreate procesa CmdCollectionCreate validando nombres reservados y permisos.
 func (h *ConnectionHandler) HandleCollectionCreate(r io.Reader, conn net.Conn) {
-	remoteAddr := "recovery"
-	if conn != nil {
-		remoteAddr = conn.RemoteAddr().String()
-	}
+	remoteAddr := remoteAddrString(conn)
 
 	collectionName, err := protocol.ReadCollectionCreateCommand(r)
 	if err != nil {
+		recordWireError(r, err)
 		slog.Error("Failed to read CREATE_COLLECTION command payload", "error", err, "remote_addr", remoteAddr)
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadCommand, "Invalid CREATE_COLLECTION command format", nil)
-		}
-		return
-	}
-	if collectionName == "" {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadRequest, "Collection name cannot be empty", nil)
-		}
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid CREATE_COLLECTION command format", nil)
 		return
 	}
 
-	if conn != nil {
-		if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-			slog.Warn("Unauthorized collection create attempt", "user", h.AuthenticatedUser, "collection", collectionName)
-			protocol.WriteResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
-			return
-		}
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+
+	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
+		slog.Warn("Unauthorized collection create attempt", "user", h.AuthenticatedUser, "collection", collectionName)
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
+		return
 	}
 
 	if h.CollectionManager.CollectionExists(collectionName) {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("OK: Collection '%s' already exists.", collectionName), nil)
-		}
+		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("ERROR: Collection '%s' already exists.", collectionName), nil)
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
-	h.CollectionManager.EnqueueSaveTask(collectionName, colStore)
+	_ = h.CollectionManager.GetCollection(collectionName)
 
-	slog.Info("Collection created/ensured", "user", h.AuthenticatedUser, "collection", collectionName)
-	if conn != nil {
-		protocol.WriteResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Collection '%s' ensured (persistence will be handled asynchronously)", collectionName), nil)
-	}
+	slog.Info("Collection created", "user", h.AuthenticatedUser, "collection", collectionName)
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Collection '%s' created.", collectionName), nil)
 }
 
-// HandleCollectionDelete processes the CmdCollectionDelete command. It is a write operation.
+// HandleCollectionDelete procesa CmdCollectionDelete impidiendo el borrado de colecciones internas.
 func (h *ConnectionHandler) HandleCollectionDelete(r io.Reader, conn net.Conn) {
-	remoteAddr := "recovery"
-	if conn != nil {
-		remoteAddr = conn.RemoteAddr().String()
-	}
+	remoteAddr := remoteAddrString(conn)
 
 	collectionName, err := protocol.ReadCollectionDeleteCommand(r)
 	if err != nil {
+		recordWireError(r, err)
 		slog.Error("Failed to read DELETE_COLLECTION command payload", "error", err, "remote_addr", remoteAddr)
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadCommand, "Invalid DELETE_COLLECTION command format", nil)
-		}
-		return
-	}
-	if collectionName == "" {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadRequest, "Collection name cannot be empty", nil)
-		}
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid DELETE_COLLECTION command format", nil)
 		return
 	}
 
-	if conn != nil {
-		if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-			slog.Warn("Unauthorized collection delete attempt", "user", h.AuthenticatedUser, "collection", collectionName)
-			protocol.WriteResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
-			return
-		}
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+
+	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
+		slog.Warn("Unauthorized collection delete attempt", "user", h.AuthenticatedUser, "collection", collectionName)
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
+		return
 	}
 
 	if !h.CollectionManager.CollectionExists(collectionName) {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for deletion", collectionName), nil)
-		}
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for deletion", collectionName), nil)
 		return
 	}
 
-	h.CollectionManager.DeleteCollection(collectionName)
-	h.CollectionManager.EnqueueDeleteTask(collectionName)
+	if err := h.CollectionManager.DeleteCollection(collectionName); err != nil {
+		slog.Error("Failed to delete collection", "collection", collectionName, "error", err)
+		h.writeResponse(conn, protocol.StatusError, "Failed to delete collection", nil)
+		return
+	}
 
 	slog.Info("Collection deleted", "user", h.AuthenticatedUser, "collection", collectionName)
-	if conn != nil {
-		protocol.WriteResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Collection '%s' deleted (persistence will be handled asynchronously)", collectionName), nil)
-	}
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Collection '%s' deleted.", collectionName), nil)
 }
 
-// processes the CmdCollectionList command. It is a read-only operation.
-func (h *ConnectionHandler) handleCollectionList(r io.Reader, conn net.Conn) {
+// handleCollectionList lista únicamente colecciones de usuario accesibles (excluyendo '_system' y buckets internos).
+func (h *ConnectionHandler) handleCollectionList(_ io.Reader, conn net.Conn) {
 	allCollectionNames := h.CollectionManager.ListCollections()
-	accessibleCollections := make([]string, 0)
+	accessibleCollections := make([]string, 0, len(allCollectionNames))
 
 	for _, name := range allCollectionNames {
+		if IsReservedCollectionName(name) {
+			continue
+		}
 		if h.hasPermission(name, globalconst.PermissionRead) {
 			accessibleCollections = append(accessibleCollections, name)
 		}
 	}
 
-	// Envolvemos el array en un objeto BSON {"list": [...]}
 	bsonData, err := bson.Marshal(bson.M{"list": accessibleCollections})
 	if err != nil {
 		slog.Error("Failed to marshal collection names to BSON", "error", err)
-		protocol.WriteResponse(conn, protocol.StatusError, "Failed to marshal collection names", nil)
+		h.writeResponse(conn, protocol.StatusError, "Failed to marshal collection names", nil)
 		return
 	}
 
-	if err := protocol.WriteResponse(conn, protocol.StatusOk, "OK: Accessible collections listed", bsonData); err != nil {
-		slog.Error("Failed to write collection list response", "error", err, "remote_addr", conn.RemoteAddr().String())
-	}
+	h.writeResponse(conn, protocol.StatusOk, "OK: Accessible collections listed", bsonData)
 }
 
-// HandleCollectionIndexCreate processes the CmdCollectionIndexCreate command. It is a write operation.
+// HandleCollectionIndexCreate procesa CmdCollectionIndexCreate ejecutando backfill atómico en disco.
 func (h *ConnectionHandler) HandleCollectionIndexCreate(r io.Reader, conn net.Conn) {
-	remoteAddr := "recovery"
-	if conn != nil {
-		remoteAddr = conn.RemoteAddr().String()
-	}
+	remoteAddr := remoteAddrString(conn)
 
 	collectionName, fieldName, err := protocol.ReadCollectionIndexCreateCommand(r)
 	if err != nil {
+		recordWireError(r, err)
 		slog.Error("Failed to read CREATE_INDEX command payload", "error", err, "remote_addr", remoteAddr)
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadCommand, "Invalid CREATE_COLLECTION_INDEX command format", nil)
-		}
-		return
-	}
-	if collectionName == "" || fieldName == "" {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadRequest, "Collection name and field name cannot be empty", nil)
-		}
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid CREATE_COLLECTION_INDEX command format", nil)
 		return
 	}
 
-	if conn != nil {
-		if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-			slog.Warn("Unauthorized index create attempt", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-			protocol.WriteResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
-			return
-		}
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if fieldName == "" {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Field name cannot be empty", nil)
+		return
+	}
+
+	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
+		slog.Warn("Unauthorized index create attempt", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
+		return
 	}
 
 	if !h.CollectionManager.CollectionExists(collectionName) {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
-		}
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
 
 	colStore := h.CollectionManager.GetCollection(collectionName)
-	colStore.CreateIndex(fieldName)
-	h.CollectionManager.EnqueueSaveTask(collectionName, colStore)
+	if err := colStore.CreateIndex(fieldName); err != nil {
+		slog.Error("Failed to create index", "collection", collectionName, "field", fieldName, "error", err)
+		h.writeResponse(conn, protocol.StatusError, "Failed to create index", nil)
+		return
+	}
 
 	slog.Info("Index created on collection", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-	if conn != nil {
-		protocol.WriteResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index creation process for field '%s' on collection '%s' completed.", fieldName, collectionName), nil)
-	}
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index for field '%s' on collection '%s' created and backfilled.", fieldName, collectionName), nil)
 }
 
-// HandleCollectionIndexDelete processes the CmdCollectionIndexDelete command. It is a write operation.
+// HandleCollectionIndexDelete procesa CmdCollectionIndexDelete.
 func (h *ConnectionHandler) HandleCollectionIndexDelete(r io.Reader, conn net.Conn) {
-	remoteAddr := "recovery"
-	if conn != nil {
-		remoteAddr = conn.RemoteAddr().String()
-	}
+	remoteAddr := remoteAddrString(conn)
 
 	collectionName, fieldName, err := protocol.ReadCollectionIndexDeleteCommand(r)
 	if err != nil {
+		recordWireError(r, err)
 		slog.Error("Failed to read DELETE_INDEX command payload", "error", err, "remote_addr", remoteAddr)
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadCommand, "Invalid DELETE_COLLECTION_INDEX command format", nil)
-		}
-		return
-	}
-	if collectionName == "" || fieldName == "" {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusBadRequest, "Collection name and field name cannot be empty", nil)
-		}
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid DELETE_COLLECTION_INDEX command format", nil)
 		return
 	}
 
-	if conn != nil {
-		if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-			slog.Warn("Unauthorized index delete attempt", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-			protocol.WriteResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
-			return
-		}
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if fieldName == "" {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Field name cannot be empty", nil)
+		return
+	}
+
+	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
+		slog.Warn("Unauthorized index delete attempt", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
+		return
 	}
 
 	if !h.CollectionManager.CollectionExists(collectionName) {
-		if conn != nil {
-			protocol.WriteResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
-		}
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
 
 	colStore := h.CollectionManager.GetCollection(collectionName)
-	colStore.DeleteIndex(fieldName)
-	h.CollectionManager.EnqueueSaveTask(collectionName, colStore)
-
-	slog.Info("Index deleted from collection", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-	if conn != nil {
-		protocol.WriteResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index for field '%s' on collection '%s' deleted.", fieldName, collectionName), nil)
-	}
-}
-
-// handleCollectionIndexList processes the CmdCollectionIndexList command. It is a read-only operation.
-func (h *ConnectionHandler) handleCollectionIndexList(r io.Reader, conn net.Conn) {
-	collectionName, err := protocol.ReadCollectionIndexListCommand(r)
-	if err != nil {
-		slog.Error("Failed to read LIST_INDEXES command payload", "error", err, "remote_addr", conn.RemoteAddr().String())
-		protocol.WriteResponse(conn, protocol.StatusBadCommand, "Invalid LIST_COLLECTION_INDEXES command format", nil)
+	if err := colStore.DeleteIndex(fieldName); err != nil {
+		slog.Error("Failed to delete index", "collection", collectionName, "field", fieldName, "error", err)
+		h.writeResponse(conn, protocol.StatusError, "Failed to delete index", nil)
 		return
 	}
-	if collectionName == "" {
-		protocol.WriteResponse(conn, protocol.StatusBadRequest, "Collection name cannot be empty", nil)
+
+	slog.Info("Index deleted from collection", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index for field '%s' on collection '%s' deleted.", fieldName, collectionName), nil)
+}
+
+// handleCollectionIndexList procesa CmdCollectionIndexList.
+func (h *ConnectionHandler) handleCollectionIndexList(r io.Reader, conn net.Conn) {
+	remoteAddr := remoteAddrString(conn)
+
+	collectionName, err := protocol.ReadCollectionIndexListCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		slog.Error("Failed to read LIST_INDEXES command payload", "error", err, "remote_addr", remoteAddr)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid LIST_COLLECTION_INDEXES command format", nil)
+		return
+	}
+
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
 
 	if !h.hasPermission(collectionName, globalconst.PermissionRead) {
 		slog.Warn("Unauthorized index list attempt", "user", h.AuthenticatedUser, "collection", collectionName)
-		protocol.WriteResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have read permission for collection '%s'", collectionName), nil)
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have read permission for collection '%s'", collectionName), nil)
 		return
 	}
 
 	if !h.CollectionManager.CollectionExists(collectionName) {
-		protocol.WriteResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
 
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	indexedFields := colStore.ListIndexes()
 
-	// Envolvemos el array en un objeto BSON {"list": [...]}
 	bsonResponse, err := bson.Marshal(bson.M{"list": indexedFields})
 	if err != nil {
 		slog.Error("Failed to marshal index list", "collection", collectionName, "error", err)
-		protocol.WriteResponse(conn, protocol.StatusError, "Failed to marshal index list", nil)
+		h.writeResponse(conn, protocol.StatusError, "Failed to marshal index list", nil)
 		return
 	}
 
-	if err := protocol.WriteResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Indexes for collection '%s' retrieved.", collectionName), bsonResponse); err != nil {
-		slog.Error("Failed to write index list response", "error", err, "remote_addr", conn.RemoteAddr().String())
-	}
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Indexes for collection '%s' retrieved.", collectionName), bsonResponse)
 }

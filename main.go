@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -29,42 +31,252 @@ func init() {
 	lastActivity.Store(time.Now())
 }
 
-type updateActivityFunc func()
+type activityTracker struct{}
 
-func (f updateActivityFunc) UpdateActivity() {
+func (activityTracker) UpdateActivity() {
 	lastActivity.Store(time.Now())
+}
+
+// BootstrapDefaultUsers garantiza la creación segura de los usuarios iniciales 'admin' (sin acceso a _system) y 'root'.
+func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error {
+	systemCollection := cm.GetCollection(globalconst.SystemCollectionName)
+
+	if _, found := systemCollection.Get(globalconst.UserPrefix + "admin"); !found {
+		slog.Info("Default admin user not found, creating...", "user", "admin")
+		hashedPassword, err := handler.HashPassword(cfg.DefaultAdminPassword)
+		if err != nil {
+			return fmt.Errorf("failed to hash default admin password: %w", err)
+		}
+		adminUserInfo := handler.UserInfo{
+			Username:     "admin",
+			PasswordHash: hashedPassword,
+			IsRoot:       false,
+			Permissions:  map[string]string{"*": globalconst.PermissionWrite},
+		}
+		adminUserInfoBytes, err := bson.Marshal(adminUserInfo)
+		if err != nil {
+			return fmt.Errorf("failed to marshal default admin user: %w", err)
+		}
+		if err := systemCollection.Set(globalconst.UserPrefix+"admin", adminUserInfoBytes); err != nil {
+			return fmt.Errorf("failed to persist default admin user: %w", err)
+		}
+	}
+
+	if _, found := systemCollection.Get(globalconst.UserPrefix + "root"); !found {
+		slog.Info("Default root user not found, creating...", "user", "root")
+		hashedPassword, err := handler.HashPassword(cfg.DefaultRootPassword)
+		if err != nil {
+			return fmt.Errorf("failed to hash default root password: %w", err)
+		}
+		rootUserInfo := handler.UserInfo{
+			Username:     "root",
+			PasswordHash: hashedPassword,
+			IsRoot:       true,
+			Permissions:  map[string]string{"*": globalconst.PermissionWrite},
+		}
+		rootUserInfoBytes, err := bson.Marshal(rootUserInfo)
+		if err != nil {
+			return fmt.Errorf("failed to marshal default root user: %w", err)
+		}
+		if err := systemCollection.Set(globalconst.UserPrefix+"root", rootUserInfoBytes); err != nil {
+			return fmt.Errorf("failed to persist default root user: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// Server administra el listener TLS, el límite de concurrencia, los deadlines y el apagado ordenado.
+type Server struct {
+	cfg        config.Config
+	cm         *store.CollectionManager
+	tm         *store.TransactionManager
+	listener   net.Listener
+	sem        chan struct{}
+	connsMu    sync.Mutex
+	activeConn map[net.Conn]struct{}
+	connWG     sync.WaitGroup
+	closing    atomic.Bool
+	acceptDone chan struct{}
+}
+
+// NewServer construye un servidor TCP/TLS con semáforo de concurrencia acotado y seguimiento de conexiones activas.
+func NewServer(cfg config.Config, cm *store.CollectionManager, tm *store.TransactionManager, listener net.Listener) *Server {
+	maxConns := cfg.WorkerPoolSize
+	if maxConns <= 0 {
+		maxConns = 100
+	}
+	return &Server{
+		cfg:        cfg,
+		cm:         cm,
+		tm:         tm,
+		listener:   listener,
+		sem:        make(chan struct{}, maxConns),
+		activeConn: make(map[net.Conn]struct{}),
+		acceptDone: make(chan struct{}),
+	}
+}
+
+// Start inicia el bucle de aceptación resiliente ante errores transitorios.
+func (s *Server) Start() {
+	go func() {
+		defer close(s.acceptDone)
+		var tempDelay time.Duration
+
+		for {
+			conn, err := s.listener.Accept()
+			if err != nil {
+				if s.closing.Load() || errors.Is(err, net.ErrClosed) {
+					slog.Info("Network listener closed, stopping connection acceptance.")
+					return
+				}
+				// Error transitorio (ej. EMFILE): aplicar backoff exponencial sin matar el bucle de aceptación (P1-17).
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay *= 2
+					if tempDelay > 500*time.Millisecond {
+						tempDelay = 500 * time.Millisecond
+					}
+				}
+				slog.Warn("Transient error accepting connection, retrying...", "error", err, "retry_in", tempDelay)
+				time.Sleep(tempDelay)
+				continue
+			}
+			tempDelay = 0
+
+			// Adquirir slot de concurrencia sin bloquear indefinidamente si el servidor se está apagando.
+			acquireTimer := time.NewTimer(5 * time.Second)
+			select {
+			case s.sem <- struct{}{}:
+				acquireTimer.Stop()
+			case <-acquireTimer.C:
+				slog.Warn("Rejecting connection: max concurrent connections reached", "remote_addr", conn.RemoteAddr())
+				_ = conn.Close()
+				continue
+			}
+
+			if s.closing.Load() {
+				<-s.sem
+				_ = conn.Close()
+				return
+			}
+
+			s.connsMu.Lock()
+			s.activeConn[conn] = struct{}{}
+			s.connsMu.Unlock()
+
+			s.connWG.Add(1)
+			go s.serveConn(conn)
+		}
+	}()
+}
+
+func (s *Server) serveConn(conn net.Conn) {
+	defer func() {
+		s.connsMu.Lock()
+		delete(s.activeConn, conn)
+		s.connsMu.Unlock()
+		<-s.sem
+		s.connWG.Done()
+	}()
+
+	// Enforzar deadline explícito para el handshake TLS contra ataques Slowloris pre-TLS (P0-11).
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		handshakeTimeout := s.cfg.TLSHandshakeTimeout
+		if handshakeTimeout <= 0 {
+			handshakeTimeout = 10 * time.Second
+		}
+		_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := tlsConn.Handshake(); err != nil {
+			slog.Warn("TLS handshake failed", "remote_addr", conn.RemoteAddr(), "error", err)
+			_ = conn.Close()
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+	}
+
+	h := handler.GetConnectionHandlerFromPool(
+		s.cm,
+		s.tm,
+		activityTracker{},
+		conn,
+	)
+	h.Timeouts = handler.ConnectionTimeouts{
+		ReadTimeout:  s.cfg.ReadTimeout,
+		WriteTimeout: s.cfg.WriteTimeout,
+		IdleTimeout:  s.cfg.IdleTimeout,
+	}
+	h.HandleConnection(conn)
+	handler.PutConnectionHandlerToPool(h)
+}
+
+// Shutdown cierra el listener, espera a que las conexiones activas drenen hasta ShutdownTimeout
+// y fuerza el cierre de sockets ociosos restantes antes de retornar.
+func (s *Server) Shutdown() error {
+	s.closing.Store(true)
+	closeErr := s.listener.Close()
+	<-s.acceptDone
+
+	doneCh := make(chan struct{})
+	go func() {
+		s.connWG.Wait()
+		close(doneCh)
+	}()
+
+	timeout := s.cfg.ShutdownTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	select {
+	case <-doneCh:
+		slog.Info("All active client connections drained cleanly.")
+	case <-time.After(timeout):
+		slog.Warn("Shutdown timeout reached; closing remaining idle/active connections...", "timeout", timeout)
+		s.connsMu.Lock()
+		for c := range s.activeConn {
+			_ = c.Close()
+		}
+		s.connsMu.Unlock()
+		<-doneCh
+	}
+
+	return closeErr
 }
 
 func main() {
 	// --- 1. Configuración e Inicialización de Logs ---
-	if err := godotenv.Load(); err != nil {
-		slog.Info("No .env file found, proceeding with existing environment")
-	}
+	_ = godotenv.Load()
 
-	if err := os.MkdirAll("logs", 0755); err != nil {
+	if err := os.MkdirAll("logs", 0750); err != nil {
 		slog.Error("Failed to create log directory", "error", err)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll("json", 0755); err != nil {
+	if err := os.MkdirAll("json", 0750); err != nil {
 		slog.Error("Failed to create json directory", "error", err)
 		os.Exit(1)
 	}
-	logFile, err := os.OpenFile("logs/lunadb.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	logFile, err := os.OpenFile("logs/lunadb.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
 	if err != nil {
 		slog.Error("Failed to open log file", "error", err)
 		os.Exit(1)
 	}
-	multiWriter := io.MultiWriter(os.Stdout, logFile)
-	slog.SetDefault(slog.New(slog.NewJSONHandler(multiWriter, &slog.HandlerOptions{
-		AddSource: true,
-		Level:     slog.LevelError, // Cambia a slog.LevelDebug para ver más detalles en desarrollo
-	})))
-	slog.Info("Logger configured successfully")
+	defer func() {
+		_ = logFile.Close()
+	}()
 
 	cfg := config.LoadConfig()
 
+	multiWriter := io.MultiWriter(os.Stdout, logFile)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(multiWriter, &slog.HandlerOptions{
+		AddSource: true,
+		Level:     cfg.LogLevel,
+	})))
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String())
+
 	// --- 2. Inicialización del Motor de Disco (Disk-First) ---
-	if err := os.MkdirAll("data", 0755); err != nil {
+	if err := os.MkdirAll("data", 0750); err != nil {
 		slog.Error("Fatal: failed to create data directory", "error", err)
 		os.Exit(1)
 	}
@@ -74,10 +286,13 @@ func main() {
 		slog.Error("Fatal error starting Disk Engine", "error", err)
 		os.Exit(1)
 	}
-	// Nos aseguramos de que el motor en disco se cierre correctamente al salir
-	defer store.CloseDiskEngine()
+	defer func() {
+		if err := store.CloseDiskEngine(); err != nil {
+			slog.Error("Error closing Disk Engine", "error", err)
+		}
+	}()
 
-	// --- 🚀 RESTAURACIÓN EN EL ARRANQUE (BOOT-TIME RESTORE) ---
+	// --- Restauración en el Arranque (Boot-Time Restore) ---
 	if cfg.RestoreFile != "" {
 		slog.Warn("Boot-time restore requested. Re-sharding data before accepting connections...", "file", cfg.RestoreFile)
 
@@ -86,20 +301,19 @@ func main() {
 			os.Exit(1)
 		}
 
-		slog.Info("Boot-time restore completed successfully.")
-
-		// Renombramos el archivo para que si el servidor se reinicia mañana por un fallo eléctrico,
-		// no vuelva a pisar la base de datos con este backup viejo.
 		processedName := cfg.RestoreFile + ".restored"
-		os.Rename(cfg.RestoreFile, processedName)
-		slog.Info("Backup file renamed to prevent accidental loops", "new_name", processedName)
+		if err := os.Rename(cfg.RestoreFile, processedName); err != nil {
+			slog.Error("Fatal error renaming processed restore file; aborting boot to prevent data overwrite loop",
+				"source", cfg.RestoreFile,
+				"destination", processedName,
+				"error", err,
+			)
+			os.Exit(1)
+		}
+		slog.Info("Boot-time restore completed and backup file renamed", "new_name", processedName)
 	}
-	// ------------------------------------------------------------------
 
-	// Inicializamos nuestros administradores
 	collectionManager := store.NewCollectionManager()
-
-	// Reconstruir B-Trees en RAM leyendo los Buckets del disco
 	if err := collectionManager.InitializeFromDisk(); err != nil {
 		slog.Error("Fatal error initializing collections from disk", "error", err)
 		os.Exit(1)
@@ -108,34 +322,10 @@ func main() {
 	transactionManager := store.NewTransactionManager(collectionManager)
 	transactionManager.StartGC(5*time.Minute, 1*time.Minute)
 
-	// --- 3. Creación de Usuarios por Defecto (ACID en disco directamente) ---
-	systemCollection := collectionManager.GetCollection(globalconst.SystemCollectionName)
-
-	if _, found := systemCollection.Get(globalconst.UserPrefix + "admin"); !found {
-		slog.Info("Default admin user not found, creating...", "user", "admin")
-		hashedPassword, _ := handler.HashPassword(cfg.DefaultAdminPassword)
-		adminUserInfo := handler.UserInfo{
-			Username:     "admin",
-			PasswordHash: hashedPassword,
-			IsRoot:       false,
-			Permissions:  map[string]string{"*": globalconst.PermissionWrite, globalconst.SystemCollectionName: globalconst.PermissionRead},
-		}
-		adminUserInfoBytes, _ := bson.Marshal(adminUserInfo)
-		// Ya no necesitamos EnqueueSaveTask, el Set va directo al disco físico
-		systemCollection.Set(globalconst.UserPrefix+"admin", adminUserInfoBytes)
-	}
-
-	if _, found := systemCollection.Get(globalconst.UserPrefix + "root"); !found {
-		slog.Info("Default root user not found, creating...", "user", "root")
-		hashedPassword, _ := handler.HashPassword(cfg.DefaultRootPassword)
-		rootUserInfo := handler.UserInfo{
-			Username:     "root",
-			PasswordHash: hashedPassword,
-			IsRoot:       true,
-			Permissions:  map[string]string{"*": globalconst.PermissionWrite},
-		}
-		rootUserInfoBytes, _ := bson.Marshal(rootUserInfo)
-		systemCollection.Set(globalconst.UserPrefix+"root", rootUserInfoBytes)
+	// --- 3. Creación de Usuarios por Defecto ---
+	if err := BootstrapDefaultUsers(collectionManager, cfg); err != nil {
+		slog.Error("Fatal error bootstrapping default users", "error", err)
+		os.Exit(1)
 	}
 
 	// --- 4. Inicialización del Servidor TLS ---
@@ -144,53 +334,26 @@ func main() {
 		slog.Error("Failed to load server certificate or key", "error", err)
 		os.Exit(1)
 	}
-	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
 	listener, err := tls.Listen("tcp", cfg.Port, tlsConfig)
 	if err != nil {
 		slog.Error("Fatal error starting TLS TCP server", "port", cfg.Port, "error", err)
 		os.Exit(1)
 	}
-	defer listener.Close()
 	slog.Info("TLS TCP server listening securely", "port", cfg.Port)
 
-	// --- 5. Worker Pool de Conexiones ---
-	jobs := make(chan net.Conn, cfg.WorkerPoolSize)
-	for w := 1; w <= cfg.WorkerPoolSize; w++ {
-		go func(id int) {
-			for conn := range jobs {
-				h := handler.GetConnectionHandlerFromPool(
-					collectionManager,
-					transactionManager,
-					updateActivityFunc(func() { lastActivity.Store(time.Now()) }),
-					conn,
-				)
-				h.HandleConnection(conn)
-				handler.PutConnectionHandlerToPool(h)
-			}
-		}(w)
-	}
+	srv := NewServer(cfg, collectionManager, transactionManager, listener)
+	srv.Start()
 
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				if opErr, ok := err.(*net.OpError); ok && opErr.Op == "accept" {
-					slog.Info("Network listener closed, stopping connection acceptance.")
-					close(jobs)
-				} else {
-					slog.Error("Error accepting connection", "error", err)
-				}
-				return
-			}
-			jobs <- conn
-		}
-	}()
-
-	// --- 6. Tareas en Segundo Plano ---
+	// --- 5. Tareas en Segundo Plano ---
 	shutdownChan := make(chan struct{})
-
-	// Worker para liberar memoria inactiva del SO (Relevante para el GC de Go)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		checkInterval := 1 * time.Minute
 		idleThreshold := 2 * time.Minute
 		ticker := time.NewTicker(checkInterval)
@@ -211,22 +374,22 @@ func main() {
 		}
 	}()
 
-	// --- 7. Graceful Shutdown ---
+	// --- 6. Graceful Shutdown ---
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	fmt.Println("🚀 ¡LunaDB Disk-First Engine initialized. ACID-compliant and ready to accept connections!")
+	fmt.Println("LunaDB Disk-First Engine initialized. ACID-compliant and ready to accept connections!")
 	<-sigChan
 
 	slog.Info("Termination signal received. Starting graceful shutdown...")
+	close(shutdownChan)
+	bgWG.Wait()
 
-	if err := listener.Close(); err != nil {
-		slog.Error("Error closing TCP listener", "error", err)
+	if err := srv.Shutdown(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Error("Error shutting down TCP listener", "error", err)
 	} else {
-		slog.Info("TCP listener closed.")
+		slog.Info("TCP server stopped cleanly.")
 	}
 
-	close(shutdownChan)
 	transactionManager.StopGC()
-
 	slog.Info("Application exiting cleanly.")
 }

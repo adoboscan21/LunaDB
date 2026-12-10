@@ -4,17 +4,29 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
+// Tags de categoría BSON estricta en orden canónico ascendente:
+// Null (0) < Number (1) < String (2) < Bool (3) < DateTime (4)
 const (
-	idxTypeFloat64 byte = 1
-	idxTypeString  byte = 2
+	idxTypeNull     byte = 0 // [0x00][0x00] (2 bytes)
+	idxTypeNumber   byte = 1 // [0x01][8-byte float64][8-byte exact delta][0x00] (18 bytes)
+	idxTypeString   byte = 2 // [0x02][escaped UTF-8][0x00] (variable)
+	idxTypeBool     byte = 3 // [0x03][0x00|0x01][0x00] (3 bytes)
+	idxTypeDateTime byte = 4 // [0x04][8-byte int64 UnixMilli biased][0x00] (10 bytes)
+
+	signBitMask uint64 = 0x8000000000000000
+	allBitsMask uint64 = 0xFFFFFFFFFFFFFFFF
+	twoPow63F64        = 9223372036854775808.0 // +2^63 exacto en IEEE-754 float64
 )
 
 // escapeString reemplaza 0x00 por 0x01 0x01, y 0x01 por 0x01 0x02.
-// Garantiza que 0x00 NUNCA aparezca en el string, preservando el orden lexicográfico.
+// Garantiza que 0x00 NUNCA aparezca en el cuerpo del string y preserva el orden lexicográfico exacto.
 func escapeString(b []byte) []byte {
-	var res []byte
+	res := make([]byte, 0, len(b))
 	for _, ch := range b {
 		switch ch {
 		case 0x00:
@@ -28,20 +40,22 @@ func escapeString(b []byte) []byte {
 	return res
 }
 
-// unescapeString revierte el proceso de escape al leer de disco.
+// unescapeString revierte el proceso de escape sin descartar el siguiente byte ante secuencias corruptas.
 func unescapeString(b []byte) []byte {
-	var res []byte
+	res := make([]byte, 0, len(b))
 	for i := 0; i < len(b); i++ {
 		if b[i] == 0x01 && i+1 < len(b) {
 			switch b[i+1] {
 			case 0x01:
 				res = append(res, 0x00)
+				i++
 			case 0x02:
 				res = append(res, 0x01)
+				i++
 			default:
-				res = append(res, b[i]) // Corrupted fallback
+				// Fallback seguro: no incrementar i para no consumir ni perder b[i+1].
+				res = append(res, b[i])
 			}
-			i++
 		} else {
 			res = append(res, b[i])
 		}
@@ -49,80 +63,233 @@ func unescapeString(b []byte) []byte {
 	return res
 }
 
-// encodeIndexPrefix genera el prefijo de búsqueda para un valor añadiendo su tipo.
-func encodeIndexPrefix(value any) []byte {
-	if fVal, ok := valueToFloat64(value); ok {
-		valBytes := make([]byte, 9)
-		valBytes[0] = idxTypeFloat64 // Byte de Tipo
-		bits := math.Float64bits(fVal)
-		if fVal >= 0 {
-			bits ^= 0x8000000000000000
-		} else {
-			bits ^= 0xFFFFFFFFFFFFFFFF
-		}
-		binary.BigEndian.PutUint64(valBytes[1:], bits)
-		return append(valBytes, 0x00) // Terminador fijo
-	} else if sVal, ok := value.(string); ok {
-		escaped := escapeString([]byte(sVal))
-		valBytes := make([]byte, 1, 1+len(escaped)+1)
-		valBytes[0] = idxTypeString // Byte de Tipo
-		valBytes = append(valBytes, escaped...)
-		return append(valBytes, 0x00) // Terminador absoluto
+// encodeOrderPreservingFloat64 codifica un float64 en uint64 big-endian monotónico:
+// NaN (0x0000000000000000) < -Inf < negativos < (-0.0 == +0.0 == 0x8000000000000000) < positivos < +Inf.
+func encodeOrderPreservingFloat64(f float64) uint64 {
+	if math.IsNaN(f) {
+		return 0
 	}
+	if f == 0 {
+		f = 0 // Normaliza -0.0 a +0.0
+	}
+	bits := math.Float64bits(f)
+	if math.Signbit(f) {
+		return ^bits
+	}
+	return bits ^ signBitMask
+}
+
+func decodeOrderPreservingFloat64(encoded uint64) float64 {
+	if encoded == 0 {
+		return math.NaN()
+	}
+	var bits uint64
+	if (encoded & signBitMask) != 0 {
+		bits = encoded ^ signBitMask
+	} else {
+		bits = ^encoded
+	}
+	return math.Float64frombits(bits)
+}
+
+func encodeSignedInt64(v int64) uint64 {
+	return uint64(v) ^ signBitMask
+}
+
+func decodeSignedInt64(encoded uint64) int64 {
+	return int64(encoded ^ signBitMask)
+}
+
+// encodeNumberComponents produce la tupla ordenable (floatBits, deltaBits):
+//   - int32(5), int64(5) y float64(5.0) generan exactamente los mismos bytes (delta=0).
+//   - int64 fuera de [-2^53, 2^53] conserva su precisión exacta mediante el residuo delta = i - approxInt.
+func encodeNumberComponents(value any) (uint64, uint64, bool) {
+	switch v := value.(type) {
+	case int:
+		return encodeInt64Components(int64(v))
+	case int8:
+		return encodeInt64Components(int64(v))
+	case int16:
+		return encodeInt64Components(int64(v))
+	case int32:
+		return encodeInt64Components(int64(v))
+	case int64:
+		return encodeInt64Components(v)
+	case uint:
+		if uint64(v) <= math.MaxInt64 {
+			return encodeInt64Components(int64(v))
+		}
+		return encodeOrderPreservingFloat64(float64(v)), encodeSignedInt64(0), true
+	case uint8:
+		return encodeInt64Components(int64(v))
+	case uint16:
+		return encodeInt64Components(int64(v))
+	case uint32:
+		return encodeInt64Components(int64(v))
+	case uint64:
+		if v <= math.MaxInt64 {
+			return encodeInt64Components(int64(v))
+		}
+		return encodeOrderPreservingFloat64(float64(v)), encodeSignedInt64(0), true
+	case float32:
+		return encodeOrderPreservingFloat64(float64(v)), encodeSignedInt64(0), true
+	case float64:
+		return encodeOrderPreservingFloat64(v), encodeSignedInt64(0), true
+	default:
+		// CERO coerción de string, bool o DateTime a número.
+		return 0, 0, false
+	}
+}
+
+func encodeInt64Components(i int64) (uint64, uint64, bool) {
+	f := float64(i)
+	var delta int64
+	if f >= twoPow63F64 {
+		// i cercano a math.MaxInt64 redondeó hacia arriba a +2^63: delta negativo exacto respecto a 2^63.
+		// i - 2^63 = (i - MaxInt64) - 1, sin overflow.
+		delta = (i - math.MaxInt64) - 1
+	} else {
+		approx := int64(f)
+		delta = i - approx
+	}
+	return encodeOrderPreservingFloat64(f), encodeSignedInt64(delta), true
+}
+
+// IndexNull devuelve el marcador tipado para consultar entradas Null/ausentes en un índice secundario.
+func IndexNull() any {
+	return indexNullValue
+}
+
+// encodeIndexPrefix genera el prefijo binario tipado y ordenable para un valor escalar BSON.
+func encodeIndexPrefix(value any) []byte {
+	if _, isNull := value.(indexNullType); isNull {
+		return []byte{idxTypeNull, 0x00}
+	}
+
+	if fBits, dBits, isNum := encodeNumberComponents(value); isNum {
+		valBytes := make([]byte, 18)
+		valBytes[0] = idxTypeNumber
+		binary.BigEndian.PutUint64(valBytes[1:9], fBits)
+		binary.BigEndian.PutUint64(valBytes[9:17], dBits)
+		valBytes[17] = 0x00
+		return valBytes
+	}
+
+	switch v := value.(type) {
+	case string:
+		escaped := escapeString([]byte(v))
+		valBytes := make([]byte, 0, 1+len(escaped)+1)
+		valBytes = append(valBytes, idxTypeString)
+		valBytes = append(valBytes, escaped...)
+		return append(valBytes, 0x00)
+
+	case bool:
+		bByte := byte(0x00)
+		if v {
+			bByte = 0x01
+		}
+		return []byte{idxTypeBool, bByte, 0x00}
+
+	case time.Time:
+		valBytes := make([]byte, 10)
+		valBytes[0] = idxTypeDateTime
+		binary.BigEndian.PutUint64(valBytes[1:9], encodeSignedInt64(v.UTC().UnixMilli()))
+		valBytes[9] = 0x00
+		return valBytes
+
+	case primitive.DateTime:
+		valBytes := make([]byte, 10)
+		valBytes[0] = idxTypeDateTime
+		binary.BigEndian.PutUint64(valBytes[1:9], encodeSignedInt64(v.Time().UTC().UnixMilli()))
+		valBytes[9] = 0x00
+		return valBytes
+	}
+
 	return nil
 }
 
-// decodeIndexValue hace el proceso inverso: extrae el valor original desde los bytes del disco.
+// decodeIndexValue extrae el valor original tipado desde el prefijo binario del índice.
 func decodeIndexValue(raw []byte) (any, bool) {
-	if len(raw) < 1 {
+	if len(raw) < 2 {
 		return nil, false
 	}
-	typ := raw[0]
-	data := raw[1:]
 
-	// Quitamos el byte nulo del final si lo tiene
-	if len(data) > 0 && data[len(data)-1] == 0x00 {
-		data = data[:len(data)-1]
-	}
+	switch raw[0] {
+	case idxTypeNull:
+		return nil, true
 
-	if typ == idxTypeFloat64 && len(data) == 8 {
-		bits := binary.BigEndian.Uint64(data)
-		if (bits & 0x8000000000000000) != 0 {
-			bits ^= 0x8000000000000000
-		} else {
-			bits ^= 0xFFFFFFFFFFFFFFFF
+	case idxTypeNumber:
+		if len(raw) >= 17 {
+			fVal := decodeOrderPreservingFloat64(binary.BigEndian.Uint64(raw[1:9]))
+			delta := decodeSignedInt64(binary.BigEndian.Uint64(raw[9:17]))
+			if delta != 0 && !math.IsNaN(fVal) && !math.IsInf(fVal, 0) {
+				if fVal >= twoPow63F64 {
+					return (int64(math.MaxInt64) + delta) + 1, true
+				}
+				return int64(fVal) + delta, true
+			}
+			return fVal, true
 		}
-		return math.Float64frombits(bits), true
-	} else if typ == idxTypeString {
+		return nil, false
+
+	case idxTypeString:
+		data := raw[1:]
+		if len(data) > 0 && data[len(data)-1] == 0x00 {
+			data = data[:len(data)-1]
+		}
 		return string(unescapeString(data)), true
+
+	case idxTypeBool:
+		if len(raw) >= 3 {
+			return raw[1] != 0x00, true
+		}
+		return nil, false
+
+	case idxTypeDateTime:
+		if len(raw) >= 9 {
+			ms := decodeSignedInt64(binary.BigEndian.Uint64(raw[1:9]))
+			return time.UnixMilli(ms).UTC(), true
+		}
+		return nil, false
 	}
+
 	return nil, false
 }
 
-// extractValueFromIndexKey separa la porción del valor de una llave completa de bbolt.
+// extractValueFromIndexKey separa el prefijo del valor codificado (incluyendo su terminador 0x00) del DocID.
 func extractValueFromIndexKey(indexKey []byte) []byte {
 	if len(indexKey) == 0 {
 		return indexKey
 	}
 
 	switch indexKey[0] {
-	case idxTypeFloat64:
-		// Float64 es fijo: 1 tipo + 8 float + 1 term = 10 bytes
+	case idxTypeNull:
+		if len(indexKey) >= 2 {
+			return indexKey[:2]
+		}
+	case idxTypeNumber:
+		if len(indexKey) >= 18 {
+			return indexKey[:18]
+		}
+	case idxTypeString:
+		idx := bytes.IndexByte(indexKey[1:], 0x00)
+		if idx != -1 {
+			return indexKey[:1+idx+1]
+		}
+	case idxTypeBool:
+		if len(indexKey) >= 3 {
+			return indexKey[:3]
+		}
+	case idxTypeDateTime:
 		if len(indexKey) >= 10 {
 			return indexKey[:10]
 		}
-	case idxTypeString:
-		// Como escapamos el string, el PRIMER 0x00 es 100% seguro el separador
-		idx := bytes.IndexByte(indexKey[1:], 0x00)
-		if idx != -1 {
-			return indexKey[:1+idx+1] // Devolvemos hasta el terminador incluido
-		}
 	}
 
-	return indexKey // Fallback
+	return indexKey
 }
 
-// encodeIndexKey genera la llave final para guardar en disco: [Tipo][Valor Escapado]\x00[DocID]
+// encodeIndexKey genera la llave final para bbolt: [PrefijoTipadoTerminadoEn0x00][DocIDCrudo].
 func encodeIndexKey(value any, docID string) []byte {
 	prefix := encodeIndexPrefix(value)
 	if prefix == nil {
@@ -131,22 +298,33 @@ func encodeIndexKey(value any, docID string) []byte {
 	return append(prefix, []byte(docID)...)
 }
 
-// decodeDocID extrae el ID del documento desde una llave recuperada del disco en O(1) escaneo de byte.
+// decodeDocID extrae el DocID exacto (incluso si el DocID contiene bytes nulos 0x00).
 func decodeDocID(indexKey []byte) string {
 	if len(indexKey) == 0 {
 		return ""
 	}
 
 	switch indexKey[0] {
-	case idxTypeFloat64:
-		if len(indexKey) > 10 {
-			return string(indexKey[10:]) // Todo lo que esté después del byte 10 es el DocID
+	case idxTypeNull:
+		if len(indexKey) > 2 {
+			return string(indexKey[2:])
+		}
+	case idxTypeNumber:
+		if len(indexKey) > 18 {
+			return string(indexKey[18:])
 		}
 	case idxTypeString:
-		// Usamos IndexByte en lugar de LastIndexByte (buscamos de izq a der)
 		idx := bytes.IndexByte(indexKey[1:], 0x00)
 		if idx != -1 && 1+idx+1 < len(indexKey) {
 			return string(indexKey[1+idx+1:])
+		}
+	case idxTypeBool:
+		if len(indexKey) > 3 {
+			return string(indexKey[3:])
+		}
+	case idxTypeDateTime:
+		if len(indexKey) > 10 {
+			return string(indexKey[10:])
 		}
 	}
 

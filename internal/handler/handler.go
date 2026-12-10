@@ -1,12 +1,14 @@
 package handler
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
+	"time"
 
 	"lunadb/internal/protocol"
 	"lunadb/internal/store"
@@ -16,23 +18,75 @@ type ActivityUpdater interface {
 	UpdateActivity()
 }
 
-// ConnectionHandler manages a single client connection, including state like authentication and transactions.
+// ConnectionTimeouts configures per-connection network deadlines against Slowloris and hung sockets.
+type ConnectionTimeouts struct {
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	IdleTimeout  time.Duration
+}
+
+func defaultConnectionTimeouts() ConnectionTimeouts {
+	return ConnectionTimeouts{
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  5 * time.Minute,
+	}
+}
+
+// wireReader envuelve net.Conn renovando el ReadDeadline en cada lectura de payload y registrando
+// cualquier error de red/framing para que HandleConnection cierre el socket y evite desincronización TCP.
+type wireReader struct {
+	conn        net.Conn
+	readTimeout time.Duration
+	err         error
+}
+
+func (wr *wireReader) Read(p []byte) (int, error) {
+	if wr.err != nil {
+		return 0, wr.err
+	}
+	if wr.readTimeout > 0 {
+		_ = wr.conn.SetReadDeadline(time.Now().Add(wr.readTimeout))
+	}
+	n, err := wr.conn.Read(p)
+	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
+		wr.err = err
+	}
+	return n, err
+}
+
+func (wr *wireReader) markErr(err error) {
+	if err != nil && wr.err == nil {
+		wr.err = err
+	}
+}
+
+func recordWireError(r io.Reader, err error) {
+	if wr, ok := r.(*wireReader); ok {
+		wr.markErr(err)
+	}
+}
+
+// ConnectionHandler manages a single client connection, including authentication, permissions, and active TX.
 type ConnectionHandler struct {
 	CollectionManager    *store.CollectionManager
 	ActivityUpdater      ActivityUpdater
 	IsAuthenticated      bool
 	AuthenticatedUser    string
+	AuthGeneration       uint64
 	IsLocalhostConn      bool
 	IsRoot               bool
 	Permissions          map[string]string
 	TransactionManager   *store.TransactionManager
 	CurrentTransactionID string
+	Timeouts             ConnectionTimeouts
 }
 
 var connectionHandlerPool = sync.Pool{
 	New: func() any {
 		return &ConnectionHandler{
 			Permissions: make(map[string]string),
+			Timeouts:    defaultConnectionTimeouts(),
 		}
 	},
 }
@@ -43,11 +97,17 @@ func (h *ConnectionHandler) Reset() {
 	h.ActivityUpdater = nil
 	h.IsAuthenticated = false
 	h.AuthenticatedUser = ""
+	h.AuthGeneration = 0
 	h.IsLocalhostConn = false
 	h.IsRoot = false
-	clear(h.Permissions)
+	if h.Permissions == nil {
+		h.Permissions = make(map[string]string)
+	} else {
+		clear(h.Permissions)
+	}
 	h.TransactionManager = nil
 	h.CurrentTransactionID = ""
+	h.Timeouts = defaultConnectionTimeouts()
 }
 
 // GetConnectionHandlerFromPool retrieves a handler from the pool and initializes it.
@@ -60,7 +120,7 @@ func GetConnectionHandlerFromPool(
 	h := connectionHandlerPool.Get().(*ConnectionHandler)
 
 	isLocal := false
-	if conn != nil {
+	if conn != nil && conn.RemoteAddr() != nil {
 		if host, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
 			if host == "127.0.0.1" || host == "::1" || host == "localhost" {
 				isLocal = true
@@ -72,118 +132,188 @@ func GetConnectionHandlerFromPool(
 	h.TransactionManager = txManager
 	h.ActivityUpdater = updater
 	h.IsLocalhostConn = isLocal
+	if h.Permissions == nil {
+		h.Permissions = make(map[string]string)
+	}
+	if h.Timeouts.ReadTimeout <= 0 && h.Timeouts.WriteTimeout <= 0 && h.Timeouts.IdleTimeout <= 0 {
+		h.Timeouts = defaultConnectionTimeouts()
+	}
 
 	return h
 }
 
-// PutConnectionHandlerToPool returns a handler to the pool after use.
+// PutConnectionHandlerToPool returns a handler to the pool after rolling back any abandoned TX.
 func PutConnectionHandlerToPool(h *ConnectionHandler) {
-	if h.CurrentTransactionID != "" {
-		slog.Warn("Connection closed mid-transaction, rolling back.", "txID", h.CurrentTransactionID)
-		h.TransactionManager.Rollback(h.CurrentTransactionID)
+	if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+		slog.Warn("Connection closed mid-transaction, rolling back", "txID", h.CurrentTransactionID)
+		_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
 	}
 	h.Reset()
 	connectionHandlerPool.Put(h)
 }
 
-// HandleConnection is the main loop for processing commands from a single connection.
+func (h *ConnectionHandler) writeResponse(conn net.Conn, status protocol.ResponseStatus, msg string, data []byte) {
+	if conn == nil {
+		return
+	}
+	if h.Timeouts.WriteTimeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(h.Timeouts.WriteTimeout))
+	}
+	if err := protocol.WriteResponse(conn, status, msg, data); err != nil {
+		slog.Error("Failed to write response to client", "remote_addr", remoteAddrString(conn), "error", err)
+	}
+}
+
+func remoteAddrString(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return "unknown"
+	}
+	return conn.RemoteAddr().String()
+}
+
+// HandleConnection is the main loop for processing commands from a single TCP/TLS connection.
 func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 	defer conn.Close()
-	slog.Info("New client connected", "remote_addr", conn.RemoteAddr().String(), "is_localhost", h.IsLocalhostConn)
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("Recovered from unexpected panic in connection handler",
+				"remote_addr", remoteAddrString(conn),
+				"user", h.AuthenticatedUser,
+				"panic", rec,
+				"stack", string(debug.Stack()),
+			)
+			h.writeResponse(conn, protocol.StatusError, "Internal server error", nil)
+		}
+	}()
+
+	remoteAddr := remoteAddrString(conn)
+	slog.Info("New client connected", "remote_addr", remoteAddr, "is_localhost", h.IsLocalhostConn)
+
+	idleWait := h.Timeouts.IdleTimeout
+	if idleWait <= 0 {
+		idleWait = h.Timeouts.ReadTimeout
+	}
 
 	for {
+		if idleWait > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(idleWait))
+		}
+
 		cmdType, err := protocol.ReadCommandType(conn)
 		if err != nil {
-			if err != io.EOF {
-				slog.Error("Failed to read command type", "remote_addr", conn.RemoteAddr().String(), "error", err)
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				slog.Info("Client disconnected", "remote_addr", remoteAddr)
 			} else {
-				slog.Info("Client disconnected", "remote_addr", conn.RemoteAddr().String())
+				slog.Warn("Closing connection due to command read failure", "remote_addr", remoteAddr, "error", err)
 			}
 			return
 		}
 
-		h.ActivityUpdater.UpdateActivity()
-
-		// Extraemos el payload completo del comando actual de la red de forma segura.
-		// Esto evita que si hay un error de lógica, dejemos bytes basura en el stream TCP.
-		payload, err := protocol.ReadCommandPayload(conn, cmdType)
-		if err != nil {
-			slog.Error("Failed to read command payload", "error", err, "command_type", cmdType)
-			protocol.WriteResponse(conn, protocol.StatusError, "Internal server error reading command", nil)
-			continue
+		if h.ActivityUpdater != nil {
+			h.ActivityUpdater.UpdateActivity()
 		}
 
-		// Envolvemos el payload en un reader en memoria para que los handlers específicos lo consuman
-		var reader io.Reader = bytes.NewReader(payload)
+		if !protocol.IsValidCommandType(cmdType) {
+			slog.Warn("Closing connection due to unknown command type", "command_type", cmdType, "remote_addr", remoteAddr)
+			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unknown command type %d", cmdType), nil)
+			return
+		}
+
+		// Barrera Pre-Autenticación: JAMÁS leer payloads de comandos distintos a AUTH antes de autenticarse (P0-10).
+		if !h.IsAuthenticated && cmdType != protocol.CmdAuthenticate {
+			slog.Warn("Closing connection on pre-authentication command attempt", "remote_addr", remoteAddr, "command_type", cmdType)
+			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Please authenticate first.", nil)
+			return
+		}
+
+		wr := &wireReader{
+			conn:        conn,
+			readTimeout: h.Timeouts.ReadTimeout,
+		}
 
 		if cmdType == protocol.CmdAuthenticate {
-			h.handleAuthenticate(reader, conn)
+			h.handleAuthenticate(wr, conn)
+			if wr.err != nil {
+				slog.Warn("Closing connection after malformed AUTH payload", "remote_addr", remoteAddr, "error", wr.err)
+				return
+			}
 			continue
 		}
 
-		if !h.IsAuthenticated {
-			slog.Warn("Unauthorized access attempt", "remote_addr", conn.RemoteAddr().String(), "command_type", cmdType)
-			protocol.WriteResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Please authenticate first.", nil)
-			// Al estar el payload envuelto en un bytes.NewReader, se descarta automáticamente al seguir el loop.
-			continue
+		// Verificar vigencia de la sesión del usuario autenticado (revocación inmediata si fue borrado/actualizado).
+		if !h.refreshAuthenticatedSession() {
+			if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+				_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+				h.CurrentTransactionID = ""
+			}
+			slog.Warn("Closing invalidated user session", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
+			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Session invalidated.", nil)
+			return
 		}
 
 		switch cmdType {
 		case protocol.CmdBegin:
-			h.handleBegin(reader, conn)
+			h.handleBegin(wr, conn)
 		case protocol.CmdCommit:
-			h.HandleCommit(reader, conn)
+			h.HandleCommit(wr, conn)
 		case protocol.CmdRollback:
-			h.handleRollback(reader, conn)
+			h.handleRollback(wr, conn)
 		case protocol.CmdCollectionCreate:
-			h.HandleCollectionCreate(reader, conn)
+			h.HandleCollectionCreate(wr, conn)
 		case protocol.CmdCollectionDelete:
-			h.HandleCollectionDelete(reader, conn)
+			h.HandleCollectionDelete(wr, conn)
 		case protocol.CmdCollectionList:
-			h.handleCollectionList(reader, conn)
+			h.handleCollectionList(wr, conn)
 		case protocol.CmdCollectionIndexCreate:
-			h.HandleCollectionIndexCreate(reader, conn)
+			h.HandleCollectionIndexCreate(wr, conn)
 		case protocol.CmdCollectionIndexDelete:
-			h.HandleCollectionIndexDelete(reader, conn)
+			h.HandleCollectionIndexDelete(wr, conn)
 		case protocol.CmdCollectionIndexList:
-			h.handleCollectionIndexList(reader, conn)
+			h.handleCollectionIndexList(wr, conn)
 		case protocol.CmdCollectionItemSet:
-			h.HandleCollectionItemSet(reader, conn)
+			h.HandleCollectionItemSet(wr, conn)
 		case protocol.CmdCollectionItemSetMany:
-			h.HandleCollectionItemSetMany(reader, conn)
+			h.HandleCollectionItemSetMany(wr, conn)
 		case protocol.CmdCollectionItemDeleteMany:
-			h.HandleCollectionItemDeleteMany(reader, conn)
+			h.HandleCollectionItemDeleteMany(wr, conn)
 		case protocol.CmdCollectionItemGet:
-			h.handleCollectionItemGet(reader, conn)
+			h.handleCollectionItemGet(wr, conn)
 		case protocol.CmdCollectionItemDelete:
-			h.HandleCollectionItemDelete(reader, conn)
+			h.HandleCollectionItemDelete(wr, conn)
 		case protocol.CmdCollectionItemList:
-			h.handleCollectionItemList(reader, conn)
+			h.handleCollectionItemList(wr, conn)
 		case protocol.CmdCollectionItemUpdate:
-			h.HandleCollectionItemUpdate(reader, conn)
+			h.HandleCollectionItemUpdate(wr, conn)
 		case protocol.CmdCollectionItemUpdateMany:
-			h.HandleCollectionItemUpdateMany(reader, conn)
+			h.HandleCollectionItemUpdateMany(wr, conn)
 		case protocol.CmdCollectionQuery:
-			h.handleCollectionQuery(reader, conn)
+			h.handleCollectionQuery(wr, conn)
 		case protocol.CmdChangeUserPassword:
-			h.HandleChangeUserPassword(reader, conn)
+			h.HandleChangeUserPassword(wr, conn)
 		case protocol.CmdUserCreate:
-			h.HandleUserCreate(reader, conn)
+			h.HandleUserCreate(wr, conn)
 		case protocol.CmdUserUpdate:
-			h.HandleUserUpdate(reader, conn)
+			h.HandleUserUpdate(wr, conn)
 		case protocol.CmdUserDelete:
-			h.HandleUserDelete(reader, conn)
+			h.HandleUserDelete(wr, conn)
 		case protocol.CmdBackup:
-			h.handleBackup(reader, conn)
+			h.handleBackup(wr, conn)
 		case protocol.CmdRestore:
-			h.HandleRestore(reader, conn)
+			h.HandleRestore(wr, conn)
 		case protocol.CmdCollectionUpdateWhere:
-			h.HandleCollectionUpdateWhere(reader, conn)
+			h.HandleCollectionUpdateWhere(wr, conn)
 		case protocol.CmdCollectionDeleteWhere:
-			h.HandleCollectionDeleteWhere(reader, conn)
+			h.HandleCollectionDeleteWhere(wr, conn)
 		default:
-			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", conn.RemoteAddr().String())
-			protocol.WriteResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled or unknown command type %d", cmdType), nil)
+			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", remoteAddr)
+			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled command type %d", cmdType), nil)
+			return
+		}
+
+		// Si ocurrió cualquier error de lectura de payload / framing, cerramos la conexión para impedir desincronización TCP (P1-09).
+		if wr.err != nil {
+			slog.Warn("Closing connection due to wire framing error", "remote_addr", remoteAddr, "command_type", cmdType, "error", wr.err)
+			return
 		}
 	}
 }

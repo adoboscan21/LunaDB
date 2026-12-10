@@ -6,43 +6,52 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
-	"strings"
 )
 
 func main() {
 	log.SetFlags(0)
 
 	usernamePtr := flag.String("u", "", "Username for authentication")
-	passwordPtr := flag.String("p", "", "Password for authentication")
-	// MEJORA: Nueva bandera para flexibilizar la ubicación del certificado TLS
-	certPathPtr := flag.String("cert", "certificates/server.crt", "Path to the server's TLS certificate")
+	passwordPtr := flag.String("p", "", "Password for authentication (prefer omitting -p to enter interactively or use LUNADB_PASSWORD)")
+	certPathPtr := flag.String("cert", defaultCertRelPath, "Path to the server's TLS certificate (or set LUNADB_CERT)")
 	flag.Parse()
+
+	certFlagExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "cert" {
+			certFlagExplicit = true
+		}
+	})
+	certPath := resolveCertPath(*certPathPtr, certFlagExplicit)
 
 	addr := "localhost:5876"
 	if flag.NArg() > 0 {
 		addr = flag.Arg(0)
 	}
 
-	if !strings.Contains(addr, ":") {
-		log.Fatal(colorErr("Error: The server address must be in the format 'host:port'. Provided: ", addr))
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		log.Fatal(colorErr("Error: The server address must be in 'host:port' or '[ipv6]:port' format. Provided: %s", addr))
 	}
 
-	// TLS Connection Configuration
 	fmt.Println(colorInfo("Connecting to LunaDB server at ", addr))
-	caCert, err := os.ReadFile(*certPathPtr)
+	caCert, err := os.ReadFile(certPath)
 	if err != nil {
-		log.Fatal(colorErr(fmt.Sprintf("Failed to read server certificate '%s': %v", *certPathPtr, err)))
+		log.Fatal(colorErr("Failed to read server certificate '%s': %v (use -cert <path> to specify location)", certPath, err))
 	}
 	caCertPool := x509.NewCertPool()
-	caCertPool.AppendCertsFromPEM(caCert)
+	if !caCertPool.AppendCertsFromPEM(caCert) {
+		log.Fatal(colorErr("Failed to parse PEM certificate from '%s'", certPath))
+	}
 
 	tlsConfig := &tls.Config{
 		RootCAs:    caCertPool,
-		ServerName: strings.Split(addr, ":")[0],
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
 	}
 
-	// Connect using TLS
 	conn, err := tls.Dial("tcp", addr, tlsConfig)
 	if err != nil {
 		log.Fatal(colorErr("Failed to connect via TLS to %s: %v", addr, err))
@@ -51,9 +60,13 @@ func main() {
 
 	fmt.Println(colorOK("√ Connected securely."))
 
-	// Initialize and run the client
+	pass := *passwordPtr
+	if pass == "" {
+		pass = os.Getenv("LUNADB_PASSWORD")
+	}
+
 	client := newCLI(conn)
-	if err := client.run(usernamePtr, passwordPtr); err != nil {
+	if err := client.run(*usernamePtr, pass); err != nil {
 		log.Fatal(colorErr("Client error: %v", err))
 	}
 }

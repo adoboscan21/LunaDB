@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -31,7 +33,8 @@ type cli struct {
 	multiWordCommands []string
 	connMutex         sync.Mutex
 	inTransaction     bool
-	// Nuevos campos para el caché de autocompletado
+
+	cacheMutex   sync.Mutex
 	colCache     []string
 	colCacheTime time.Time
 }
@@ -57,14 +60,46 @@ func newCLI(conn net.Conn) *cli {
 	return c
 }
 
+// resolveHistoryFilePath obtiene una ruta portable y privada por usuario para el historial CLI (evita /tmp compartido).
+func resolveHistoryFilePath() string {
+	baseDir, err := os.UserConfigDir()
+	if err != nil || baseDir == "" {
+		baseDir, err = os.UserHomeDir()
+		if err != nil || baseDir == "" {
+			return ""
+		}
+	}
+	histDir := filepath.Join(baseDir, "lunadb")
+	if err := os.MkdirAll(histDir, 0700); err != nil {
+		return ""
+	}
+	histFile := filepath.Join(histDir, "cli_history")
+	if f, err := os.OpenFile(histFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		_ = f.Close()
+		return histFile
+	}
+	return ""
+}
+
+// isSensitiveCommand identifica comandos cuyos argumentos incluyen contraseñas que jamás deben persistirse en el historial.
+func isSensitiveCommand(cmd string) bool {
+	switch cmd {
+	case "login", "user create", "update password":
+		return true
+	default:
+		return false
+	}
+}
+
 // run starts the main CLI loop and handles initial login.
-func (c *cli) run(user, pass *string) error {
+func (c *cli) run(user, pass string) error {
 	c.rlConfig = &readline.Config{
-		Prompt:          "> ",
-		HistoryFile:     "/tmp/readline_history.tmp",
-		AutoComplete:    c.getCompleter(),
-		InterruptPrompt: "^C",
-		EOFPrompt:       "exit",
+		Prompt:                 "> ",
+		HistoryFile:            resolveHistoryFilePath(),
+		DisableAutoSaveHistory: true,
+		AutoComplete:           c.getCompleter(),
+		InterruptPrompt:        "^C",
+		EOFPrompt:              "exit",
 	}
 
 	var err error
@@ -74,15 +109,25 @@ func (c *cli) run(user, pass *string) error {
 	}
 	defer c.rl.Close()
 
-	if *user != "" && *pass != "" {
-		fmt.Println(colorInfo("Attempting automatic login for user ", *user))
-		if err := c.handleLogin(fmt.Sprintf("%s %s", *user, *pass)); err != nil {
-			fmt.Println(colorErr("Automatic login failed. Please login manually."))
+	if user != "" {
+		if pass == "" {
+			pwBytes, pwErr := c.rl.ReadPassword(fmt.Sprintf("Password for '%s': ", user))
+			if pwErr != nil {
+				fmt.Println(colorErr("Password prompt cancelled. Please login manually."))
+			} else {
+				pass = string(pwBytes)
+			}
+		}
+		if pass != "" {
+			fmt.Println(colorInfo("Attempting automatic login for user ", user))
+			if err := c.authenticateDirect(user, pass); err != nil {
+				fmt.Println(colorErr("Automatic login failed. Please login manually."))
+			}
 		}
 	}
 
 	if !c.isAuthenticated {
-		fmt.Println(colorInfo("Please login using: login <username> <password>"))
+		fmt.Println(colorInfo("Please login using: login <username> [<password>]"))
 	}
 
 	return c.mainLoop()
@@ -104,11 +149,10 @@ func (c *cli) mainLoop() error {
 
 		input, err := c.rl.Readline()
 		if err != nil {
-			// MEJORA: Prevenir transacciones zombis al salir
 			if errors.Is(err, readline.ErrInterrupt) || errors.Is(err, io.EOF) {
 				if c.inTransaction {
 					fmt.Println(colorErr("\n[!] Active transaction detected. Rolling back before exit..."))
-					c.handleRollback("")
+					_ = c.handleRollback("")
 				}
 				if len(input) == 0 || errors.Is(err, io.EOF) {
 					break
@@ -124,42 +168,48 @@ func (c *cli) mainLoop() error {
 		}
 
 		cmd, args := c.getCommandAndRawArgs(input)
-		handler, found := c.commands[cmd]
+		if !isSensitiveCommand(cmd) {
+			_ = c.rl.SaveHistory(input)
+		}
+
+		cmdSpec, found := c.commands[cmd]
 		if !found {
-			fmt.Println(colorErr("Error: Unknown command. Type 'help' for commands: ", cmd))
+			fmt.Println(colorErr("Error: Unknown command. Type 'help' for commands: %s", cmd))
 			continue
 		}
 
 		if !c.isAuthenticated && cmd != "login" && cmd != "help" && cmd != "clear" && cmd != "exit" {
-			fmt.Println(colorErr("Error: You must log in first. Use: login <username> <password>"))
+			fmt.Println(colorErr("Error: You must log in first. Use: login <username> [<password>]"))
 			continue
 		}
 
 		startTime := time.Now()
 
-		c.connMutex.Lock()
-		err = handler.handler(c, args)
-		c.connMutex.Unlock()
+		// NOTA CRÍTICA (P2-12): No mantenemos c.connMutex durante prompts interactivos (ej. confirmación de delete);
+		// el mutex se adquiere únicamente alrededor de cada intercambio de red en c.sendAndRead / c.sendAndReadRaw.
+		err = cmdSpec.handler(c, args)
 
 		if err != nil {
-			// 1. Caso en el que el usuario escribió 'exit'
 			if errors.Is(err, ErrExit) {
 				if c.inTransaction {
 					fmt.Println(colorErr("\n[!] Active transaction detected. Rolling back before exit..."))
-					c.handleRollback("")
+					_ = c.handleRollback("")
 				}
 				break
 			}
 
-			// 2. Caso en el que la conexión de red murió (servidor apagado/caído)
-			if errors.Is(err, io.EOF) || strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "connection reset") {
-				fmt.Println(colorErr("\n[!] Connection to the server was lost (Server might be down). Exiting client safely..."))
-				break // Salimos inmediatamente sin intentar hacer rollback en la red muerta
+			if errors.Is(err, io.EOF) ||
+				errors.Is(err, net.ErrClosed) ||
+				strings.Contains(err.Error(), "broken pipe") ||
+				strings.Contains(err.Error(), "connection reset") ||
+				strings.Contains(err.Error(), "forcibly closed") {
+				fmt.Println(colorErr("\n[!] Connection to the server was lost. Exiting client safely..."))
+				break
 			}
 
-			// 3. Cualquier otro error normal de comandos
-			fmt.Println(colorErr("Command failed: ", err))
+			fmt.Println(colorErr("Command failed: %v", err))
 		}
+
 		duration := time.Since(startTime)
 		if cmd != "clear" && cmd != "help" && cmd != "exit" {
 			fmt.Println(colorInfo("Request time: ", duration.Round(time.Millisecond)))

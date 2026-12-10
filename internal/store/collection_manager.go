@@ -2,16 +2,21 @@ package store
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"go.etcd.io/bbolt"
+	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/globalconst"
 )
 
-// CollectionManager administra las colecciones (Buckets) activas a lo largo de todos los shards.
+// CollectionManager administra las colecciones activas y su catálogo persistente en todos los shards.
 type CollectionManager struct {
 	collections map[string]DataStore
 	mu          sync.RWMutex
@@ -19,12 +24,14 @@ type CollectionManager struct {
 
 // NewCollectionManager crea una nueva instancia del administrador de colecciones.
 func NewCollectionManager() *CollectionManager {
-	return &CollectionManager{
+	cm := &CollectionManager{
 		collections: make(map[string]DataStore),
 	}
+	registerCollectionManager(cm)
+	return cm
 }
 
-// GetCollection obtiene una colección existente (DiskStore) por nombre, o la crea si no existe.
+// GetCollection obtiene una colección existente por nombre, o la inicializa de forma atómica con su catálogo.
 func (cm *CollectionManager) GetCollection(name string) DataStore {
 	cm.mu.RLock()
 	col, found := cm.collections[name]
@@ -33,73 +40,136 @@ func (cm *CollectionManager) GetCollection(name string) DataStore {
 		return col
 	}
 
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	col, found = cm.collections[name]
-	if found {
+	if col, found = cm.collections[name]; found {
 		return col
 	}
 
-	newCol := NewDiskStore(name)
-	newCol.CreateIndex(globalconst.ID) // Registramos el índice principal en la metadata RAM
+	newCol, err := newDiskStoreUnlocked(name)
+	if err != nil {
+		slog.Error("Failed to initialize disk store for collection", "name", name, "error", err)
+		return newCol
+	}
 
 	cm.collections[name] = newCol
 	slog.Info("Collection opened/created in sharded disk engine", "name", name)
 	return newCol
 }
 
-// DeleteCollection elimina una colección permanentemente de TODOS los shards, incluyendo sus índices.
-func (cm *CollectionManager) DeleteCollection(name string) {
+// DeleteCollection elimina una colección y únicamente sus índices propios de todos los shards bajo barrera global.
+func (cm *CollectionManager) DeleteCollection(name string) error {
+	if name == "" {
+		return ErrInvalidCollection
+	}
+
+	engineMu.Lock()
+	defer engineMu.Unlock()
+
+	if !engineOpen {
+		return ErrEngineClosed
+	}
+	if writeFenced.Load() {
+		return ErrWriteFenced
+	}
+
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	// Eliminamos el Bucket principal y sus Buckets de índices en todas las particiones
+	// Recolectar nombres exactos de buckets de índice registrados en RAM (si estaba cargada).
+	knownIndexBuckets := make(map[string]struct{})
+	if existing, ok := cm.collections[name]; ok {
+		if ds, isDS := existing.(*DiskStore); isDS {
+			for _, bName := range ds.indexes.Snapshot() {
+				knownIndexBuckets[bName] = struct{}{}
+			}
+		}
+	}
+
+	canonicalPrefix := fmt.Appendf(nil, "_idx_%d:%s_", len(name), name)
+
 	for i := 0; i < TotalShards; i++ {
 		err := GlobalDBs[i].Update(func(tx *bbolt.Tx) error {
-			// Borramos la data principal
-			tx.DeleteBucket([]byte(name))
+			// 1. Leer el catálogo del shard para incluir cualquier bucket de índice registrado (incluidos legacy migrados).
+			catEntry, catErr := loadCatalogEntryTx(tx, name)
+			if catErr != nil {
+				return catErr
+			}
+			shardIdxBuckets := make(map[string]struct{}, len(knownIndexBuckets))
+			for bName := range knownIndexBuckets {
+				shardIdxBuckets[bName] = struct{}{}
+			}
+			if catEntry != nil {
+				for _, idx := range catEntry.Indexes {
+					if idx.BucketName != "" {
+						shardIdxBuckets[idx.BucketName] = struct{}{}
+					}
+				}
+			}
 
-			// Buscamos y borramos todos los Buckets de índices asociados a esta colección
+			// 2. Escanear también buckets con el prefijo canónico biyectivo _idx_<len(name)>:<name>_
+			// copiando los bytes del nombre ANTES de ejecutar DeleteBucket (evita corrupción de slices mmap).
 			var bucketsToDelete [][]byte
-			prefix := []byte("_idx_" + name + "_")
-
-			tx.ForEach(func(bName []byte, _ *bbolt.Bucket) error {
-				if bytes.HasPrefix(bName, prefix) {
-					bucketsToDelete = append(bucketsToDelete, bName)
+			_ = tx.ForEach(func(bName []byte, _ *bbolt.Bucket) error {
+				bStr := string(bName)
+				if _, listed := shardIdxBuckets[bStr]; listed || bytes.HasPrefix(bName, canonicalPrefix) {
+					nameCopy := append([]byte(nil), bName...)
+					bucketsToDelete = append(bucketsToDelete, nameCopy)
 				}
 				return nil
 			})
 
-			for _, bName := range bucketsToDelete {
-				tx.DeleteBucket(bName)
+			if err := tx.DeleteBucket([]byte(name)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+				return fmt.Errorf("failed to delete collection bucket '%s': %w", name, err)
 			}
-			return nil
-		})
 
-		if err != nil && err != bbolt.ErrBucketNotFound {
-			slog.Error("Failed to delete collection from shard", "name", name, "shard_id", i, "error", err)
+			for _, bName := range bucketsToDelete {
+				if err := tx.DeleteBucket(bName); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+					return fmt.Errorf("failed to delete index bucket '%s': %w", string(bName), err)
+				}
+			}
+
+			return deleteCatalogEntryTx(tx, name)
+		})
+		if err != nil {
+			return fmt.Errorf("failed to delete collection '%s' on shard %d: %w", name, i, err)
 		}
 	}
-	slog.Info("Collection and its indexes deleted from all physical shards", "name", name)
 
-	// Eliminamos de la memoria RAM
-	if _, exists := cm.collections[name]; exists {
-		delete(cm.collections, name)
-		slog.Info("Collection removed from memory manager", "name", name)
-	}
+	delete(cm.collections, name)
+	slog.Info("Collection and its indexes deleted from all physical shards", "name", name)
+	return nil
 }
 
-// ListCollections lee los nombres de todos los Buckets, filtrando los de índices internos.
+// ListCollections devuelve de forma ordenada los nombres de todas las colecciones registradas o existentes,
+// excluyendo buckets internos (_catalog, _2pc_prepared, _tx_wal, _idx_*).
 func (cm *CollectionManager) ListCollections() []string {
-	uniqueNames := make(map[string]struct{})
+	engineMu.RLock()
+	defer engineMu.RUnlock()
 
+	if !engineOpen {
+		return nil
+	}
+
+	uniqueNames := make(map[string]struct{})
 	for i := 0; i < TotalShards; i++ {
-		GlobalDBs[i].View(func(tx *bbolt.Tx) error {
+		_ = GlobalDBs[i].View(func(tx *bbolt.Tx) error {
+			if catB := tx.Bucket([]byte(CatalogBucketName)); catB != nil {
+				c := catB.Cursor()
+				for k, _ := c.First(); k != nil; k, _ = c.Next() {
+					colName := string(k)
+					if colName != "" && !IsInternalBucketName(colName) {
+						uniqueNames[colName] = struct{}{}
+					}
+				}
+			}
 			return tx.ForEach(func(name []byte, _ *bbolt.Bucket) error {
 				nameStr := string(name)
-				// Excluimos los buckets internos de índices para que no salgan en la lista de colecciones
-				if !strings.HasPrefix(nameStr, "_idx_") {
+				if nameStr != "" && !IsInternalBucketName(nameStr) {
 					uniqueNames[nameStr] = struct{}{}
 				}
 				return nil
@@ -107,80 +177,334 @@ func (cm *CollectionManager) ListCollections() []string {
 		})
 	}
 
-	var names []string
+	names := make([]string, 0, len(uniqueNames))
 	for name := range uniqueNames {
 		names = append(names, name)
 	}
+	sort.Strings(names)
 	return names
 }
 
-// CollectionExists verifica si un Bucket existe en al menos una partición del disco.
+// CollectionExists verifica si una colección existe en el catálogo o en alguna partición física.
 func (cm *CollectionManager) CollectionExists(name string) bool {
-	exists := false
+	if name == "" || IsInternalBucketName(name) {
+		return false
+	}
 
+	engineMu.RLock()
+	defer engineMu.RUnlock()
+
+	if !engineOpen {
+		return false
+	}
+
+	exists := false
+	colBytes := []byte(name)
 	for i := 0; i < TotalShards; i++ {
-		GlobalDBs[i].View(func(tx *bbolt.Tx) error {
-			b := tx.Bucket([]byte(name))
-			if b != nil {
+		_ = GlobalDBs[i].View(func(tx *bbolt.Tx) error {
+			if tx.Bucket(colBytes) != nil {
 				exists = true
+				return nil
+			}
+			if catB := tx.Bucket([]byte(CatalogBucketName)); catB != nil {
+				if catB.Get(colBytes) != nil {
+					exists = true
+				}
 			}
 			return nil
 		})
 		if exists {
-			break // Si ya lo encontramos en un shard, no hace falta buscar en los demás
+			break
 		}
 	}
-
 	return exists
 }
 
-// InitializeFromDisk es ultra rápido. Solo escanea la estructura del disco para reconstruir los metadatos.
+// InitializeFromDisk reconstruye los objetos DiskStore y sus índices leyendo _catalog
+// (y migrando de forma segura buckets legacy sin usar SplitN ambiguo sobre '_').
 func (cm *CollectionManager) InitializeFromDisk() error {
-	slog.Info("Scanning disk to initialize index metadata...")
+	registerCollectionManager(cm)
 
-	// Recolectamos la información primero para evitar deadlocks de bbolt (View vs Update)
-	foundIndexes := make(map[string][]string)
+	engineMu.Lock()
+	defer engineMu.Unlock()
 
+	if !engineOpen {
+		return ErrEngineClosed
+	}
+	if writeFenced.Load() {
+		return ErrWriteFenced
+	}
+
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	return cm.reloadFromDiskLocked()
+}
+
+// reloadFromDiskLocked requiere que tanto engineMu.Lock() como cm.mu.Lock() estén adquiridos.
+// Detecta y migra automáticamente buckets de índice legacy (_idx_<col>_<field>) al formato canónico
+// (_idx_<len>:<col>_<field>) haciendo backfill con codificación actual (18 bytes) desde los documentos reales,
+// garantiza el bucket físico del índice _id y elimina los buckets legacy tras confirmar el backfill.
+func (cm *CollectionManager) reloadFromDiskLocked() error {
+	slog.Info("Scanning disk catalog to initialize collections and index metadata...")
+
+	cm.collections = make(map[string]DataStore)
+
+	catalogEntries := make(map[string]*CollectionCatalogEntry)
+	realCollectionBuckets := make(map[string]struct{})
+	existingBucketsPerShard := make([]map[string]struct{}, TotalShards)
+	var rawIndexBuckets []string
+	seenIdxBuckets := make(map[string]struct{})
+
+	// 1. Escanear _catalog y todos los buckets físicos en cada shard.
 	for i := 0; i < TotalShards; i++ {
-		GlobalDBs[i].View(func(tx *bbolt.Tx) error {
+		existingBucketsPerShard[i] = make(map[string]struct{})
+		err := GlobalDBs[i].View(func(tx *bbolt.Tx) error {
+			if catB := tx.Bucket([]byte(CatalogBucketName)); catB != nil {
+				c := catB.Cursor()
+				for k, v := c.First(); k != nil; k, v = c.Next() {
+					var entry CollectionCatalogEntry
+					if err := bson.Unmarshal(v, &entry); err != nil {
+						return fmt.Errorf("failed to unmarshal catalog entry '%s' on shard %d: %w", string(k), i, err)
+					}
+					if entry.Name == "" {
+						entry.Name = string(k)
+					}
+					if IsInternalBucketName(entry.Name) {
+						continue
+					}
+					existing, ok := catalogEntries[entry.Name]
+					if !ok {
+						entryCopy := entry
+						catalogEntries[entry.Name] = &entryCopy
+					} else {
+						// Unir índices si algún shard tenía entradas adicionales.
+						knownFields := make(map[string]struct{}, len(existing.Indexes))
+						for _, idx := range existing.Indexes {
+							knownFields[idx.Field] = struct{}{}
+						}
+						for _, idx := range entry.Indexes {
+							if _, has := knownFields[idx.Field]; !has {
+								existing.Indexes = append(existing.Indexes, idx)
+								knownFields[idx.Field] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+
 			return tx.ForEach(func(name []byte, _ *bbolt.Bucket) error {
 				nameStr := string(name)
-				// Si detectamos un bucket de índice, registramos su metadata
+				if nameStr == "" {
+					return nil
+				}
+				existingBucketsPerShard[i][nameStr] = struct{}{}
 				if strings.HasPrefix(nameStr, "_idx_") {
-					// El formato es: _idx_NombreColeccion_NombreCampo
-					parts := strings.SplitN(nameStr, "_", 4)
-					if len(parts) >= 4 {
-						colName := parts[2]
-						fieldName := parts[3]
-						foundIndexes[colName] = append(foundIndexes[colName], fieldName)
+					if _, seen := seenIdxBuckets[nameStr]; !seen {
+						seenIdxBuckets[nameStr] = struct{}{}
+						rawIndexBuckets = append(rawIndexBuckets, nameStr)
 					}
+					return nil
+				}
+				if !IsInternalBucketName(nameStr) {
+					realCollectionBuckets[nameStr] = struct{}{}
 				}
 				return nil
 			})
 		})
+		if err != nil {
+			return err
+		}
 	}
 
-	// Aplicamos la metadata a los objetos en RAM de forma segura
-	for colName, fields := range foundIndexes {
-		col := cm.GetCollection(colName)
-		if ds, ok := col.(*DiskStore); ok {
-			for _, fieldName := range fields {
-				ds.indexes.CreateIndex(fieldName)
+	// Asegurar que toda colección física tenga su entrada en memoria del catálogo.
+	now := time.Now().UTC()
+	for colName := range realCollectionBuckets {
+		if _, ok := catalogEntries[colName]; !ok {
+			catalogEntries[colName] = &CollectionCatalogEntry{
+				Name:      colName,
+				CreatedAt: now,
 			}
 		}
 	}
 
-	slog.Info("Index metadata initialized successfully. Zero RAM overhead.")
+	// Ordenar nombres de colecciones existentes de mayor a menor longitud para resolver buckets legacy _idx_<col>_<field>
+	// mediante longest-prefix match sin jamás usar SplitN sobre '_'.
+	knownColsDesc := make([]string, 0, len(catalogEntries))
+	for colName := range catalogEntries {
+		knownColsDesc = append(knownColsDesc, colName)
+	}
+	sort.Slice(knownColsDesc, func(i, j int) bool {
+		if len(knownColsDesc[i]) != len(knownColsDesc[j]) {
+			return len(knownColsDesc[i]) > len(knownColsDesc[j])
+		}
+		return knownColsDesc[i] < knownColsDesc[j]
+	})
+
+	forceBackfill := make(map[string]map[string]string) // colName -> field -> canonicalBucket
+	legacyBucketsToDelete := make(map[string]struct{})
+
+	markForBackfill := func(colName, fieldName, canonicalBucket string) {
+		if forceBackfill[colName] == nil {
+			forceBackfill[colName] = make(map[string]string)
+		}
+		forceBackfill[colName][fieldName] = canonicalBucket
+	}
+
+	setCanonicalIndex := func(colName, fieldName, canonicalBucket string) {
+		entry, ok := catalogEntries[colName]
+		if !ok {
+			entry = &CollectionCatalogEntry{Name: colName, CreatedAt: now}
+			catalogEntries[colName] = entry
+		}
+		for idx := range entry.Indexes {
+			if entry.Indexes[idx].Field == fieldName {
+				entry.Indexes[idx].BucketName = canonicalBucket
+				return
+			}
+		}
+		entry.Indexes = append(entry.Indexes, IndexCatalogEntry{
+			Field:      fieldName,
+			BucketName: canonicalBucket,
+		})
+	}
+
+	// 2a. Normalizar cualquier entrada de _catalog que todavía apunte a un bucket legacy no canónico.
+	for colName, entry := range catalogEntries {
+		for idx := range entry.Indexes {
+			fieldName := entry.Indexes[idx].Field
+			if fieldName == "" {
+				continue
+			}
+			canonicalBucket := FormatIndexBucketName(colName, fieldName)
+			oldBucket := entry.Indexes[idx].BucketName
+			if oldBucket == "" {
+				entry.Indexes[idx].BucketName = canonicalBucket
+				markForBackfill(colName, fieldName, canonicalBucket)
+			} else if _, _, isCanonical := ParseIndexBucketName(oldBucket); !isCanonical {
+				entry.Indexes[idx].BucketName = canonicalBucket
+				markForBackfill(colName, fieldName, canonicalBucket)
+				if strings.HasPrefix(oldBucket, "_idx_") {
+					legacyBucketsToDelete[oldBucket] = struct{}{}
+				}
+			}
+		}
+	}
+
+	// 2b. Reconciliar buckets _idx_* encontrados en disco: canónicos directos o migración de legacy con backfill.
+	for _, idxBucket := range rawIndexBuckets {
+		if colName, fieldName, ok := ParseIndexBucketName(idxBucket); ok {
+			if colName != "" && !IsInternalBucketName(colName) && fieldName != "" {
+				setCanonicalIndex(colName, fieldName, idxBucket)
+			}
+			continue
+		}
+
+		// Bucket legacy _idx_<col>_<field> (sin <len>:): longest-prefix match contra colecciones reales.
+		matched := false
+		for _, realCol := range knownColsDesc {
+			prefix := "_idx_" + realCol + "_"
+			if strings.HasPrefix(idxBucket, prefix) && len(idxBucket) > len(prefix) {
+				fieldName := idxBucket[len(prefix):]
+				canonicalBucket := FormatIndexBucketName(realCol, fieldName)
+				slog.Info("Migrating legacy index bucket to canonical format with full backfill",
+					"collection", realCol,
+					"field", fieldName,
+					"legacy_bucket", idxBucket,
+					"canonical_bucket", canonicalBucket,
+				)
+				setCanonicalIndex(realCol, fieldName, canonicalBucket)
+				markForBackfill(realCol, fieldName, canonicalBucket)
+				legacyBucketsToDelete[idxBucket] = struct{}{}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			slog.Warn("Ignoring unrecognized legacy index bucket during initialization", "bucket", idxBucket)
+		}
+	}
+
+	// 3. Garantizar el índice primario _id, ejecutar backfill para índices legacy o buckets canónicos faltantes
+	//    (incluido _id) y persistir _catalog normalizado en todos los shards.
+	for colName, entry := range catalogEntries {
+		canonicalIDBucket := FormatIndexBucketName(colName, globalconst.ID)
+		hasID := false
+		for idx := range entry.Indexes {
+			if entry.Indexes[idx].Field == globalconst.ID {
+				hasID = true
+				if entry.Indexes[idx].BucketName == "" {
+					entry.Indexes[idx].BucketName = canonicalIDBucket
+				}
+				break
+			}
+		}
+		if !hasID {
+			entry.Indexes = append(entry.Indexes, IndexCatalogEntry{
+				Field:      globalconst.ID,
+				BucketName: canonicalIDBucket,
+			})
+		}
+
+		ds := &DiskStore{
+			collectionName: []byte(colName),
+			indexes:        NewIndexManager(),
+		}
+		for idx := range entry.Indexes {
+			if entry.Indexes[idx].BucketName == "" {
+				entry.Indexes[idx].BucketName = FormatIndexBucketName(colName, entry.Indexes[idx].Field)
+			}
+			ds.indexes.SetIndex(entry.Indexes[idx].Field, entry.Indexes[idx].BucketName)
+		}
+
+		entryToSave := *entry
+		colForceBackfill := forceBackfill[colName]
+
+		for i := 0; i < TotalShards; i++ {
+			shardExisting := existingBucketsPerShard[i]
+			if err := GlobalDBs[i].Update(func(tx *bbolt.Tx) error {
+				if _, err := tx.CreateBucketIfNotExists([]byte(colName)); err != nil {
+					return err
+				}
+				for _, idx := range entryToSave.Indexes {
+					_, forced := colForceBackfill[idx.Field]
+					_, bucketExistsOnShard := shardExisting[idx.BucketName]
+					if forced || !bucketExistsOnShard {
+						if err := backfillIndexBucketTx(tx, colName, idx.Field, idx.BucketName); err != nil {
+							return err
+						}
+					}
+				}
+				return saveCatalogEntryTx(tx, entryToSave)
+			}); err != nil {
+				return fmt.Errorf("failed to sync catalog/backfill for '%s' on shard %d: %w", colName, i, err)
+			}
+		}
+
+		cm.collections[colName] = ds
+	}
+
+	// 4. Tras completar y confirmar el backfill canónico en todos los shards, eliminar los buckets legacy migrados.
+	if len(legacyBucketsToDelete) > 0 {
+		for i := 0; i < TotalShards; i++ {
+			if err := GlobalDBs[i].Update(func(tx *bbolt.Tx) error {
+				for legacyName := range legacyBucketsToDelete {
+					if err := tx.DeleteBucket([]byte(legacyName)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+						return fmt.Errorf("failed to delete migrated legacy bucket '%s': %w", legacyName, err)
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("failed to clean up legacy index buckets on shard %d: %w", i, err)
+			}
+		}
+	}
+
+	slog.Info("Catalog and index metadata initialized successfully", "collections", len(cm.collections))
 	return nil
 }
 
-// Funciones de control de colas en desuso temporal (ahora manejadas por Group Commit Worker)
-func (cm *CollectionManager) Wait()                                                {}
-func (cm *CollectionManager) EnqueueSaveTask(collectionName string, col DataStore) {}
-func (cm *CollectionManager) EnqueueDeleteTask(collectionName string)              {}
-
 // ClearMemory purga el caché de colecciones en RAM sin tocar los discos físicos.
-// Útil durante restauraciones masivas donde los discos cambian por debajo.
 func (cm *CollectionManager) ClearMemory() {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()

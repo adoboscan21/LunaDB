@@ -1,8 +1,6 @@
 package globalconst
 
-// This package centralizes all constants and "magic strings" used throughout the application
-// to improve maintainability and reduce errors from typos.
-
+// Package globalconst centralizes constants used across LunaDB.
 const (
 	// =========================================================================
 	// Document Fields
@@ -14,8 +12,6 @@ const (
 	CREATED_AT = "created_at"
 	// UPDATED_AT is the field for the last update timestamp.
 	UPDATED_AT = "updated_at"
-	// DELETED_FLAG is the boolean field that acts as a tombstone for soft deletes.
-	DELETED_FLAG = "_deleted"
 
 	// =========================================================================
 	// System Identifiers

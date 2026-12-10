@@ -1,15 +1,22 @@
 services:
-  server: # Define a service named 'server' for your Go application
+  server:
     build:
-      context: . # Look for the Dockerfile in the current directory
-      dockerfile: Dockerfile # Specify the name of your Dockerfile
+      context: .
+      dockerfile: Dockerfile
+    # Starts entrypoint briefly as root solely to chown auto-created Linux bind-mounts to 1000:1000,
+    # then immediately drops privileges to non-root `lunadb:lunadb` (1000:1000) via `exec su-exec` (PID 1).
+    # Switch to `user: "1000:1000"` if your host directories are pre-owned by UID/GID 1000 or named volumes.
+    user: "0:0"
     ports:
-      - "5876:5876" # Map host port
+      - "5876:5876"
     volumes:
+      - ./certificates:/data/certificates
       - ./data:/data/data
       - ./backups:/data/backups
       - ./logs:/data/logs
       - ./json:/data/json
-    restart: always # Always restart the container if it stops
     env_file:
       - ./.env
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    restart: unless-stopped

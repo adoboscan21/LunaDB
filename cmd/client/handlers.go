@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bytes"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"lunadb/internal/protocol"
 	"os"
 	"sort"
@@ -17,7 +17,7 @@ import (
 func (c *cli) getCommands() map[string]command {
 	return map[string]command{
 		// Authentication
-		"login": {help: "login <username> <password> - Authenticate to the server", handler: (*cli).handleLogin, category: "Authentication"},
+		"login": {help: "login <username> [<password>] - Authenticate to the server", handler: (*cli).handleLogin, category: "Authentication"},
 		"help":  {help: "help - Shows this help message", handler: (*cli).handleHelp, category: "Authentication"},
 		"exit":  {help: "exit - Exits the client", handler: (*cli).handleExit, category: "Authentication"},
 		"clear": {help: "clear - Clears the screen", handler: (*cli).handleClear, category: "Authentication"},
@@ -26,7 +26,7 @@ func (c *cli) getCommands() map[string]command {
 		"user create":     {help: "user create <user> <pass> <perms_json|path> - Create a new user", handler: (*cli).handleUserCreate, category: "User Management"},
 		"user update":     {help: "user update <user> <perms_json|path> - Update a user's permissions", handler: (*cli).handleUserUpdate, category: "User Management"},
 		"user delete":     {help: "user delete <username> - Delete a user", handler: (*cli).handleUserDelete, category: "User Management"},
-		"update password": {help: "update password <user> <new_pass> - Change a user's password", handler: (*cli).handleChangePassword, category: "User Management"},
+		"update password": {help: "update password <user> [<new_pass>] - Change a user's password", handler: (*cli).handleChangePassword, category: "User Management"},
 
 		// Transactions
 		"begin":    {help: "begin - Starts a new transaction", handler: (*cli).handleBegin, category: "Transactions"},
@@ -66,19 +66,19 @@ func (c *cli) getCommands() map[string]command {
 	}
 }
 
+func (c *cli) refreshAutocomplete() {
+	if c.rlConfig != nil && c.rl != nil {
+		c.rlConfig.AutoComplete = c.getCompleter()
+		c.rl.SetConfig(c.rlConfig)
+	}
+}
+
 // handleBegin handles the "begin" command to start a new transaction.
-func (c *cli) handleBegin(args string) error {
+func (c *cli) handleBegin(_ string) error {
 	if c.inTransaction {
 		return errors.New("a transaction is already in progress")
 	}
-	var cmdBuf bytes.Buffer
-	if err := protocol.WriteBeginCommand(&cmdBuf); err != nil {
-		return fmt.Errorf("could not build begin command: %w", err)
-	}
-	if _, err := c.conn.Write(cmdBuf.Bytes()); err != nil {
-		return fmt.Errorf("could not send begin command: %w", err)
-	}
-	status, msg, _, err := c.readRawResponse()
+	status, msg, _, err := c.sendAndReadRaw(protocol.WriteBeginCommand)
 	if err != nil {
 		return err
 	}
@@ -89,67 +89,18 @@ func (c *cli) handleBegin(args string) error {
 	fmt.Println("---")
 	if status == protocol.StatusOk {
 		c.inTransaction = true
-		// Refrescar autocompletado
-		c.rlConfig.AutoComplete = c.getCompleter()
-		c.rl.SetConfig(c.rlConfig)
-
+		c.refreshAutocomplete()
 		fmt.Println(colorOK("√ Transaction started."))
 	}
 	return nil
 }
 
 // handleCommit handles the "commit" command to commit a transaction.
-func (c *cli) handleCommit(args string) error {
+func (c *cli) handleCommit(_ string) error {
 	if !c.inTransaction {
 		return errors.New("no transaction is in progress to commit")
 	}
-	var cmdBuf bytes.Buffer
-	if err := protocol.WriteCommitCommand(&cmdBuf); err != nil {
-		return fmt.Errorf("could not build commit command: %w", err)
-	}
-	if _, err := c.conn.Write(cmdBuf.Bytes()); err != nil {
-		return fmt.Errorf("could not send commit command: %w", err)
-	}
-	status, msg, _, err := c.readRawResponse()
-	if err != nil {
-		return err
-	}
-	table := tablewriter.NewWriter(os.Stdout)
-	table.Header([]string{"Status", "Message"})
-	table.Append([]string{getStatusString(status), msg})
-	table.Render()
-	fmt.Println("---")
-	if status == protocol.StatusOk {
-		c.inTransaction = false
-		// Refrescar autocompletado
-		c.rlConfig.AutoComplete = c.getCompleter()
-		c.rl.SetConfig(c.rlConfig)
-
-		fmt.Println(colorOK("√ Transaction committed successfully."))
-	} else {
-		c.inTransaction = false
-		// Refrescar autocompletado incluso si falla
-		c.rlConfig.AutoComplete = c.getCompleter()
-		c.rl.SetConfig(c.rlConfig)
-
-		fmt.Println(colorErr("Transaction failed on the server and was rolled back."))
-	}
-	return nil
-}
-
-// handleRollback handles the "rollback" command to abort a transaction.
-func (c *cli) handleRollback(args string) error {
-	if !c.inTransaction {
-		return errors.New("no transaction is in progress to roll back")
-	}
-	var cmdBuf bytes.Buffer
-	if err := protocol.WriteRollbackCommand(&cmdBuf); err != nil {
-		return fmt.Errorf("could not build rollback command: %w", err)
-	}
-	if _, err := c.conn.Write(cmdBuf.Bytes()); err != nil {
-		return fmt.Errorf("could not send rollback command: %w", err)
-	}
-	status, msg, _, err := c.readRawResponse()
+	status, msg, _, err := c.sendAndReadRaw(protocol.WriteCommitCommand)
 	if err != nil {
 		return err
 	}
@@ -159,9 +110,32 @@ func (c *cli) handleRollback(args string) error {
 	table.Render()
 	fmt.Println("---")
 	c.inTransaction = false
-	// Refrescar autocompletado
-	c.rlConfig.AutoComplete = c.getCompleter()
-	c.rl.SetConfig(c.rlConfig)
+	c.refreshAutocomplete()
+
+	if status == protocol.StatusOk {
+		fmt.Println(colorOK("√ Transaction committed successfully."))
+	} else {
+		fmt.Println(colorErr("Transaction failed on the server and was rolled back."))
+	}
+	return nil
+}
+
+// handleRollback handles the "rollback" command to abort a transaction safely under connMutex.
+func (c *cli) handleRollback(_ string) error {
+	if !c.inTransaction {
+		return errors.New("no transaction is in progress to roll back")
+	}
+	status, msg, _, err := c.sendAndReadRaw(protocol.WriteRollbackCommand)
+	if err != nil {
+		return err
+	}
+	table := tablewriter.NewWriter(os.Stdout)
+	table.Header([]string{"Status", "Message"})
+	table.Append([]string{getStatusString(status), msg})
+	table.Render()
+	fmt.Println("---")
+	c.inTransaction = false
+	c.refreshAutocomplete()
 
 	if status == protocol.StatusOk {
 		fmt.Println(colorInfo("√ Transaction rolled back."))
@@ -169,22 +143,14 @@ func (c *cli) handleRollback(args string) error {
 	return nil
 }
 
-// handleLogin handles the "login" command to authenticate the user.
-func (c *cli) handleLogin(args string) error {
+// authenticateDirect ejecuta el comando AUTH directamente con strings exactos (soporta contraseñas con espacios).
+func (c *cli) authenticateDirect(username, password string) error {
 	if c.isAuthenticated {
 		return errors.New("you are already logged in")
 	}
-	parts := strings.Fields(args)
-	if len(parts) != 2 {
-		return errors.New("usage: login <username> <password>")
-	}
-	username, password := parts[0], parts[1]
-	var cmdBuf bytes.Buffer
-	protocol.WriteAuthenticateCommand(&cmdBuf, username, password)
-	if _, err := c.conn.Write(cmdBuf.Bytes()); err != nil {
-		return fmt.Errorf("could not send login command: %w", err)
-	}
-	status, msg, _, err := c.readRawResponse()
+	status, msg, _, err := c.sendAndReadRaw(func(w io.Writer) error {
+		return protocol.WriteAuthenticateCommand(w, username, password)
+	})
 	if err != nil {
 		return err
 	}
@@ -196,27 +162,53 @@ func (c *cli) handleLogin(args string) error {
 	if status == protocol.StatusOk {
 		c.isAuthenticated = true
 		c.currentUser = username
-		c.rlConfig.AutoComplete = c.getCompleter()
-		c.rl.SetConfig(c.rlConfig)
-		fmt.Printf(colorOK("√ Login successful. Welcome, %s!\n"), c.currentUser)
+		c.invalidateCollectionCache()
+		c.refreshAutocomplete()
+		fmt.Println(colorOK(fmt.Sprintf("√ Login successful. Welcome, %s!", c.currentUser)))
 		return nil
 	}
 	return errors.New("authentication failed")
 }
 
+// handleLogin handles the "login" command supporting quoted passwords with spaces or hidden interactive prompt.
+func (c *cli) handleLogin(args string) error {
+	if c.isAuthenticated {
+		return errors.New("you are already logged in")
+	}
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) < 1 || len(tokens) > 2 {
+		return errors.New("usage: login <username> [<password>]")
+	}
+	username := tokens[0]
+	var password string
+	if len(tokens) == 2 {
+		password = tokens[1]
+	} else if c.rl != nil {
+		pwBytes, pwErr := c.rl.ReadPassword("Password: ")
+		if pwErr != nil {
+			return pwErr
+		}
+		password = string(pwBytes)
+	}
+	if password == "" {
+		return errors.New("password cannot be empty")
+	}
+	return c.authenticateDirect(username, password)
+}
+
 // handleHelp handles the "help" command.
-func (c *cli) handleHelp(args string) error {
+func (c *cli) handleHelp(_ string) error {
 	fmt.Println(colorInfo("\nLunaDB CLI Help"))
 	fmt.Println("---------------------")
-	fmt.Println("All commands require their full name. The collection must be specified as the first argument where required.")
+	fmt.Println("All commands require their full name. Inline JSON with spaces and quoted passwords (\"...\") are supported.")
 	fmt.Println("---------------------")
 	categories := make(map[string][]string)
 	for cmdName, cmdDetails := range c.commands {
 		if cmdDetails.category == "" {
 			continue
-		}
-		if _, ok := categories[cmdDetails.category]; !ok {
-			categories[cmdDetails.category] = []string{}
 		}
 		categories[cmdDetails.category] = append(categories[cmdDetails.category], cmdName)
 	}
@@ -242,370 +234,383 @@ func (c *cli) handleHelp(args string) error {
 	return nil
 }
 
-// handleExit handles the "exit" command.
-func (c *cli) handleExit(args string) error {
+func (c *cli) handleExit(_ string) error {
 	return ErrExit
 }
 
-// handleClear handles the "clear" command.
-func (c *cli) handleClear(args string) error {
+func (c *cli) handleClear(_ string) error {
 	clearScreen()
 	return nil
 }
 
 // handleUserCreate handles the "user create" command.
 func (c *cli) handleUserCreate(args string) error {
-	parts := strings.SplitN(args, " ", 3)
-	if len(parts) < 3 {
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) != 3 {
 		return errors.New("usage: user create <username> <password> <permissions_json|path>")
 	}
-	username, password, jsonArg := parts[0], parts[1], parts[2]
+	username, password, jsonArg := tokens[0], tokens[1], tokens[2]
 
 	jsonPayload, err := c.getJSONPayload(jsonArg)
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteUserCreateCommand(&cmdBuf, username, password, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("user create")
+	return c.sendAndRead("user create", func(w io.Writer) error {
+		return protocol.WriteUserCreateCommand(w, username, password, jsonPayload)
+	})
 }
 
 // handleUserUpdate handles the "user update" command.
 func (c *cli) handleUserUpdate(args string) error {
-	parts := strings.SplitN(args, " ", 2)
-	if len(parts) < 2 {
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) != 2 {
 		return errors.New("usage: user update <username> <permissions_json|path>")
 	}
-	username, jsonArg := parts[0], parts[1]
+	username, jsonArg := tokens[0], tokens[1]
 
 	jsonPayload, err := c.getJSONPayload(jsonArg)
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteUserUpdateCommand(&cmdBuf, username, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("user update")
+	return c.sendAndRead("user update", func(w io.Writer) error {
+		return protocol.WriteUserUpdateCommand(w, username, jsonPayload)
+	})
 }
 
 // handleUserDelete handles the "user delete" command.
 func (c *cli) handleUserDelete(args string) error {
-	parts := strings.Fields(args)
-	if len(parts) != 1 {
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) != 1 {
 		return errors.New("usage: user delete <username>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteUserDeleteCommand(&cmdBuf, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("user delete")
+	return c.sendAndRead("user delete", func(w io.Writer) error {
+		return protocol.WriteUserDeleteCommand(w, tokens[0])
+	})
 }
 
-// handleChangePassword handles the "update password" command.
+// handleChangePassword handles the "update password" command supporting quoted passwords or masked prompt.
 func (c *cli) handleChangePassword(args string) error {
-	parts := strings.Fields(args)
-	if len(parts) != 2 {
-		return errors.New("usage: update password <target_username> <new_password>")
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteChangeUserPasswordCommand(&cmdBuf, parts[0], parts[1])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("update password")
+	if len(tokens) < 1 || len(tokens) > 2 {
+		return errors.New("usage: update password <target_username> [<new_password>]")
+	}
+	targetUser := tokens[0]
+	var newPass string
+	if len(tokens) == 2 {
+		newPass = tokens[1]
+	} else if c.rl != nil {
+		pwBytes, pwErr := c.rl.ReadPassword(fmt.Sprintf("New password for '%s': ", targetUser))
+		if pwErr != nil {
+			return pwErr
+		}
+		newPass = string(pwBytes)
+	}
+	if newPass == "" {
+		return errors.New("new password cannot be empty")
+	}
+	return c.sendAndRead("update password", func(w io.Writer) error {
+		return protocol.WriteChangeUserPasswordCommand(w, targetUser, newPass)
+	})
 }
 
 // handleBackup handles the "backup" command.
-func (c *cli) handleBackup(args string) error {
-	var cmdBuf bytes.Buffer
-	protocol.WriteBackupCommand(&cmdBuf)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("backup")
+func (c *cli) handleBackup(_ string) error {
+	return c.sendAndRead("backup", protocol.WriteBackupCommand)
 }
 
 // handleRestore handles the "restore" command.
 func (c *cli) handleRestore(args string) error {
-	parts := strings.Fields(args)
-	if len(parts) != 1 {
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) != 1 {
 		return errors.New("usage: restore <backup_name>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteRestoreCommand(&cmdBuf, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("restore")
+	defer c.invalidateCollectionCache()
+	return c.sendAndRead("restore", func(w io.Writer) error {
+		return protocol.WriteRestoreCommand(w, tokens[0])
+	})
 }
 
 // handleCollectionCreate handles the "collection create" command.
 func (c *cli) handleCollectionCreate(args string) error {
-	parts := strings.Fields(args)
-	if len(parts) != 1 {
+	tokens, err := splitCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(tokens) != 1 {
 		return errors.New("usage: collection create <name>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionCreateCommand(&cmdBuf, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection create")
+	defer c.invalidateCollectionCache()
+	return c.sendAndRead("collection create", func(w io.Writer) error {
+		return protocol.WriteCollectionCreateCommand(w, tokens[0])
+	})
 }
 
-// handleCollectionDelete handles the "collection delete" command.
+// handleCollectionDelete prompts confirmation WITHOUT holding connMutex (eliminates Tab deadlock P2-12).
 func (c *cli) handleCollectionDelete(args string) error {
-	collName, _, err := c.resolveCollectionName(args, "collection delete")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	fmt.Println(colorInfo("Are you sure you want to delete collection? (y/N): "), collName)
-	input, err := c.rl.Readline()
-	if err != nil {
-		return err
+	if len(tokens) != 1 {
+		return errors.New("usage: collection delete <name>")
 	}
-	if strings.ToLower(strings.TrimSpace(input)) != "y" {
-		fmt.Println(colorInfo("Deletion cancelled."))
-		return nil
+	collName := tokens[0]
+
+	if c.rl != nil {
+		// Desactivar autocompletado temporalmente durante el prompt (y/N) para una experiencia limpia.
+		prevAuto := c.rlConfig.AutoComplete
+		c.rlConfig.AutoComplete = nil
+		c.rl.SetConfig(c.rlConfig)
+		fmt.Println(colorInfo("Are you sure you want to delete collection? (y/N): "), collName)
+		input, readErr := c.rl.Readline()
+		c.rlConfig.AutoComplete = prevAuto
+		c.rl.SetConfig(c.rlConfig)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.ToLower(strings.TrimSpace(input)) != "y" {
+			fmt.Println(colorInfo("Deletion cancelled."))
+			return nil
+		}
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionDeleteCommand(&cmdBuf, collName)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection delete")
+
+	defer c.invalidateCollectionCache()
+	return c.sendAndRead("collection delete", func(w io.Writer) error {
+		return protocol.WriteCollectionDeleteCommand(w, collName)
+	})
 }
 
 // handleCollectionList handles the "collection list" command.
-func (c *cli) handleCollectionList(args string) error {
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionListCommand(&cmdBuf)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection list")
+func (c *cli) handleCollectionList(_ string) error {
+	return c.sendAndRead("collection list", protocol.WriteCollectionListCommand)
 }
 
 // handleIndexCreate handles the "collection index create" command.
 func (c *cli) handleIndexCreate(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection index create")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	parts := strings.Fields(remainingArgs)
-	if len(parts) != 1 {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection index create <collection> <field_name>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionIndexCreateCommand(&cmdBuf, collName, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection index create")
+	return c.sendAndRead("collection index create", func(w io.Writer) error {
+		return protocol.WriteCollectionIndexCreateCommand(w, tokens[0], tokens[1])
+	})
 }
 
 // handleIndexDelete handles the "collection index delete" command.
 func (c *cli) handleIndexDelete(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection index delete")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	parts := strings.Fields(remainingArgs)
-	if len(parts) != 1 {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection index delete <collection> <field_name>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionIndexDeleteCommand(&cmdBuf, collName, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection index delete")
+	return c.sendAndRead("collection index delete", func(w io.Writer) error {
+		return protocol.WriteCollectionIndexDeleteCommand(w, tokens[0], tokens[1])
+	})
 }
 
 // handleIndexList handles the "collection index list" command.
 func (c *cli) handleIndexList(args string) error {
-	collName, _, err := c.resolveCollectionName(args, "collection index list")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionIndexListCommand(&cmdBuf, collName)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection index list")
+	if len(tokens) != 1 {
+		return errors.New("usage: collection index list <collection>")
+	}
+	return c.sendAndRead("collection index list", func(w io.Writer) error {
+		return protocol.WriteCollectionIndexListCommand(w, tokens[0])
+	})
 }
 
 // handleItemSet handles the "collection item set" command.
 func (c *cli) handleItemSet(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item set")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-
-	if remainingArgs == "" {
+	if len(tokens) < 2 || len(tokens) > 3 {
 		return errors.New("usage: collection item set <coll> [<key>] <value_json|path>")
 	}
 
+	collName := tokens[0]
 	var key, jsonArg string
-
-	jsonParts := strings.SplitN(remainingArgs, " ", 2)
-
-	isFirstArgKeyLike := !strings.HasPrefix(jsonParts[0], "{") && !strings.HasPrefix(jsonParts[0], "[")
-
-	if len(jsonParts) == 1 {
+	if len(tokens) == 2 {
 		key = ""
-		jsonArg = jsonParts[0]
+		jsonArg = tokens[1]
 	} else {
-		if isFirstArgKeyLike {
-			key = jsonParts[0]
-			jsonArg = jsonParts[1]
-		} else {
-			key = ""
-			jsonArg = remainingArgs
-		}
+		key = tokens[1]
+		jsonArg = tokens[2]
 	}
 
 	jsonPayload, err := c.getJSONPayload(jsonArg)
 	if err != nil {
 		return fmt.Errorf("failed to parse JSON payload: %w", err)
 	}
-
 	if len(jsonPayload) == 0 {
 		return errors.New("BSON payload cannot be empty")
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemSetCommand(&cmdBuf, collName, key, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item set")
+	return c.sendAndRead("collection item set", func(w io.Writer) error {
+		return protocol.WriteCollectionItemSetCommand(w, collName, key, jsonPayload)
+	})
 }
 
 // handleItemGet handles the "collection item get" command.
 func (c *cli) handleItemGet(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item get")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	parts := strings.Fields(remainingArgs)
-	if len(parts) != 1 {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection item get <collection> <key>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemGetCommand(&cmdBuf, collName, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item get")
+	return c.sendAndRead("collection item get", func(w io.Writer) error {
+		return protocol.WriteCollectionItemGetCommand(w, tokens[0], tokens[1])
+	})
 }
 
 // handleItemDelete handles the "collection item delete" command.
 func (c *cli) handleItemDelete(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item delete")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	parts := strings.Fields(remainingArgs)
-	if len(parts) != 1 {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection item delete <collection> <key>")
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemDeleteCommand(&cmdBuf, collName, parts[0])
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item delete")
+	return c.sendAndRead("collection item delete", func(w io.Writer) error {
+		return protocol.WriteCollectionItemDeleteCommand(w, tokens[0], tokens[1])
+	})
 }
 
 // handleItemList handles the "collection item list" command.
 func (c *cli) handleItemList(args string) error {
-	collName, _, err := c.resolveCollectionName(args, "collection item list")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemListCommand(&cmdBuf, collName)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item list")
+	if len(tokens) != 1 {
+		return errors.New("usage: collection item list <collection>")
+	}
+	return c.sendAndRead("collection item list", func(w io.Writer) error {
+		return protocol.WriteCollectionItemListCommand(w, tokens[0])
+	})
 }
 
 // handleItemUpdate handles the "collection item update" command.
 func (c *cli) handleItemUpdate(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item update")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	parts := strings.SplitN(remainingArgs, " ", 2)
-	if len(parts) != 2 {
+	if len(tokens) != 3 {
 		return errors.New("usage: collection item update <coll> <key> <patch_json|path>")
 	}
-	key, jsonArg := parts[0], parts[1]
+	collName, key, jsonArg := tokens[0], tokens[1], tokens[2]
 
 	jsonPayload, err := c.getJSONPayload(jsonArg)
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemUpdateCommand(&cmdBuf, collName, key, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item update")
+	return c.sendAndRead("collection item update", func(w io.Writer) error {
+		return protocol.WriteCollectionItemUpdateCommand(w, collName, key, jsonPayload)
+	})
 }
 
 // handleQuery handles the "collection query" command.
 func (c *cli) handleQuery(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection query")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	if remainingArgs == "" {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection query <coll> <query_json|path>")
 	}
 
-	jsonPayload, err := c.getJSONPayload(remainingArgs)
+	jsonPayload, err := c.getJSONPayload(tokens[1])
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionQueryCommand(&cmdBuf, collName, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection query")
+	return c.sendAndRead("collection query", func(w io.Writer) error {
+		return protocol.WriteCollectionQueryCommand(w, tokens[0], jsonPayload)
+	})
 }
 
 // handleItemSetMany handles the "collection item set many" command.
 func (c *cli) handleItemSetMany(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item set many")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	if remainingArgs == "" {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection item set many <coll> <json_array|path>")
 	}
 
-	jsonPayload, err := c.getJSONPayload(remainingArgs)
+	jsonPayload, err := c.getJSONPayload(tokens[1])
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemSetManyCommand(&cmdBuf, collName, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item set many")
+	return c.sendAndRead("collection item set many", func(w io.Writer) error {
+		return protocol.WriteCollectionItemSetManyCommand(w, tokens[0], jsonPayload)
+	})
 }
 
 // handleItemUpdateMany handles the "collection item update many" command.
 func (c *cli) handleItemUpdateMany(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item update many")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	if remainingArgs == "" {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection item update many <coll> <patch_json_array|path>")
 	}
 
-	jsonPayload, err := c.getJSONPayload(remainingArgs)
+	jsonPayload, err := c.getJSONPayload(tokens[1])
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemUpdateManyCommand(&cmdBuf, collName, jsonPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item update many")
+	return c.sendAndRead("collection item update many", func(w io.Writer) error {
+		return protocol.WriteCollectionItemUpdateManyCommand(w, tokens[0], jsonPayload)
+	})
 }
 
 // handleItemDeleteMany handles the "collection item delete many" command.
 func (c *cli) handleItemDeleteMany(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection item delete many")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	if remainingArgs == "" {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection item delete many <coll> <keys_json_array|path>")
 	}
 
-	rawJSON, err := c.getRawFileOrString(remainingArgs)
+	rawJSON, err := c.getRawFileOrString(tokens[1])
 	if err != nil {
 		return err
 	}
@@ -615,57 +620,52 @@ func (c *cli) handleItemDeleteMany(args string) error {
 		return fmt.Errorf("invalid keys JSON array: %w", err)
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionItemDeleteManyCommand(&cmdBuf, collName, keysToDelete)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection item delete many")
+	return c.sendAndRead("collection item delete many", func(w io.Writer) error {
+		return protocol.WriteCollectionItemDeleteManyCommand(w, tokens[0], keysToDelete)
+	})
 }
 
-// handleUpdateWhere handles the "collection update where" command.
+// handleUpdateWhere handles the "collection update where" command supporting inline JSON with arbitrary spaces (P2-15).
 func (c *cli) handleUpdateWhere(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection update where")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-
-	parts := strings.SplitN(remainingArgs, " ", 2)
-	if len(parts) != 2 {
+	if len(tokens) != 3 {
 		return errors.New("usage: collection update where <coll> <query_json|path> <patch_json|path>")
 	}
 
-	queryPayload, err := c.getJSONPayload(parts[0])
+	queryPayload, err := c.getJSONPayload(tokens[1])
 	if err != nil {
 		return err
 	}
 
-	patchPayload, err := c.getJSONPayload(parts[1])
+	patchPayload, err := c.getJSONPayload(tokens[2])
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionUpdateWhereCommand(&cmdBuf, collName, queryPayload, patchPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection update where")
+	return c.sendAndRead("collection update where", func(w io.Writer) error {
+		return protocol.WriteCollectionUpdateWhereCommand(w, tokens[0], queryPayload, patchPayload)
+	})
 }
 
 // handleDeleteWhere handles the "collection delete where" command.
 func (c *cli) handleDeleteWhere(args string) error {
-	collName, remainingArgs, err := c.resolveCollectionName(args, "collection delete where")
+	tokens, err := splitCLIArgs(args)
 	if err != nil {
 		return err
 	}
-	if remainingArgs == "" {
+	if len(tokens) != 2 {
 		return errors.New("usage: collection delete where <coll> <query_json|path>")
 	}
 
-	queryPayload, err := c.getJSONPayload(remainingArgs)
+	queryPayload, err := c.getJSONPayload(tokens[1])
 	if err != nil {
 		return err
 	}
 
-	var cmdBuf bytes.Buffer
-	protocol.WriteCollectionDeleteWhereCommand(&cmdBuf, collName, queryPayload)
-	c.conn.Write(cmdBuf.Bytes())
-	return c.readResponse("collection delete where")
+	return c.sendAndRead("collection delete where", func(w io.Writer) error {
+		return protocol.WriteCollectionDeleteWhereCommand(w, tokens[0], queryPayload)
+	})
 }
