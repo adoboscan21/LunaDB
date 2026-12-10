@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"lunadb/internal/obs"
 	"lunadb/internal/protocol"
 	"lunadb/internal/store"
 )
@@ -80,13 +81,18 @@ type ConnectionHandler struct {
 	TransactionManager   *store.TransactionManager
 	CurrentTransactionID string
 	Timeouts             ConnectionTimeouts
+	ProtocolVersion      int
+	Capabilities         map[string]bool
+	ReplStreamer         func(conn net.Conn, fromLSN uint64, replicaID string) error
 }
 
 var connectionHandlerPool = sync.Pool{
 	New: func() any {
 		return &ConnectionHandler{
-			Permissions: make(map[string]string),
-			Timeouts:    defaultConnectionTimeouts(),
+			Permissions:     make(map[string]string),
+			Capabilities:    make(map[string]bool),
+			Timeouts:        defaultConnectionTimeouts(),
+			ProtocolVersion: 1,
 		}
 	},
 }
@@ -105,6 +111,13 @@ func (h *ConnectionHandler) Reset() {
 	} else {
 		clear(h.Permissions)
 	}
+	if h.Capabilities == nil {
+		h.Capabilities = make(map[string]bool)
+	} else {
+		clear(h.Capabilities)
+	}
+	h.ProtocolVersion = 1
+	h.ReplStreamer = nil
 	h.TransactionManager = nil
 	h.CurrentTransactionID = ""
 	h.Timeouts = defaultConnectionTimeouts()
@@ -187,6 +200,9 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 	}()
 
 	remoteAddr := remoteAddrString(conn)
+	obs.Global.TotalConnections.Add(1)
+	obs.Global.ActiveConnections.Add(1)
+	defer obs.Global.ActiveConnections.Add(-1)
 	slog.Info("New client connected", "remote_addr", remoteAddr, "is_localhost", h.IsLocalhostConn)
 
 	idleWait := h.Timeouts.IdleTimeout
@@ -219,8 +235,10 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			return
 		}
 
-		// Barrera Pre-Autenticación: JAMÁS leer payloads de comandos distintos a AUTH antes de autenticarse (P0-10).
-		if !h.IsAuthenticated && cmdType != protocol.CmdAuthenticate {
+		obs.Global.TotalCommands.Add(1)
+
+		// Pre-Auth Barrier: ONLY CmdHello, CmdAuthenticate, and CmdAuthToken are permitted before authentication.
+		if !h.IsAuthenticated && cmdType != protocol.CmdAuthenticate && cmdType != protocol.CmdAuthToken && cmdType != protocol.CmdHello {
 			slog.Warn("Closing connection on pre-authentication command attempt", "remote_addr", remoteAddr, "command_type", cmdType)
 			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Please authenticate first.", nil)
 			return
@@ -231,10 +249,28 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			readTimeout: h.Timeouts.ReadTimeout,
 		}
 
+		if cmdType == protocol.CmdHello {
+			h.handleHello(wr, conn)
+			if wr.err != nil {
+				slog.Warn("Closing connection after malformed HELLO payload", "remote_addr", remoteAddr, "error", wr.err)
+				return
+			}
+			continue
+		}
+
 		if cmdType == protocol.CmdAuthenticate {
 			h.handleAuthenticate(wr, conn)
 			if wr.err != nil {
 				slog.Warn("Closing connection after malformed AUTH payload", "remote_addr", remoteAddr, "error", wr.err)
+				return
+			}
+			continue
+		}
+
+		if cmdType == protocol.CmdAuthToken {
+			h.handleAuthToken(wr, conn)
+			if wr.err != nil {
+				slog.Warn("Closing connection after malformed AUTH_TOKEN payload", "remote_addr", remoteAddr, "error", wr.err)
 				return
 			}
 			continue
@@ -304,6 +340,24 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			h.HandleCollectionUpdateWhere(wr, conn)
 		case protocol.CmdCollectionDeleteWhere:
 			h.HandleCollectionDeleteWhere(wr, conn)
+		case protocol.CmdIndexCreateEx:
+			h.HandleIndexCreateEx(wr, conn)
+		case protocol.CmdCollectionSchemaSet:
+			h.HandleCollectionSchemaSet(wr, conn)
+		case protocol.CmdCollectionSchemaGet:
+			h.handleCollectionSchemaGet(wr, conn)
+		case protocol.CmdBeginEx:
+			h.handleBeginEx(wr, conn)
+		case protocol.CmdTokenIssue:
+			h.handleTokenIssue(wr, conn)
+		case protocol.CmdAnalyze:
+			h.HandleAnalyze(wr, conn)
+		case protocol.CmdCompact:
+			h.HandleCompact(wr, conn)
+		case protocol.CmdReplStream:
+			if h.handleReplStream(wr, conn) {
+				return
+			}
 		default:
 			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled command type %d", cmdType), nil)

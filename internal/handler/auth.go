@@ -52,9 +52,11 @@ func init() {
 	dummyBcryptHash = hash
 }
 
-// BumpAuthGeneration notifica a todas las conexiones activas que deben revalidar usuario/permisos contra _system.
+// BumpAuthGeneration notifica a todas las conexiones activas que deben revalidar usuario/permisos contra _system
+// y limpia la caché LRU de verificación bcrypt de forma instantánea.
 func BumpAuthGeneration() {
 	atomic.AddUint64(&globalAuthGeneration, 1)
+	clearAuthVerifyCache()
 }
 
 // ResetAuthRateLimiter limpia el estado del limitador de intentos fallidos (útil en tests).
@@ -296,41 +298,14 @@ func (h *ConnectionHandler) handleAuthenticate(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Username and password cannot be empty.", nil)
 		return
 	}
-	if len([]byte(password)) > MaxBcryptPasswordBytes {
-		recordAuthFailure(clientHost, now)
-		h.writeResponse(conn, protocol.StatusUnauthorized, "Authentication failed: Invalid username or password.", nil)
+
+	storedUserInfo, vErr := VerifyPasswordCredentials(h.CollectionManager, username, password, h.IsLocalhostConn, clientHost)
+	if vErr != nil {
+		slog.Warn("Authentication failed", "username", username, "remote_addr", remoteAddr)
+		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
+			"Authentication failed: Invalid username or password.", false, nil)
 		return
 	}
-
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
-	userKey := globalconst.UserPrefix + username
-
-	hashToCompare := dummyBcryptHash
-	var storedUserInfo UserInfo
-	userValid := false
-
-	if userDataBytes, found := sysCol.Get(userKey); found {
-		if err := bson.Unmarshal(userDataBytes, &storedUserInfo); err == nil && storedUserInfo.PasswordHash != "" {
-			hashToCompare = []byte(storedUserInfo.PasswordHash)
-			userValid = true
-		} else {
-			slog.Error("Corrupted user record encountered during authentication", "username", username, "remote_addr", remoteAddr)
-		}
-	}
-
-	// Siempre ejecutamos bcrypt para mantener tiempo constante independientemente de si el usuario existe o si es root remoto.
-	bcryptErr := bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
-	rootRemoteBlocked := userValid && storedUserInfo.IsRoot && !h.IsLocalhostConn
-
-	if !userValid || bcryptErr != nil || rootRemoteBlocked {
-		recordAuthFailure(clientHost, now)
-		slog.Warn("Authentication failed", "username", username, "remote_addr", remoteAddr, "root_remote_blocked", rootRemoteBlocked)
-		// Mensaje unificado para impedir enumeración de usuarios y eliminar el oráculo remoto de contraseña root (P1-10).
-		h.writeResponse(conn, protocol.StatusUnauthorized, "Authentication failed: Invalid username or password.", nil)
-		return
-	}
-
-	clearAuthFailures(clientHost)
 
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = username
@@ -371,6 +346,9 @@ func (h *ConnectionHandler) HandleChangeUserPassword(r io.Reader, conn net.Conn)
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
 	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
 	targetUserKey := globalconst.UserPrefix + targetUsername
 

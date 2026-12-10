@@ -1,0 +1,493 @@
+package repl
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"lunadb/internal/obs"
+	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
+	"lunadb/internal/store"
+)
+
+type replicaSession struct {
+	id         string
+	appliedLSN atomic.Uint64
+	notifyCh   chan struct{}
+}
+
+// Manager coordinates Primary -> Replica WAL streaming, optional semi-sync ACKs, and PITR WAL archiving.
+type Manager struct {
+	syncMode    string // "async" | "semi_sync"
+	syncTimeout time.Duration
+	archiveDir  string
+
+	mu          sync.Mutex
+	replicas    map[string]*replicaSession
+	ackCond     *sync.Cond
+	archivedLSN atomic.Uint64
+
+	archiverNotify chan struct{}
+	quit           chan struct{}
+	stopOnce       sync.Once
+	wg             sync.WaitGroup
+}
+
+// NewManager creates a replication & PITR manager.
+func NewManager(syncMode string, syncTimeout time.Duration, archiveDir string) *Manager {
+	if syncMode != "semi_sync" {
+		syncMode = "async"
+	}
+	if syncTimeout <= 0 {
+		syncTimeout = 5 * time.Second
+	}
+	m := &Manager{
+		syncMode:       syncMode,
+		syncTimeout:    syncTimeout,
+		archiveDir:     archiveDir,
+		replicas:       make(map[string]*replicaSession),
+		archiverNotify: make(chan struct{}, 1),
+		quit:           make(chan struct{}),
+	}
+	m.ackCond = sync.NewCond(&m.mu)
+	return m
+}
+
+// ConnectedReplicaCount returns the number of currently streaming replicas.
+func (m *Manager) ConnectedReplicaCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.replicas)
+}
+
+// OnCommitHook is invoked by store.Engine immediately after a durable commit writes its ReplRecord.
+func (m *Manager) OnCommitHook(lsn uint64, _ []byte) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	hasReplicas := len(m.replicas) > 0
+	for _, s := range m.replicas {
+		select {
+		case s.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	m.mu.Unlock()
+
+	// Batch PITR WAL archiving: only wake the archiver early when >= 1024 records have accumulated
+	// (otherwise the periodic 2s ticker and graceful Close() flush cleanly without competing with hot WAL fsyncs).
+	if m.archiveDir != "" {
+		archived := m.archivedLSN.Load()
+		if lsn > archived && lsn-archived >= 1024 {
+			select {
+			case m.archiverNotify <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	if m.syncMode == "semi_sync" && hasReplicas {
+		deadline := time.Now().Add(m.syncTimeout)
+		timer := time.AfterFunc(m.syncTimeout, func() {
+			m.mu.Lock()
+			m.ackCond.Broadcast()
+			m.mu.Unlock()
+		})
+		defer timer.Stop()
+
+		m.mu.Lock()
+		for {
+			acked := false
+			for _, s := range m.replicas {
+				if s.appliedLSN.Load() >= lsn {
+					acked = true
+					break
+				}
+			}
+			if acked || len(m.replicas) == 0 || time.Now().After(deadline) {
+				if !acked && len(m.replicas) > 0 {
+					slog.Warn("Semi-sync replication ACK timeout; continuing asynchronously", "lsn", lsn, "timeout", m.syncTimeout)
+				}
+				break
+			}
+			select {
+			case <-m.quit:
+				m.mu.Unlock()
+				return nil
+			default:
+			}
+			m.ackCond.Wait()
+		}
+		m.mu.Unlock()
+	}
+	return nil
+}
+
+// ServeReplStream handles an authenticated CmdReplStream session on the primary node.
+func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID string) error {
+	eng := store.GetEngine()
+	if eng == nil {
+		return store.ErrEngineClosed
+	}
+	if replicaID == "" {
+		replicaID = conn.RemoteAddr().String()
+	}
+	// Ensure replication logging is enabled on the primary so future commits record to NSRepl!
+	eng.SetReplicationEnabled(true)
+
+	sess := &replicaSession{
+		id:       replicaID,
+		notifyCh: make(chan struct{}, 1),
+	}
+	sess.appliedLSN.Store(fromLSN)
+
+	m.mu.Lock()
+	m.replicas[replicaID] = sess
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.replicas, replicaID)
+		m.ackCond.Broadcast()
+		m.mu.Unlock()
+		slog.Info("Replica disconnected from WAL stream", "replica_id", replicaID, "applied_lsn", sess.appliedLSN.Load())
+	}()
+
+	slog.Info("Replica connected for WAL streaming", "replica_id", replicaID, "from_lsn", fromLSN)
+
+	// Clear read/write deadlines for long-lived replication stream (heartbeats keep it alive).
+	_ = conn.SetDeadline(time.Time{})
+	bw := bufio.NewWriterSize(conn, 64*1024)
+
+	// Background ACK reader
+	ackClosed := make(chan struct{})
+	go func() {
+		defer close(ackClosed)
+		var hdr [9]byte
+		for {
+			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+				return
+			}
+			if hdr[0] == protocol.ReplAckApplied {
+				ackLSN := binary.LittleEndian.Uint64(hdr[1:9])
+				for {
+					prev := sess.appliedLSN.Load()
+					if ackLSN <= prev {
+						break
+					}
+					if sess.appliedLSN.CompareAndSwap(prev, ackLSN) {
+						break
+					}
+				}
+				m.mu.Lock()
+				m.ackCond.Broadcast()
+				m.mu.Unlock()
+			}
+		}
+	}()
+
+	cursorLSN := fromLSN
+	lastLSN := eng.LastLSN()
+
+	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap.
+	needsSnapshot := false
+	if lastLSN > 0 {
+		if fromLSN == 0 || fromLSN > lastLSN {
+			needsSnapshot = true
+		} else if fromLSN < lastLSN {
+			firstAvail, hasAny := firstAvailableReplLSN(eng)
+			if !hasAny || firstAvail > fromLSN+1 {
+				needsSnapshot = true
+			}
+		}
+	}
+
+	if needsSnapshot {
+		snapLSN, err := sendSnapshotFrame(bw, eng)
+		if err != nil {
+			return fmt.Errorf("failed to stream base snapshot to replica %s: %w", replicaID, err)
+		}
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		cursorLSN = snapLSN
+		slog.Info("Streamed base snapshot checkpoint to replica", "replica_id", replicaID, "base_lsn", snapLSN)
+	}
+
+	heartbeat := time.NewTicker(3 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		// Drain all available WAL records > cursorLSN in NSRepl
+		sentAny, newCursor, err := streamPendingReplRecords(bw, eng, cursorLSN)
+		if err != nil {
+			return err
+		}
+		if sentAny {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+			cursorLSN = newCursor
+			continue
+		}
+
+		select {
+		case <-sess.notifyCh:
+		case <-heartbeat.C:
+			var hb [9]byte
+			hb[0] = protocol.ReplFrameHeartbeat
+			binary.LittleEndian.PutUint64(hb[1:9], eng.LastLSN())
+			if _, err := bw.Write(hb[:]); err != nil {
+				return err
+			}
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+		case <-ackClosed:
+			return nil
+		case <-m.quit:
+			return nil
+		}
+	}
+}
+
+func firstAvailableReplLSN(eng *store.Engine) (uint64, bool) {
+	st, err := eng.Storage()
+	if err != nil {
+		return 0, false
+	}
+	it, err := st.NewIter(context.Background(), storage.IterOptions{
+		LowerBound: storage.EncodeReplKey(1),
+		UpperBound: storage.PrefixUpperBound([]byte{storage.NSRepl}),
+	})
+	if err != nil {
+		return 0, false
+	}
+	defer it.Close()
+	if !it.First() || !it.Valid() {
+		return 0, false
+	}
+	lsn, ok := storage.DecodeReplLSN(it.Key())
+	return lsn, ok
+}
+
+func sendSnapshotFrame(w io.Writer, eng *store.Engine) (uint64, error) {
+	tmpDir := filepath.Join(eng.DataDir(), "tmp")
+	if err := os.MkdirAll(tmpDir, 0750); err != nil {
+		return 0, err
+	}
+	tmpArchive := filepath.Join(tmpDir, fmt.Sprintf("repl_snap_%d.tar.zst", time.Now().UnixNano()))
+	defer func() { _ = os.Remove(tmpArchive) }()
+
+	manifest, err := store.CreateBackup(tmpArchive)
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.Open(tmpArchive)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+
+	var hdr [17]byte
+	hdr[0] = protocol.ReplFrameSnapshot
+	binary.LittleEndian.PutUint64(hdr[1:9], manifest.BaseLSN)
+	binary.LittleEndian.PutUint64(hdr[9:17], uint64(fi.Size()))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return 0, err
+	}
+	if _, err := io.Copy(w, f); err != nil {
+		return 0, err
+	}
+	return manifest.BaseLSN, nil
+}
+
+func streamPendingReplRecords(w io.Writer, eng *store.Engine, afterLSN uint64) (bool, uint64, error) {
+	// Strictly bound upper LSN to the engine's contiguous durable watermark so replicas never observe an uncommitted gap.
+	durableWatermark := eng.LastLSN()
+	if durableWatermark <= afterLSN {
+		return false, afterLSN, nil
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		return false, afterLSN, err
+	}
+	it, err := st.NewIter(context.Background(), storage.IterOptions{
+		LowerBound: storage.EncodeReplKey(afterLSN + 1),
+		UpperBound: storage.EncodeReplKey(durableWatermark + 1),
+	})
+	if err != nil {
+		return false, afterLSN, err
+	}
+	defer it.Close()
+
+	sent := false
+	cur := afterLSN
+	var hdr [13]byte
+	for it.First(); it.Valid(); it.Next() {
+		lsn, ok := storage.DecodeReplLSN(it.Key())
+		if !ok {
+			continue
+		}
+		val := it.Value()
+		hdr[0] = protocol.ReplFrameRecord
+		binary.LittleEndian.PutUint64(hdr[1:9], lsn)
+		binary.LittleEndian.PutUint32(hdr[9:13], uint32(len(val)))
+		if _, err := w.Write(hdr[:]); err != nil {
+			return sent, cur, err
+		}
+		if _, err := w.Write(val); err != nil {
+			return sent, cur, err
+		}
+		cur = lsn
+		sent = true
+		obs.Global.ReplRecordsSent.Add(1)
+	}
+	return sent, cur, it.Error()
+}
+
+// StartPITRArchiver runs the background WAL segment archiver and NSRepl retention pruner.
+func (m *Manager) StartPITRArchiver(interval time.Duration) {
+	if m == nil || m.archiveDir == "" {
+		return
+	}
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.archiverNotify:
+				m.ArchiveOnce()
+			case <-ticker.C:
+				m.ArchiveOnce()
+			case <-m.quit:
+				m.ArchiveOnce()
+				return
+			}
+		}
+	}()
+	slog.Info("PITR WAL archiver started", "archive_dir", m.archiveDir)
+}
+
+// ArchiveOnce flushes unarchived NSRepl records into a compressed .lwal.zst segment and safely prunes old records.
+func (m *Manager) ArchiveOnce() {
+	if m == nil || m.archiveDir == "" {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil || eng.IsReplica() {
+		return
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		return
+	}
+	// Strictly bound archiving to the engine's contiguous durable watermark so .lwal.zst segments are always gap-free.
+	durableWatermark := eng.LastLSN()
+	const maxRecordsPerSegment = 4096
+	var lastArchived uint64
+
+	for {
+		startLSN := m.archivedLSN.Load() + 1
+		if durableWatermark < startLSN {
+			break
+		}
+		it, err := st.NewIter(context.Background(), storage.IterOptions{
+			LowerBound: storage.EncodeReplKey(startLSN),
+			UpperBound: storage.EncodeReplKey(durableWatermark + 1),
+		})
+		if err != nil {
+			break
+		}
+		var rawRecords [][]byte
+		var minLSN, maxLSN uint64
+		for it.First(); it.Valid() && len(rawRecords) < maxRecordsPerSegment; it.Next() {
+			lsn, ok := storage.DecodeReplLSN(it.Key())
+			if !ok {
+				continue
+			}
+			if minLSN == 0 {
+				minLSN = lsn
+			}
+			maxLSN = lsn
+			rawRecords = append(rawRecords, append([]byte(nil), it.Value()...))
+		}
+		_ = it.Close()
+
+		if len(rawRecords) == 0 {
+			break
+		}
+		if _, err := store.WriteWALArchiveSegment(m.archiveDir, minLSN, maxLSN, rawRecords); err != nil {
+			slog.Warn("PITR WAL archive segment write failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", err)
+			break
+		}
+		m.archivedLSN.Store(maxLSN)
+		lastArchived = maxLSN
+		if len(rawRecords) < maxRecordsPerSegment {
+			break
+		}
+	}
+
+	if lastArchived == 0 {
+		return
+	}
+
+	// Safe NSRepl pruning: never delete records still needed by any connected replica!
+	safePruneLSN := lastArchived
+	m.mu.Lock()
+	for _, s := range m.replicas {
+		if rLSN := s.appliedLSN.Load(); rLSN < safePruneLSN {
+			safePruneLSN = rLSN
+		}
+	}
+	m.mu.Unlock()
+
+	// Retain a small hot window (256 records) to absorb brief replica reconnects without full snapshot,
+	// and persist monotonic MetaRepl/last_lsn so startup recovery never regresses after pruning.
+	if safePruneLSN > 256 {
+		pruneEnd := safePruneLSN - 256
+		var lsnBuf [8]byte
+		binary.BigEndian.PutUint64(lsnBuf[:], lastArchived)
+		b := st.NewBatch(false)
+		_ = b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:])
+		_ = b.DeleteRange(storage.EncodeReplKey(0), storage.EncodeReplKey(pruneEnd+1))
+		_ = b.Commit(context.Background(), storage.SyncNoSync)
+		_ = b.Close()
+	}
+}
+
+// Close shuts down the replication manager and background archiver cleanly.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.quit)
+		m.mu.Lock()
+		m.ackCond.Broadcast()
+		m.mu.Unlock()
+	})
+	m.wg.Wait()
+}

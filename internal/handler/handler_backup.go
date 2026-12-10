@@ -39,18 +39,18 @@ func (h *ConnectionHandler) handleBackup(_ io.Reader, conn net.Conn) {
 
 	now := time.Now().UTC()
 	seq := atomic.AddUint64(&backupSeqCounter, 1)
-	backupName := fmt.Sprintf("lunadb_backup_%s_%06d_%d.db", now.Format("20060102_150405"), now.Nanosecond()/1000, seq)
+	backupName := fmt.Sprintf("lunadb_backup_%s_%06d_%d.tar.zst", now.Format("20060102_150405"), now.Nanosecond()/1000, seq)
 	backupFilePath := filepath.Join(baseBackupDir, backupName)
 
-	if err := store.UnifiedBackup(backupFilePath); err != nil {
-		slog.Error("Unified backup failed", "user", h.AuthenticatedUser, "error", err)
+	if _, err := store.CreateBackup(backupFilePath); err != nil {
+		slog.Error("Online backup failed", "user", h.AuthenticatedUser, "error", err)
 		_ = os.Remove(backupFilePath)
 		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Backup failed: %v", err), nil)
 		return
 	}
 
-	slog.Info("Unified backup completed successfully", "user", h.AuthenticatedUser, "file", backupName)
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Unified backup completed successfully. Saved as '%s'.", backupName), nil)
+	slog.Info("Online backup completed successfully", "user", h.AuthenticatedUser, "file", backupName)
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Backup completed successfully. Saved as '%s'.", backupName), nil)
 }
 
 // HandleRestore restaura desde un backup validando estrictamente fronteras de directorio, archivos y coordinación global.
@@ -117,9 +117,9 @@ func (h *ConnectionHandler) HandleRestore(r io.Reader, conn net.Conn) {
 		h.CurrentTransactionID = ""
 	}
 
-	// UnifiedRestore valida el archivo completo antes de borrar shards, toma barrera global exclusiva,
-	// aborta transacciones activas y recarga CollectionManager atómicamente.
-	if err := store.UnifiedRestore(absBackupFile); err != nil {
+	// RestoreBackup validates the archive SHA-256 manifest, aborts active transactions,
+	// atomically replaces the Pebble data directory, and reloads CollectionManager.
+	if err := store.RestoreBackup(absBackupFile, store.RestoreOptions{}); err != nil {
 		slog.Error("Restore failed", "backup_name", rawBackupName, "error", err)
 		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Restore failed: %v", err), nil)
 		return
@@ -127,6 +127,6 @@ func (h *ConnectionHandler) HandleRestore(r io.Reader, conn net.Conn) {
 
 	BumpAuthGeneration()
 	slog.Info("Restore completed successfully", "backup_name", rawBackupName, "user", h.AuthenticatedUser)
-	msg := fmt.Sprintf("OK: Restore from file '%s' completed successfully. All shards re-balanced and ready.", rawBackupName)
+	msg := fmt.Sprintf("OK: Restore from file '%s' completed successfully. Database reloaded and ready.", rawBackupName)
 	h.writeResponse(conn, protocol.StatusOk, msg, nil)
 }

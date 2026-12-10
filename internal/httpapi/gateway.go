@@ -1,0 +1,969 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+
+	"lunadb/internal/globalconst"
+	"lunadb/internal/protocol"
+)
+
+const defaultMaxHTTPBodyBytes int64 = 32 << 20 // 32 MiB request body cap
+
+// GatewayConfig configures the decoupled HTTP/2 Edge gateway server and its TCP/TLS upstream pool.
+type GatewayConfig struct {
+	ListenAddr        string
+	TLSConfig         *tls.Config // Optional; nil serves plain HTTP/1.1 (for external TLS terminators or local tests)
+	Upstream          UpstreamConfig
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	ShutdownTimeout   time.Duration
+	MaxBodyBytes      int64
+	CORSOrigins       []string
+}
+
+// Gateway is a stateless HTTP/2 + HTTP/1.1 Edge/Serverless RPC & Query server backed
+// exclusively by a persistent TLS 1.2+ TCP connection pool to lunadb-server.
+type Gateway struct {
+	cfg      GatewayConfig
+	pool     *UpstreamPool
+	srv      *http.Server
+	listener net.Listener
+	corsAll  bool
+	corsSet  map[string]struct{}
+}
+
+// StartGateway binds the HTTP/2 listener and starts serving Edge API requests against cfg.Upstream.
+func StartGateway(cfg GatewayConfig) (*Gateway, error) {
+	if strings.TrimSpace(cfg.ListenAddr) == "" {
+		return nil, errors.New("httpapi: ListenAddr is required")
+	}
+	if cfg.ReadHeaderTimeout <= 0 {
+		cfg.ReadHeaderTimeout = 10 * time.Second
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = 30 * time.Second
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 60 * time.Second
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 120 * time.Second
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = 10 * time.Second
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = defaultMaxHTTPBodyBytes
+	}
+
+	pool, err := NewUpstreamPool(cfg.Upstream)
+	if err != nil {
+		return nil, err
+	}
+
+	var ln net.Listener
+	if cfg.TLSConfig != nil {
+		tlsClone := cfg.TLSConfig.Clone()
+		if tlsClone.MinVersion < tls.VersionTLS12 {
+			tlsClone.MinVersion = tls.VersionTLS12
+		}
+		tlsClone.NextProtos = []string{"h2", "http/1.1"}
+		ln, err = tls.Listen("tcp", cfg.ListenAddr, tlsClone)
+	} else {
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+	}
+	if err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("failed to bind HTTP/2 Edge gateway on %s: %w", cfg.ListenAddr, err)
+	}
+
+	g := &Gateway{
+		cfg:      cfg,
+		pool:     pool,
+		listener: ln,
+		corsSet:  make(map[string]struct{}, len(cfg.CORSOrigins)),
+	}
+	for _, o := range cfg.CORSOrigins {
+		o = strings.TrimSpace(o)
+		if o == "" {
+			continue
+		}
+		if o == "*" {
+			g.corsAll = true
+		} else {
+			g.corsSet[o] = struct{}{}
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", g.handleHealth)
+	mux.HandleFunc("/v1/auth/token", g.handleIssueToken)
+	mux.HandleFunc("/v1/query", g.handleQuery)
+	mux.HandleFunc("/v1/rpc", g.handleRPC)
+
+	g.srv = &http.Server{
+		Handler:           g.withCORS(mux),
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+	}
+
+	go func() {
+		if sErr := g.srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+			slog.Error("HTTP/2 Edge gateway exited with error", "error", sErr)
+		}
+	}()
+	slog.Info("LunaDB HTTP/2 Edge gateway listening",
+		"listen_addr", ln.Addr().String(),
+		"upstream", pool.cfg.Addr,
+		"tls", cfg.TLSConfig != nil,
+		"pool_size", pool.cfg.PoolSize,
+	)
+	return g, nil
+}
+
+// Addr returns the bound listener address.
+func (g *Gateway) Addr() string {
+	if g == nil || g.listener == nil {
+		return ""
+	}
+	return g.listener.Addr().String()
+}
+
+// UpstreamPool returns the underlying TCP/TLS upstream pool for diagnostics and testing.
+func (g *Gateway) UpstreamPool() *UpstreamPool {
+	if g == nil {
+		return nil
+	}
+	return g.pool
+}
+
+// Close gracefully drains active HTTP requests and closes all upstream pooled connections.
+func (g *Gateway) Close() error {
+	if g == nil {
+		return nil
+	}
+	var srvErr error
+	if g.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
+		defer cancel()
+		srvErr = g.srv.Shutdown(ctx)
+	}
+	if g.pool != nil {
+		_ = g.pool.Close()
+	}
+	return srvErr
+}
+
+func (g *Gateway) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && (g.corsAll || g.originAllowed(origin)) {
+			if g.corsAll {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
+			w.Header().Set("Access-Control-Max-Age", "600")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *Gateway) originAllowed(origin string) bool {
+	_, ok := g.corsSet[origin]
+	return ok
+}
+
+func parseAuthHeader(r *http.Request) (AuthCreds, error) {
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if authHdr == "" {
+		return AuthCreds{}, errors.New("missing Authorization header")
+	}
+	if strings.HasPrefix(authHdr, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		if tok == "" {
+			return AuthCreds{}, errors.New("empty Bearer token")
+		}
+		return newBearerCreds(tok), nil
+	}
+	if strings.HasPrefix(authHdr, "Basic ") {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(strings.TrimPrefix(authHdr, "Basic ")))
+		if err != nil {
+			return AuthCreds{}, errors.New("invalid Basic auth encoding")
+		}
+		parts := strings.SplitN(string(raw), ":", 2)
+		if len(parts) != 2 || parts[0] == "" {
+			return AuthCreds{}, errors.New("malformed Basic auth credentials")
+		}
+		return newBasicCreds(parts[0], parts[1]), nil
+	}
+	return AuthCreds{}, errors.New("unsupported Authorization scheme (use Bearer or Basic)")
+}
+
+var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+
+func (g *Gateway) decodeBody(r *http.Request, dst any) error {
+	limit := g.cfg.MaxBodyBytes
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(body)) > limit {
+		return errBodyTooLarge
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return io.EOF
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/bson") {
+		return bson.Unmarshal(body, dst)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+// normalizeJSONNumbers recursively converts json.Number into exact int64 (preserving int64 > 2^53) or float64
+// so bson.Marshal encodes numeric fields with full BSON fidelity.
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return i
+			}
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return s
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeJSONNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = normalizeJSONNumbers(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func normalizeMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	return normalizeJSONNumbers(m).(map[string]any)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeErrorJSON(w http.ResponseWriter, status int, code, msg string, retryable bool) {
+	writeJSON(w, status, map[string]any{
+		"ok":        false,
+		"code":      code,
+		"error":     msg,
+		"retryable": retryable,
+	})
+}
+
+func writeResponseEncoded(w http.ResponseWriter, r *http.Request, status int, payload any) {
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/bson") {
+		if b, err := bson.Marshal(payload); err == nil {
+			w.Header().Set("Content-Type", "application/bson")
+			w.WriteHeader(status)
+			_, _ = w.Write(b)
+			return
+		}
+	}
+	writeJSON(w, status, payload)
+}
+
+func writeDecodeError(w http.ResponseWriter, err error, fallbackMsg string) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeErrorJSON(w, http.StatusRequestEntityTooLarge, "ERR_PAYLOAD_TOO_LARGE", err.Error(), false)
+		return
+	}
+	writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", fallbackMsg, false)
+}
+
+func writeTransportErrHTTP(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrUpstreamAuthFailed):
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrPoolAcquireTimeout):
+		writeErrorJSON(w, http.StatusGatewayTimeout, protocol.ErrCodeTimeout, err.Error(), true)
+	case errors.Is(err, ErrUpstreamUnavailable) || errors.Is(err, ErrPoolClosed):
+		writeErrorJSON(w, http.StatusServiceUnavailable, "ERR_UPSTREAM_UNAVAILABLE", err.Error(), true)
+	default:
+		writeErrorJSON(w, http.StatusBadGateway, "ERR_UPSTREAM_ERROR", err.Error(), true)
+	}
+}
+
+func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
+	msg := resp.Message
+	if resp.Structured != nil && resp.Structured.Message != "" {
+		msg = resp.Structured.Message
+	}
+	if resp.Structured != nil && resp.Structured.Code != "" {
+		code := resp.Structured.Code
+		retryable := resp.Structured.Retryable
+		switch code {
+		case protocol.ErrCodeMVCCConflict:
+			writeErrorJSON(w, http.StatusConflict, code, msg, true)
+		case protocol.ErrCodeUniqueViolation, protocol.ErrCodeKeyExists:
+			writeErrorJSON(w, http.StatusConflict, code, msg, retryable)
+		case protocol.ErrCodeSchemaViolation, protocol.ErrCodeReadOnlyTx:
+			writeErrorJSON(w, http.StatusBadRequest, code, msg, retryable)
+		case protocol.ErrCodeReadOnlyReplica:
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, retryable)
+		case protocol.ErrCodeDiskFull:
+			writeErrorJSON(w, http.StatusInsufficientStorage, code, msg, retryable)
+		case protocol.ErrCodeResourceExhausted:
+			writeErrorJSON(w, http.StatusUnprocessableEntity, code, msg, retryable)
+		case protocol.ErrCodeTimeout:
+			writeErrorJSON(w, http.StatusGatewayTimeout, code, msg, true)
+		case protocol.ErrCodeAuthInvalid:
+			writeErrorJSON(w, http.StatusUnauthorized, code, msg, false)
+		default:
+			writeErrorJSON(w, http.StatusInternalServerError, code, msg, retryable)
+		}
+		return
+	}
+
+	switch resp.Status {
+	case protocol.StatusNotFound:
+		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", msg, false)
+	case protocol.StatusUnauthorized:
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "session invalidated") || strings.Contains(low, "authentication failed") {
+			writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, msg, false)
+			return
+		}
+		writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", msg, false)
+	case protocol.StatusBadRequest, protocol.StatusBadCommand:
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", msg, false)
+	default:
+		writeErrorJSON(w, http.StatusInternalServerError, "ERR_INTERNAL", msg, false)
+	}
+}
+
+func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "GET required", false)
+		return
+	}
+	sh, err := g.pool.HealthHello(r.Context())
+	if err != nil {
+		writeErrorJSON(w, http.StatusServiceUnavailable, "ERR_UPSTREAM_UNAVAILABLE", err.Error(), true)
+		return
+	}
+	version := sh.ServerVersion
+	if version == "" {
+		version = "2.0.0"
+	}
+	role := sh.Role
+	if role == "" {
+		role = "primary"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"version":    version,
+		"role":       role,
+		"cluster_id": sh.ClusterID,
+	})
+}
+
+func (g *Gateway) handleIssueToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
+		return
+	}
+	var req struct {
+		Username   string `json:"username" bson:"username"`
+		Password   string `json:"password" bson:"password"`
+		TTLSeconds uint32 `json:"ttl_seconds" bson:"ttl_seconds"`
+	}
+	decodeErr := g.decodeBody(r, &req)
+	if decodeErr != nil && !errors.Is(decodeErr, io.EOF) {
+		writeDecodeError(w, decodeErr, "invalid request body")
+		return
+	}
+
+	// Allow Basic Auth header fallback when username/password are omitted from body.
+	if req.Username == "" && req.Password == "" {
+		if creds, aErr := parseAuthHeader(r); aErr == nil && creds.kind == authBasic {
+			req.Username = creds.username
+			req.Password = creds.password
+		}
+	}
+	if req.Username == "" || req.Password == "" {
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "username and password are required", false)
+		return
+	}
+
+	tok, user, exp, err := g.pool.IssueToken(r.Context(), req.Username, req.Password, req.TTLSeconds)
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return
+	}
+	writeResponseEncoded(w, r, http.StatusOK, map[string]any{
+		"ok":         true,
+		"token":      tok,
+		"username":   user,
+		"expires_at": exp.UTC().Format(time.RFC3339),
+	})
+}
+
+func (g *Gateway) handleQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
+		return
+	}
+	creds, err := parseAuthHeader(r)
+	if err != nil {
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+		return
+	}
+
+	var req struct {
+		Collection string         `json:"collection" bson:"collection"`
+		Query      map[string]any `json:"query" bson:"query"`
+	}
+	if err := g.decodeBody(r, &req); err != nil {
+		writeDecodeError(w, err, "invalid query payload")
+		return
+	}
+	g.executeQueryOverUpstream(w, r, creds, req.Collection, req.Query)
+}
+
+func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Request, creds AuthCreds, collection string, queryMap map[string]any) {
+	if strings.TrimSpace(collection) == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection is required", false)
+		return
+	}
+	normQuery := normalizeMap(queryMap)
+	if normQuery == nil {
+		normQuery = map[string]any{}
+	}
+	qBytes, err := bson.Marshal(normQuery)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "failed to encode query BSON", false)
+		return
+	}
+	resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
+	})
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return
+	}
+	if resp.Status != protocol.StatusOk {
+		writeUpstreamStatusHTTP(w, resp)
+		return
+	}
+
+	var env bson.M
+	if len(resp.Data) > 0 {
+		if uErr := bson.Unmarshal(resp.Data, &env); uErr != nil {
+			writeErrorJSON(w, http.StatusBadGateway, "ERR_UPSTREAM_DECODE", "failed to decode upstream query results", false)
+			return
+		}
+	}
+	results := env["results"]
+	if results == nil {
+		results = []any{}
+	}
+	out := map[string]any{
+		"ok":      true,
+		"results": results,
+	}
+	if nc, ok := env["next_cursor"].(string); ok && nc != "" {
+		out["next_cursor"] = nc
+	}
+	writeResponseEncoded(w, r, http.StatusOK, out)
+}
+
+func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
+		return
+	}
+	creds, err := parseAuthHeader(r)
+	if err != nil {
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+		return
+	}
+
+	var req struct {
+		Op         string           `json:"op" bson:"op"`
+		Collection string           `json:"collection" bson:"collection"`
+		Key        string           `json:"key" bson:"key"`
+		Keys       []string         `json:"keys" bson:"keys"`
+		Doc        map[string]any   `json:"doc" bson:"doc"`
+		Docs       []map[string]any `json:"docs" bson:"docs"`
+		Items      []map[string]any `json:"items" bson:"items"`
+		Patch      map[string]any   `json:"patch" bson:"patch"`
+		Field      string           `json:"field" bson:"field"`
+		IndexSpec  map[string]any   `json:"index_spec" bson:"index_spec"`
+		Schema     map[string]any   `json:"schema" bson:"schema"`
+		Query      map[string]any   `json:"query" bson:"query"`
+	}
+	if err := g.decodeBody(r, &req); err != nil {
+		writeDecodeError(w, err, "invalid rpc payload")
+		return
+	}
+
+	switch req.Op {
+	case "collection_list":
+		resp, err := g.pool.Exec(r.Context(), creds, protocol.WriteCollectionListCommand)
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var wrapper struct {
+			List []string `bson:"list"`
+		}
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &wrapper)
+		}
+		if wrapper.List == nil {
+			wrapper.List = []string{}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "collections": wrapper.List})
+
+	case "collection_create":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionCreateCommand(wr, req.Collection)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "collection_delete":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionDeleteCommand(wr, req.Collection)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "get":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status == protocol.StatusNotFound {
+			writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var doc bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &doc)
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": doc})
+
+	case "set":
+		if req.Doc == nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "doc is required", false)
+			return
+		}
+		normDoc := normalizeMap(req.Doc)
+		key := req.Key
+		if key == "" {
+			if id, ok := normDoc[globalconst.ID].(string); ok && id != "" {
+				key = id
+			}
+		}
+		rawDoc, err := bson.Marshal(normDoc)
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemSetCommand(wr, req.Collection, key, rawDoc)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var savedDoc bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &savedDoc)
+		}
+		if key == "" && savedDoc != nil {
+			if id, ok := savedDoc[globalconst.ID].(string); ok {
+				key = id
+			}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "key": key, "value": savedDoc})
+
+	case "set_many":
+		rawDocs := req.Docs
+		if len(rawDocs) == 0 {
+			rawDocs = req.Items
+		}
+		arr := make([]any, len(rawDocs))
+		for i, d := range rawDocs {
+			arr[i] = normalizeMap(d)
+		}
+		payload, err := bson.Marshal(bson.M{"array": arr})
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemSetManyCommand(wr, req.Collection, payload)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+
+	case "update":
+		if req.Patch == nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "patch is required", false)
+			return
+		}
+		rawPatch, err := bson.Marshal(normalizeMap(req.Patch))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemUpdateCommand(wr, req.Collection, req.Key, rawPatch)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var outDoc bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &outDoc)
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "value": outDoc})
+
+	case "update_many":
+		arr := make([]any, len(req.Items))
+		for i, item := range req.Items {
+			arr[i] = normalizeMap(item)
+		}
+		payload, err := bson.Marshal(bson.M{"array": arr})
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemUpdateManyCommand(wr, req.Collection, payload)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		out := map[string]any{"ok": true, "message": resp.Message}
+		if len(resp.Data) > 0 {
+			var fk struct {
+				FailedKeys []string `bson:"failed_keys"`
+			}
+			if bson.Unmarshal(resp.Data, &fk) == nil && len(fk.FailedKeys) > 0 {
+				out["failed_keys"] = fk.FailedKeys
+			}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, out)
+
+	case "delete":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemDeleteCommand(wr, req.Collection, req.Key)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "delete_many":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemDeleteManyCommand(wr, req.Collection, req.Keys)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+
+	case "update_where":
+		qBytes, err := bson.Marshal(normalizeMap(req.Query))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		pBytes, err := bson.Marshal(normalizeMap(req.Patch))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionUpdateWhereCommand(wr, req.Collection, qBytes, pBytes)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+
+	case "delete_where":
+		qBytes, err := bson.Marshal(normalizeMap(req.Query))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionDeleteWhereCommand(wr, req.Collection, qBytes)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+
+	case "query":
+		g.executeQueryOverUpstream(w, r, creds, req.Collection, req.Query)
+
+	case "index_create":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionIndexCreateCommand(wr, req.Collection, req.Field)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "index_create_ex":
+		if req.IndexSpec == nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection and index_spec required", false)
+			return
+		}
+		specBytes, err := bson.Marshal(normalizeMap(req.IndexSpec))
+		if err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+			return
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteIndexCreateExCommand(wr, req.Collection, specBytes)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var created bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &created)
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "index": created})
+
+	case "index_list":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionIndexListCommand(wr, req.Collection)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var wrapper struct {
+			List []string `bson:"list"`
+		}
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &wrapper)
+		}
+		if wrapper.List == nil {
+			wrapper.List = []string{}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "indexes": wrapper.List})
+
+	case "index_delete":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionIndexDeleteCommand(wr, req.Collection, req.Field)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "schema_set":
+		var schemaBytes []byte
+		if req.Schema != nil {
+			var err error
+			schemaBytes, err = bson.Marshal(normalizeMap(req.Schema))
+			if err != nil {
+				writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+				return
+			}
+		}
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionSchemaSetCommand(wr, req.Collection, schemaBytes)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+
+	case "schema_get":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionSchemaGetCommand(wr, req.Collection)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var schema bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &schema)
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "schema": schema})
+
+	case "analyze":
+		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteAnalyzeCommand(wr, req.Collection)
+		})
+		if err != nil {
+			writeTransportErrHTTP(w, err)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		var out bson.M
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &out)
+		}
+		if out == nil {
+			out = bson.M{}
+		}
+		out["ok"] = true
+		writeResponseEncoded(w, r, http.StatusOK, out)
+
+	default:
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_OP", fmt.Sprintf("unsupported rpc op '%s'", req.Op), false)
+	}
+}

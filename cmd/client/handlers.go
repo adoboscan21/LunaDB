@@ -17,10 +17,13 @@ import (
 func (c *cli) getCommands() map[string]command {
 	return map[string]command{
 		// Authentication
-		"login": {help: "login <username> [<password>] - Authenticate to the server", handler: (*cli).handleLogin, category: "Authentication"},
-		"help":  {help: "help - Shows this help message", handler: (*cli).handleHelp, category: "Authentication"},
-		"exit":  {help: "exit - Exits the client", handler: (*cli).handleExit, category: "Authentication"},
-		"clear": {help: "clear - Clears the screen", handler: (*cli).handleClear, category: "Authentication"},
+		"hello":       {help: "hello - Negotiate Protocol v2 and show server version, role & capabilities", handler: (*cli).handleHello, category: "Authentication"},
+		"login":       {help: "login <username> [<password>] - Authenticate to the server", handler: (*cli).handleLogin, category: "Authentication"},
+		"login token": {help: "login token <token> - Fast-Auth using an HMAC-SHA256 session token", handler: (*cli).handleLoginToken, category: "Authentication"},
+		"token issue": {help: "token issue [<ttl_seconds>] - Issue a signed session token for the current user", handler: (*cli).handleTokenIssue, category: "Authentication"},
+		"help":        {help: "help - Shows this help message", handler: (*cli).handleHelp, category: "Authentication"},
+		"exit":        {help: "exit - Exits the client", handler: (*cli).handleExit, category: "Authentication"},
+		"clear":       {help: "clear - Clears the screen", handler: (*cli).handleClear, category: "Authentication"},
 
 		// User Management
 		"user create":     {help: "user create <user> <pass> <perms_json|path> - Create a new user", handler: (*cli).handleUserCreate, category: "User Management"},
@@ -29,7 +32,8 @@ func (c *cli) getCommands() map[string]command {
 		"update password": {help: "update password <user> [<new_pass>] - Change a user's password", handler: (*cli).handleChangePassword, category: "User Management"},
 
 		// Transactions
-		"begin":    {help: "begin - Starts a new transaction", handler: (*cli).handleBegin, category: "Transactions"},
+		"begin":    {help: "begin - Starts a new MVCC Snapshot Isolation transaction", handler: (*cli).handleBegin, category: "Transactions"},
+		"begin ex": {help: "begin ex <opts_json> - Starts a transaction with options (read_only, timeout_ms, max_write_bytes)", handler: (*cli).handleBeginEx, category: "Transactions"},
 		"commit":   {help: "commit - Commits the current transaction", handler: (*cli).handleCommit, category: "Transactions"},
 		"rollback": {help: "rollback - Rolls back the current transaction", handler: (*cli).handleRollback, category: "Transactions"},
 
@@ -42,10 +46,15 @@ func (c *cli) getCommands() map[string]command {
 		"collection delete": {help: "collection delete <name> - Deletes a collection", handler: (*cli).handleCollectionDelete, category: "Collection Management"},
 		"collection list":   {help: "collection list - Lists all available collections", handler: (*cli).handleCollectionList, category: "Collection Management"},
 
-		// Index Management
-		"collection index create": {help: "collection index create <coll> <field> - Creates an index on a field", handler: (*cli).handleIndexCreate, category: "Index Management"},
-		"collection index delete": {help: "collection index delete <coll> <field> - Deletes an index", handler: (*cli).handleIndexDelete, category: "Index Management"},
-		"collection index list":   {help: "collection index list <coll> - Lists indexes on a collection", handler: (*cli).handleIndexList, category: "Index Management"},
+		// Index & Schema Management
+		"collection index create":    {help: "collection index create <coll> <field> - Creates a single-field index", handler: (*cli).handleIndexCreate, category: "Index Management"},
+		"collection index create ex": {help: "collection index create ex <coll> <spec_json|path> - Creates an advanced v2 index (UNIQUE, composite, covering, partial, multikey, TTL)", handler: (*cli).handleIndexCreateEx, category: "Index Management"},
+		"collection index delete":    {help: "collection index delete <coll> <field|name> - Deletes an index", handler: (*cli).handleIndexDelete, category: "Index Management"},
+		"collection index list":      {help: "collection index list <coll> - Lists indexes on a collection", handler: (*cli).handleIndexList, category: "Index Management"},
+		"collection schema set":      {help: "collection schema set <coll> <schema_json|path|clear> - Sets or clears BSON schema validation", handler: (*cli).handleSchemaSet, category: "Collection Management"},
+		"collection schema get":      {help: "collection schema get <coll> - Shows collection BSON schema validation", handler: (*cli).handleSchemaGet, category: "Collection Management"},
+		"collection analyze":         {help: "collection analyze <coll> - Computes and persists optimizer statistics (_stats)", handler: (*cli).handleAnalyze, category: "Collection Management"},
+		"collection compact":         {help: "collection compact [<coll>] - Triggers Pebble LSM compaction (root only)", handler: (*cli).handleCompact, category: "Server Operations"},
 
 		// Item Operations
 		"collection item set":         {help: "collection item set <coll> [<key>] <value_json|path> - Sets an item", handler: (*cli).handleItemSet, category: "Item Operations"},

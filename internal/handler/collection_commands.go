@@ -35,12 +35,19 @@ func (h *ConnectionHandler) HandleCollectionCreate(r io.Reader, conn net.Conn) {
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+
 	if h.CollectionManager.CollectionExists(collectionName) {
 		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("ERROR: Collection '%s' already exists.", collectionName), nil)
 		return
 	}
 
-	_ = h.CollectionManager.GetCollection(collectionName)
+	if _, err := h.CollectionManager.CreateCollection(collectionName); err != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to create collection '%s': %v", collectionName, err), err)
+		return
+	}
 
 	slog.Info("Collection created", "user", h.AuthenticatedUser, "collection", collectionName)
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Collection '%s' created.", collectionName), nil)
@@ -69,6 +76,10 @@ func (h *ConnectionHandler) HandleCollectionDelete(r io.Reader, conn net.Conn) {
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+
 	if !h.CollectionManager.CollectionExists(collectionName) {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for deletion", collectionName), nil)
 		return
@@ -76,7 +87,7 @@ func (h *ConnectionHandler) HandleCollectionDelete(r io.Reader, conn net.Conn) {
 
 	if err := h.CollectionManager.DeleteCollection(collectionName); err != nil {
 		slog.Error("Failed to delete collection", "collection", collectionName, "error", err)
-		h.writeResponse(conn, protocol.StatusError, "Failed to delete collection", nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to delete collection: %v", err), err)
 		return
 	}
 

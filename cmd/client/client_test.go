@@ -221,10 +221,12 @@ func TestResolveCertPathAndJSONDirFromSubdirectory(t *testing.T) {
 
 func TestCLISession_EndToEndCommandsCacheAndConcurrency(t *testing.T) {
 	tmpDir := t.TempDir()
-	if err := store.InitDiskEngine(tmpDir, 4); err != nil {
-		t.Fatalf("InitDiskEngine failed: %v", err)
+	opts := store.DefaultEngineOptions(tmpDir)
+	opts.MinFreeDiskBytes = 0
+	if err := store.InitEngine(opts); err != nil {
+		t.Fatalf("InitEngine failed: %v", err)
 	}
-	defer store.CloseDiskEngine()
+	defer store.CloseEngine()
 
 	cm := store.NewCollectionManager()
 	cm.InitializeFromDisk()

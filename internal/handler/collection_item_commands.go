@@ -37,7 +37,7 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		h.writeResponse(conn, protocol.StatusBadRequest, "Collection name or value cannot be empty", nil)
 		return
 	}
-	if len(key) > store.MaxBboltKeySize {
+	if len(key) > store.MaxKeySize {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Key exceeds maximum allowed size", nil)
 		return
 	}
@@ -72,10 +72,14 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 			OpType:     store.OpTypeSet,
 		}
 		if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-			h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record in transaction: "+err.Error(), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record in transaction: "+err.Error(), err)
 			return
 		}
 		h.writeResponse(conn, protocol.StatusOk, "OK: Operation queued in transaction.", finalValueForTx)
+		return
+	}
+
+	if !h.checkWritableOrRespond(conn) {
 		return
 	}
 
@@ -115,10 +119,10 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 			if autoKey {
 				continue
 			}
-			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Key '%s' already exists in collection '%s'. Use 'update'.", candidateKey, collectionName), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Key '%s' already exists in collection '%s'. Use 'update'.", candidateKey, collectionName), insErr)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to store key '%s': %v", candidateKey, insErr), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to store key '%s': %v", candidateKey, insErr), insErr)
 		return
 	}
 
@@ -138,7 +142,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	if key == "" || len(key) > store.MaxBboltKeySize || len(patchValue) == 0 {
+	if key == "" || len(key) > store.MaxKeySize || len(patchValue) == 0 {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Collection name, key, or patch value cannot be empty", nil)
 		return
 	}
@@ -195,6 +199,10 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+
 	if !h.CollectionManager.CollectionExists(collectionName) {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", collectionName), nil)
 		return
@@ -211,7 +219,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 			h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Key '%s' does not exist.", key), nil)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("Failed to update key '%s': %v", key, patchErr), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to update key '%s': %v", key, patchErr), patchErr)
 		return
 	}
 
@@ -265,7 +273,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	for _, p := range payload.Array {
-		if p.ID == "" || len(p.ID) > store.MaxBboltKeySize || p.Patch == nil {
+		if p.ID == "" || len(p.ID) > store.MaxKeySize || p.Patch == nil {
 			failedKeys = append(failedKeys, p.ID)
 			continue
 		}
@@ -329,7 +337,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		updatedCount, diskFailedKeys, updateErr = colStore.UpdateMany(itemsToUpdate)
 		failedKeys = append(failedKeys, diskFailedKeys...)
 		if updateErr != nil {
-			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk update failed: %v", updateErr), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk update failed: %v", updateErr), updateErr)
 			return
 		}
 	}
@@ -410,7 +418,7 @@ func (h *ConnectionHandler) HandleCollectionItemDelete(r io.Reader, conn net.Con
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	if key == "" || len(key) > store.MaxBboltKeySize {
+	if key == "" || len(key) > store.MaxKeySize {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid key", nil)
 		return
 	}
@@ -423,13 +431,16 @@ func (h *ConnectionHandler) HandleCollectionItemDelete(r io.Reader, conn net.Con
 	if h.CurrentTransactionID != "" {
 		op := store.WriteOperation{Collection: collectionName, Key: key, OpType: store.OpTypeDelete}
 		if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-			h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record: "+err.Error(), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record: "+err.Error(), err)
 			return
 		}
 		h.writeResponse(conn, protocol.StatusOk, "OK: Delete queued in transaction.", nil)
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
 	if !h.CollectionManager.CollectionExists(collectionName) {
 		h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 		return
@@ -441,7 +452,7 @@ func (h *ConnectionHandler) HandleCollectionItemDelete(r io.Reader, conn net.Con
 			h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to delete key '%s': %v", key, err), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to delete key '%s': %v", key, err), err)
 		return
 	}
 
@@ -559,7 +570,7 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		if key == "" {
 			key = uuid.New().String()
 		}
-		if len(key) > store.MaxBboltKeySize {
+		if len(key) > store.MaxKeySize {
 			invalidCount++
 			continue
 		}
@@ -596,13 +607,16 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
 	if len(itemsToSet) > 0 {
 		colStore := h.CollectionManager.GetCollection(collectionName)
 		var diskDups int
 		var setErr error
 		processedCount, diskDups, setErr = colStore.SetMany(itemsToSet)
 		if setErr != nil {
-			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk set failed: %v", setErr), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk set failed: %v", setErr), setErr)
 			return
 		}
 		duplicateCount = batchDuplicates + diskDups
@@ -648,6 +662,9 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 		return
 	}
 
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
 	if !h.CollectionManager.CollectionExists(collectionName) {
 		h.writeResponse(conn, protocol.StatusOk, "OK: 0 keys deleted.", nil)
 		return
@@ -656,7 +673,7 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	deletedCount, delErr := colStore.DeleteMany(keys)
 	if delErr != nil {
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk delete failed: %v", delErr), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk delete failed: %v", delErr), delErr)
 		return
 	}
 
@@ -826,7 +843,7 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 			h.writeResponse(conn, protocol.StatusBadRequest, streamErr.Error(), nil)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("Failed to execute update where: %v", streamErr), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to execute update where: %v", streamErr), streamErr)
 		return
 	}
 	if !matchedAny {
@@ -908,7 +925,7 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 			h.writeResponse(conn, protocol.StatusBadRequest, streamErr.Error(), nil)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("Failed to execute delete where: %v", streamErr), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to execute delete where: %v", streamErr), streamErr)
 		return
 	}
 	if !matchedAny {

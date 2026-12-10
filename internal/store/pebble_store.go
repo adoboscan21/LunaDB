@@ -1,0 +1,2068 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+
+	"lunadb/internal/globalconst"
+	"lunadb/internal/storage"
+)
+
+var docKeyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 128)
+		return &b
+	},
+}
+
+// PebbleStore implements DataStore for a single collection on top of the unified Pebble StorageEngine.
+type PebbleStore struct {
+	engine  *Engine
+	colID   uint32
+	colName string
+
+	metaMu     sync.RWMutex
+	nextIdxID  uint32
+	createdAt  time.Time
+	indexes    []IndexSpec
+	schema     *CollectionSchema
+	statsByIdx map[uint32]*IndexStats
+
+	approxDocCount atomic.Int64
+	mutCounter     atomic.Uint64
+}
+
+func newPebbleStoreFromMeta(engine *Engine, meta CollectionMeta) *PebbleStore {
+	ps := &PebbleStore{
+		engine:     engine,
+		colID:      meta.ID,
+		colName:    meta.Name,
+		nextIdxID:  meta.NextIdxID,
+		createdAt:  meta.CreatedAt,
+		indexes:    append([]IndexSpec(nil), meta.Indexes...),
+		schema:     meta.Schema,
+		statsByIdx: make(map[uint32]*IndexStats),
+	}
+	if ps.nextIdxID < 2 {
+		var maxID uint32 = 1
+		for _, idx := range ps.indexes {
+			if idx.ID > maxID {
+				maxID = idx.ID
+			}
+		}
+		ps.nextIdxID = maxID + 1
+	}
+	return ps
+}
+
+func (s *PebbleStore) CollectionID() uint32   { return s.colID }
+func (s *PebbleStore) CollectionName() string { return s.colName }
+
+func (s *PebbleStore) snapshotIndexes(includeBuilding bool) []IndexSpec {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	out := make([]IndexSpec, 0, len(s.indexes))
+	for _, idx := range s.indexes {
+		if includeBuilding || idx.State == "" || idx.State == IndexStateReady {
+			out = append(out, idx)
+		}
+	}
+	return out
+}
+
+func (s *PebbleStore) hasUniqueIndex() bool {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	for _, idx := range s.indexes {
+		if idx.Unique {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *PebbleStore) currentSchema() *CollectionSchema {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	return s.schema
+}
+
+func (s *PebbleStore) persistCatalogLocked(ctx context.Context, tb *TrackedBatch) error {
+	meta := CollectionMeta{
+		ID:        s.colID,
+		Name:      s.colName,
+		CreatedAt: s.createdAt,
+		NextIdxID: s.nextIdxID,
+		Indexes:   s.indexes,
+		Schema:    s.schema,
+	}
+	raw, err := bson.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return tb.Set(storage.EncodeMetaKey(storage.MetaCatalog, []byte(s.colName)), storage.EncodeCheckedBytes(raw))
+}
+
+func (s *PebbleStore) loadStatsFromDisk(ctx context.Context) {
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	for _, idx := range s.indexes {
+		raw, found, gErr := engStorage.Get(ctx, storage.EncodeStatsKey(s.colID, idx.ID))
+		if gErr != nil || !found {
+			continue
+		}
+		dec, cErr := storage.DecodeCheckedBytes(raw)
+		if cErr != nil {
+			continue
+		}
+		var st IndexStats
+		if uErr := bson.Unmarshal(dec, &st); uErr == nil {
+			s.statsByIdx[idx.ID] = &st
+			if int64(st.DocCount) > s.approxDocCount.Load() {
+				s.approxDocCount.Store(int64(st.DocCount))
+			}
+		}
+	}
+}
+
+// =========================================================================
+// POINT READS & SINGLE-DOC CRUD (MVCC + SCHEMA + UNIQUE + DURABLE PEBBLE)
+// =========================================================================
+
+func (s *PebbleStore) Get(key string) ([]byte, bool) {
+	if key == "" || len(key) > MaxKeySize {
+		return nil, false
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return nil, false
+	}
+	bp := docKeyBufPool.Get().(*[]byte)
+	docKey := storage.EncodeDocKeyInto(*bp, s.colID, key)
+	raw, found, gErr := engStorage.Get(context.Background(), docKey)
+	*bp = docKey
+	docKeyBufPool.Put(bp)
+	if gErr != nil || !found {
+		return nil, false
+	}
+	payload, _, _, decErr := storage.DecodeRecordEnvelope(raw)
+	if decErr != nil {
+		slog.Error("Corrupted record detected on Get", "collection", s.colName, "key", key, "error", decErr)
+		return nil, false
+	}
+	return payload, true
+}
+
+func (s *PebbleStore) GetWithSnapshot(snap storage.Snapshot, key string) ([]byte, bool, error) {
+	if key == "" || len(key) > MaxKeySize {
+		return nil, false, nil
+	}
+	docKey := storage.EncodeDocKey(s.colID, key)
+	raw, found, err := snap.Get(context.Background(), docKey)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	payload, _, _, decErr := storage.DecodeRecordEnvelope(raw)
+	if decErr != nil {
+		return nil, false, decErr
+	}
+	return payload, true, nil
+}
+
+func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
+	result := make(map[string][]byte, len(keys))
+	if len(keys) == 0 {
+		return result
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return result
+	}
+	ctx := context.Background()
+	bp := docKeyBufPool.Get().(*[]byte)
+	defer func() { docKeyBufPool.Put(bp) }()
+
+	for _, k := range keys {
+		if k == "" || len(k) > MaxKeySize {
+			continue
+		}
+		if _, dup := result[k]; dup {
+			continue
+		}
+		docKey := storage.EncodeDocKeyInto(*bp, s.colID, k)
+		*bp = docKey
+		raw, found, gErr := engStorage.Get(ctx, docKey)
+		if gErr != nil || !found {
+			continue
+		}
+		payload, _, _, decErr := storage.DecodeRecordEnvelope(raw)
+		if decErr != nil {
+			slog.Error("Corrupted record detected on GetMany", "collection", s.colName, "key", k, "error", decErr)
+			continue
+		}
+		result[k] = payload
+	}
+	return result
+}
+
+type docOpKind byte
+
+const (
+	opUpsert docOpKind = iota + 1
+	opInsert
+	opUpdate
+	opPatch
+	opDelete
+)
+
+func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, patchFn func([]byte) ([]byte, error)) ([]byte, error) {
+	if key == "" || len(key) > MaxKeySize {
+		return nil, ErrInvalidKey
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return nil, err
+	}
+
+	ctx := context.Background()
+	docKey := storage.EncodeDocKey(s.colID, key)
+
+	// Retry loop handles the rare case where Patch mutates a UNIQUE field and needs a wider lock set
+	// acquired in strictly ascending stripe order (deadlock-free).
+	extraLockKeys := [][]byte(nil)
+	for attempt := 0; attempt < 3; attempt++ {
+		allSpecs := s.snapshotIndexes(true)
+		schema := s.currentSchema()
+
+		lockKeys := make([][]byte, 0, 1+len(extraLockKeys)+4)
+		lockKeys = append(lockKeys, docKey)
+		lockKeys = append(lockKeys, extraLockKeys...)
+		if kind != opDelete && kind != opPatch && len(value) > 0 && s.hasUniqueIndex() {
+			lockKeys = append(lockKeys, collectCandidateUniqueKeys(s.colID, key, value, allSpecs)...)
+		}
+
+		unlock := s.engine.LockKeys(lockKeys)
+
+		engStorage, err := s.engine.Storage()
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+
+		existingEnv, exists, gErr := engStorage.Get(ctx, docKey)
+		if gErr != nil {
+			unlock()
+			return nil, gErr
+		}
+
+		switch kind {
+		case opInsert:
+			if exists {
+				unlock()
+				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyExists, key, s.colName)
+			}
+		case opUpdate, opPatch, opDelete:
+			if !exists {
+				unlock()
+				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, key, s.colName)
+			}
+		}
+
+		var oldPayload []byte
+		var oldCreatedNano int64
+		if exists {
+			var decErr error
+			oldPayload, oldCreatedNano, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
+			if decErr != nil {
+				unlock()
+				return nil, decErr
+			}
+		}
+
+		if kind == opDelete {
+			plan, pErr := computeIndexPlan(s.colID, key, oldPayload, true, nil, false, allSpecs)
+			if pErr != nil {
+				unlock()
+				return nil, pErr
+			}
+			tb, bErr := s.engine.NewTrackedBatch(false)
+			if bErr != nil {
+				unlock()
+				return nil, bErr
+			}
+			if err := tb.Delete(docKey); err != nil {
+				_ = tb.Close()
+				unlock()
+				return nil, err
+			}
+			for _, delK := range plan.Deletes {
+				if err := tb.Delete(delK); err != nil {
+					_ = tb.Close()
+					unlock()
+					return nil, err
+				}
+			}
+			seq := s.engine.BeginInFlightCommit()
+			commitErr := tb.Commit(ctx)
+			_ = tb.Close()
+			if commitErr == nil {
+				s.engine.RecordCommitLog([]string{string(docKey)}, seq)
+				s.approxDocCount.Add(-1)
+				s.mutCounter.Add(1)
+			}
+			s.engine.EndInFlightCommit(seq)
+			unlock()
+			return nil, commitErr
+		}
+
+		targetVal := value
+		if kind == opPatch {
+			if patchFn == nil {
+				unlock()
+				return nil, errors.New("missing patch function")
+			}
+			var pErr error
+			targetVal, pErr = patchFn(oldPayload)
+			if pErr != nil {
+				unlock()
+				return nil, pErr
+			}
+		}
+
+		if err := ValidateDocumentSchema(s.colName, targetVal, schema); err != nil {
+			unlock()
+			return nil, err
+		}
+
+		plan, pErr := computeIndexPlan(s.colID, key, oldPayload, exists, targetVal, true, allSpecs)
+		if pErr != nil {
+			unlock()
+			return nil, pErr
+		}
+
+		// If Patch produced UNIQUE keys whose stripes weren't in lockKeys, acquire the full sorted lock set cleanly.
+		if kind == opPatch && len(plan.UniqueChecks) > 0 && attempt == 0 {
+			missing := false
+			lockedStripes := make(map[uint32]struct{}, len(lockKeys))
+			for _, lk := range lockKeys {
+				lockedStripes[hashKeyStripe(lk)] = struct{}{}
+			}
+			var needed [][]byte
+			for _, uc := range plan.UniqueChecks {
+				needed = append(needed, uc.Key)
+				if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
+					missing = true
+				}
+			}
+			if missing {
+				unlock()
+				extraLockKeys = needed
+				continue
+			}
+		}
+
+		createdNano := time.Now().UTC().UnixNano()
+		if exists && oldCreatedNano != 0 {
+			createdNano = oldCreatedNano
+		}
+
+		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0)
+		if bErr != nil {
+			unlock()
+			return nil, bErr
+		}
+
+		seq := s.engine.BeginInFlightCommit()
+		env := storage.EncodeRecordEnvelope(targetVal, createdNano, seq)
+
+		if err := verifyAndApplyIndexPlan(tb, key, plan); err != nil {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlock()
+			return nil, err
+		}
+		if err := tb.Set(docKey, env); err != nil {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlock()
+			return nil, err
+		}
+
+		commitErr := tb.Commit(ctx)
+		_ = tb.Close()
+		if commitErr == nil {
+			s.engine.RecordCommitLog([]string{string(docKey)}, seq)
+			if !exists {
+				s.approxDocCount.Add(1)
+			}
+			s.mutCounter.Add(1)
+		}
+		s.engine.EndInFlightCommit(seq)
+		unlock()
+		if commitErr != nil {
+			return nil, commitErr
+		}
+		return targetVal, nil
+	}
+	return nil, errors.New("exceeded lock-upgrade retry attempts on patch")
+}
+
+func (s *PebbleStore) Set(key string, value []byte) error {
+	_, err := s.execSingleOp(opUpsert, key, value, nil)
+	return err
+}
+
+func (s *PebbleStore) Insert(key string, value []byte) error {
+	_, err := s.execSingleOp(opInsert, key, value, nil)
+	return err
+}
+
+func (s *PebbleStore) Update(key string, newValue []byte) error {
+	_, err := s.execSingleOp(opUpdate, key, newValue, nil)
+	return err
+}
+
+func (s *PebbleStore) Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error) {
+	return s.execSingleOp(opPatch, key, nil, patchFn)
+}
+
+func (s *PebbleStore) Delete(key string) error {
+	_, err := s.execSingleOp(opDelete, key, nil, nil)
+	return err
+}
+
+// =========================================================================
+// BULK OPERATIONS (SINGLE ATOMIC PEBBLE BATCH = 1 FSYNC!)
+// =========================================================================
+
+func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
+	if len(items) == 0 {
+		return 0, 0, nil
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return 0, 0, err
+	}
+
+	sortedKeys := make([]string, 0, len(items))
+	for k := range items {
+		if k == "" || len(k) > MaxKeySize {
+			return 0, 0, ErrInvalidKey
+		}
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+
+	allSpecs := s.snapshotIndexes(true)
+	schema := s.currentSchema()
+	hasUnique := s.hasUniqueIndex()
+
+	// Validate schema BEFORE acquiring locks
+	if schema != nil {
+		for _, k := range sortedKeys {
+			if err := ValidateDocumentSchema(s.colName, items[k], schema); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+
+	lockKeys := make([][]byte, 0, len(sortedKeys)*2)
+	docKeys := make([][]byte, len(sortedKeys))
+	for i, k := range sortedKeys {
+		dk := storage.EncodeDocKey(s.colID, k)
+		docKeys[i] = dk
+		lockKeys = append(lockKeys, dk)
+		if hasUnique {
+			lockKeys = append(lockKeys, collectCandidateUniqueKeys(s.colID, k, items[k], allSpecs)...)
+		}
+	}
+
+	unlock := s.engine.LockKeys(lockKeys)
+	defer unlock()
+
+	ctx := context.Background()
+	tb, err := s.engine.NewTrackedBatch(hasUnique)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tb.Close()
+
+	nowNano := time.Now().UTC().UnixNano()
+	seq := s.engine.BeginInFlightCommit()
+	defer func() { s.engine.EndInFlightCommit(seq) }()
+
+	inserted := 0
+	duplicated := 0
+	writtenDocKeys := make([]string, 0, len(sortedKeys))
+
+	for i, k := range sortedKeys {
+		dk := docKeys[i]
+		_, exists, gErr := tb.Get(dk)
+		if gErr != nil {
+			return 0, 0, gErr
+		}
+		if exists {
+			duplicated++
+			continue
+		}
+		val := items[k]
+		plan, pErr := computeIndexPlan(s.colID, k, nil, false, val, true, allSpecs)
+		if pErr != nil {
+			return 0, 0, pErr
+		}
+		if err := verifyAndApplyIndexPlan(tb, k, plan); err != nil {
+			return 0, 0, err
+		}
+		env := storage.EncodeRecordEnvelope(val, nowNano, seq)
+		if err := tb.Set(dk, env); err != nil {
+			return 0, 0, err
+		}
+		inserted++
+		writtenDocKeys = append(writtenDocKeys, string(dk))
+	}
+
+	if inserted == 0 {
+		return 0, duplicated, nil
+	}
+	if err := tb.Commit(ctx); err != nil {
+		return 0, 0, err
+	}
+	s.engine.RecordCommitLog(writtenDocKeys, seq)
+	s.approxDocCount.Add(int64(inserted))
+	s.mutCounter.Add(uint64(inserted))
+	return inserted, duplicated, nil
+}
+
+func (s *PebbleStore) UpdateMany(patches map[string][]byte) (int, []string, error) {
+	if len(patches) == 0 {
+		return 0, nil, nil
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return 0, nil, err
+	}
+
+	sortedKeys := make([]string, 0, len(patches))
+	for k := range patches {
+		if k == "" || len(k) > MaxKeySize {
+			return 0, nil, ErrInvalidKey
+		}
+		sortedKeys = append(sortedKeys, k)
+	}
+	sort.Strings(sortedKeys)
+
+	allSpecs := s.snapshotIndexes(true)
+	schema := s.currentSchema()
+	hasUnique := s.hasUniqueIndex()
+
+	lockKeys := make([][]byte, 0, len(sortedKeys)*2)
+	docKeys := make([][]byte, len(sortedKeys))
+	for i, k := range sortedKeys {
+		dk := storage.EncodeDocKey(s.colID, k)
+		docKeys[i] = dk
+		lockKeys = append(lockKeys, dk)
+		if hasUnique {
+			lockKeys = append(lockKeys, collectCandidateUniqueKeys(s.colID, k, patches[k], allSpecs)...)
+		}
+	}
+
+	unlock := s.engine.LockKeys(lockKeys)
+	defer unlock()
+
+	ctx := context.Background()
+	tb, err := s.engine.NewTrackedBatch(hasUnique)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tb.Close()
+
+	nowNano := time.Now().UTC().UnixNano()
+	seq := s.engine.BeginInFlightCommit()
+	defer func() { s.engine.EndInFlightCommit(seq) }()
+
+	updated := 0
+	var failedKeys []string
+	writtenDocKeys := make([]string, 0, len(sortedKeys))
+
+	for i, k := range sortedKeys {
+		dk := docKeys[i]
+		existingEnv, exists, gErr := tb.Get(dk)
+		if gErr != nil {
+			return 0, nil, gErr
+		}
+		if !exists {
+			failedKeys = append(failedKeys, k)
+			continue
+		}
+		oldPayload, oldCreatedNano, _, decErr := storage.DecodeRecordEnvelope(existingEnv)
+		if decErr != nil {
+			failedKeys = append(failedKeys, k)
+			continue
+		}
+		newVal := patches[k]
+		if err := ValidateDocumentSchema(s.colName, newVal, schema); err != nil {
+			failedKeys = append(failedKeys, k)
+			continue
+		}
+		plan, pErr := computeIndexPlan(s.colID, k, oldPayload, true, newVal, true, allSpecs)
+		if pErr != nil {
+			failedKeys = append(failedKeys, k)
+			continue
+		}
+		if err := verifyAndApplyIndexPlan(tb, k, plan); err != nil {
+			if errors.Is(err, ErrUniqueViolation) {
+				failedKeys = append(failedKeys, k)
+				continue
+			}
+			return 0, nil, err
+		}
+		createdNano := oldCreatedNano
+		if createdNano == 0 {
+			createdNano = nowNano
+		}
+		env := storage.EncodeRecordEnvelope(newVal, createdNano, seq)
+		if err := tb.Set(dk, env); err != nil {
+			return 0, nil, err
+		}
+		updated++
+		writtenDocKeys = append(writtenDocKeys, string(dk))
+	}
+
+	if updated > 0 {
+		if err := tb.Commit(ctx); err != nil {
+			return 0, nil, err
+		}
+		s.engine.RecordCommitLog(writtenDocKeys, seq)
+		s.mutCounter.Add(uint64(updated))
+	}
+	return updated, failedKeys, nil
+}
+
+func (s *PebbleStore) DeleteMany(keys []string) (int, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]struct{}, len(keys))
+	sortedKeys := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k == "" || len(k) > MaxKeySize {
+			return 0, ErrInvalidKey
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			sortedKeys = append(sortedKeys, k)
+		}
+	}
+	sort.Strings(sortedKeys)
+
+	allSpecs := s.snapshotIndexes(true)
+	docKeys := make([][]byte, len(sortedKeys))
+	for i, k := range sortedKeys {
+		docKeys[i] = storage.EncodeDocKey(s.colID, k)
+	}
+
+	unlock := s.engine.LockKeys(docKeys)
+	defer unlock()
+
+	ctx := context.Background()
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return 0, err
+	}
+	tb, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		return 0, err
+	}
+	defer tb.Close()
+
+	seq := s.engine.BeginInFlightCommit()
+	defer func() { s.engine.EndInFlightCommit(seq) }()
+
+	deleted := 0
+	writtenDocKeys := make([]string, 0, len(sortedKeys))
+
+	for i, k := range sortedKeys {
+		dk := docKeys[i]
+		existingEnv, exists, gErr := engStorage.Get(ctx, dk)
+		if gErr != nil {
+			return 0, gErr
+		}
+		if !exists {
+			continue
+		}
+		oldPayload, _, _, decErr := storage.DecodeRecordEnvelope(existingEnv)
+		if decErr != nil {
+			return 0, decErr
+		}
+		plan, pErr := computeIndexPlan(s.colID, k, oldPayload, true, nil, false, allSpecs)
+		if pErr != nil {
+			return 0, pErr
+		}
+		if err := tb.Delete(dk); err != nil {
+			return 0, err
+		}
+		for _, delK := range plan.Deletes {
+			if err := tb.Delete(delK); err != nil {
+				return 0, err
+			}
+		}
+		deleted++
+		writtenDocKeys = append(writtenDocKeys, string(dk))
+	}
+
+	if deleted > 0 {
+		if err := tb.Commit(ctx); err != nil {
+			return 0, err
+		}
+		s.engine.RecordCommitLog(writtenDocKeys, seq)
+		s.approxDocCount.Add(-int64(deleted))
+		s.mutCounter.Add(uint64(deleted))
+
+		// Hint non-blocking compaction after large deletes to keep LSM range scans fast!
+		if deleted > 5000 {
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if st, sErr := s.engine.Storage(); sErr == nil {
+					iStart, iEnd := storage.CollectionIndexRange(storage.NSIndex, s.colID)
+					_ = st.CompactRange(bgCtx, iStart, iEnd)
+				}
+			}()
+		}
+	}
+	return deleted, nil
+}
+
+// =========================================================================
+// FULL & PARALLEL KEY-RANGE STREAMING (LOCK-FREE OVER PEBBLE SNAPSHOT)
+// =========================================================================
+
+func (s *PebbleStore) StreamAll(callback func(key string, value []byte) bool) {
+	_ = s.StreamAllContext(context.Background(), callback)
+}
+
+func (s *PebbleStore) StreamAllContext(ctx context.Context, callback func(key string, value []byte) bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return err
+	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+
+	start, end := storage.CollectionDataRange(s.colID)
+	it, err := snap.NewIter(ctx, storage.IterOptions{LowerBound: start, UpperBound: end})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+
+	rowCount := 0
+	for it.First(); it.Valid(); it.Next() {
+		rowCount++
+		if rowCount&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_, docID, ok := storage.DecodeDocKey(it.Key())
+		if !ok {
+			continue
+		}
+		payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
+		if decErr != nil {
+			continue
+		}
+		if !callback(docID, payload) {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return it.Error()
+}
+
+func (s *PebbleStore) StreamAllParallel(callback func(key string, value []byte) bool) {
+	_ = s.StreamAllParallelContext(context.Background(), func(_ int, k string, v []byte) bool {
+		return callback(k, v)
+	})
+}
+
+// StreamAllParallelContext partitions [colStart, colEnd) into P disjoint key-range partitions
+// by splitting the first byte of docID (256 buckets across P workers) over a single shared Snapshot,
+// enabling truly lock-free parallel GROUP BY / streaming aggregations on Pebble!
+func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback func(workerID int, key string, value []byte) bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return err
+	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+
+	numWorkers := runtime.NumCPU()
+	if numWorkers < 2 {
+		numWorkers = 2
+	}
+	if numWorkers > 16 {
+		numWorkers = 16
+	}
+
+	colStart, colEnd := storage.CollectionDataRange(s.colID)
+	// Build numWorkers disjoint byte sub-ranges across [0x00..0xFF] of first docID byte.
+	type keyRange struct {
+		low, high []byte
+	}
+	ranges := make([]keyRange, numWorkers)
+	step := 256 / numWorkers
+	for w := 0; w < numWorkers; w++ {
+		var low, high []byte
+		if w == 0 {
+			low = colStart
+		} else {
+			low = make([]byte, 6)
+			copy(low[:5], colStart)
+			low[5] = byte(w * step)
+		}
+		if w == numWorkers-1 {
+			high = colEnd
+		} else {
+			high = make([]byte, 6)
+			copy(high[:5], colStart)
+			high[5] = byte((w + 1) * step)
+		}
+		ranges[w] = keyRange{low: low, high: high}
+	}
+
+	var stopFlag atomic.Bool
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int, rg keyRange) {
+			defer wg.Done()
+			it, itErr := snap.NewIter(ctx, storage.IterOptions{LowerBound: rg.low, UpperBound: rg.high})
+			if itErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = itErr
+				}
+				errMu.Unlock()
+				return
+			}
+			defer it.Close()
+
+			rows := 0
+			for it.First(); it.Valid(); it.Next() {
+				rows++
+				if rows&255 == 0 {
+					if stopFlag.Load() || ctx.Err() != nil {
+						return
+					}
+				}
+				_, docID, ok := storage.DecodeDocKey(it.Key())
+				if !ok {
+					continue
+				}
+				payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
+				if decErr != nil {
+					continue
+				}
+				if !callback(workerID, docID, payload) {
+					stopFlag.Store(true)
+					return
+				}
+			}
+			if itErr := it.Error(); itErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = itErr
+				}
+				errMu.Unlock()
+			}
+		}(w, ranges[w])
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstErr
+}
+
+// =========================================================================
+// 3-PHASE ONLINE INDEX CREATION (ZERO STOP-THE-WORLD) & INDEX DDL
+// =========================================================================
+
+func (s *PebbleStore) CreateIndex(field string) error {
+	if strings.TrimSpace(field) == "" {
+		return ErrInvalidIndexField
+	}
+	_, err := s.CreateIndexEx(context.Background(), IndexSpec{
+		Name:   field,
+		Fields: []IndexFieldSpec{{Field: field, Direction: globalconst.SortAsc}},
+	})
+	return err
+}
+
+// CreateIndexEx builds a single, composite, UNIQUE, covering, partial, multikey, or TTL index online in 3 phases:
+//  1. Register in catalog with State=BUILDING (concurrent writers maintain it immediately).
+//  2. Paginated Snapshot backfill in bounded chunks of 500 docs (validating UNIQUE constraints; zero global freeze!).
+//  3. Atomically transition State=READY in catalog and RAM.
+func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (IndexSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return IndexSpec{}, err
+	}
+	spec, err := NormalizeIndexSpec(rawSpec)
+	if err != nil {
+		return IndexSpec{}, err
+	}
+
+	// Phase 1: Register BUILDING index atomically in catalog & RAM
+	s.metaMu.Lock()
+	for _, existing := range s.indexes {
+		if existing.Name == spec.Name {
+			// Idempotent if identical spec already exists and is ready
+			if existing.State == IndexStateReady && equalIndexShape(existing, spec) {
+				s.metaMu.Unlock()
+				return existing, nil
+			}
+			s.metaMu.Unlock()
+			return IndexSpec{}, fmt.Errorf("%w: index '%s' already exists on collection '%s'", ErrInvalidIndexField, spec.Name, s.colName)
+		}
+	}
+	spec.ID = s.nextIdxID
+	s.nextIdxID++
+	spec.State = IndexStateBuilding
+	spec.CreatedAt = time.Now().UTC()
+	s.indexes = append(s.indexes, spec)
+
+	tb1, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		s.indexes = s.indexes[:len(s.indexes)-1]
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	if err := s.persistCatalogLocked(ctx, tb1); err != nil {
+		_ = tb1.Close()
+		s.indexes = s.indexes[:len(s.indexes)-1]
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	if err := tb1.Commit(ctx); err != nil {
+		_ = tb1.Close()
+		s.indexes = s.indexes[:len(s.indexes)-1]
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	_ = tb1.Close()
+	s.metaMu.Unlock()
+
+	rollbackBuilding := func() {
+		s.metaMu.Lock()
+		filtered := make([]IndexSpec, 0, len(s.indexes))
+		for _, idx := range s.indexes {
+			if idx.ID != spec.ID {
+				filtered = append(filtered, idx)
+			}
+		}
+		s.indexes = filtered
+		if tbRoll, rErr := s.engine.NewTrackedBatch(false); rErr == nil {
+			iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
+			_ = tbRoll.DeleteRange(iStart, iEnd)
+			if spec.HasCI {
+				ciStart, ciEnd := storage.IndexRange(storage.NSIndexCI, s.colID, spec.ID)
+				_ = tbRoll.DeleteRange(ciStart, ciEnd)
+			}
+			_ = s.persistCatalogLocked(context.Background(), tbRoll)
+			_ = tbRoll.Commit(context.Background())
+			_ = tbRoll.Close()
+		}
+		s.metaMu.Unlock()
+	}
+
+	// Phase 2: Online paginated Snapshot backfill (500 docs/chunk, zero Stop-The-World!)
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		rollbackBuilding()
+		return IndexSpec{}, err
+	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		rollbackBuilding()
+		return IndexSpec{}, err
+	}
+
+	dStart, dEnd := storage.CollectionDataRange(s.colID)
+	it, err := snap.NewIter(ctx, storage.IterOptions{LowerBound: dStart, UpperBound: dEnd})
+	if err != nil {
+		_ = snap.Close()
+		rollbackBuilding()
+		return IndexSpec{}, err
+	}
+
+	const backfillChunkSize = 500
+	chunkDocIDs := make([]string, 0, backfillChunkSize)
+
+	flushBackfillChunk := func() error {
+		if len(chunkDocIDs) == 0 {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		docKeys := make([][]byte, len(chunkDocIDs))
+		for i, id := range chunkDocIDs {
+			docKeys[i] = storage.EncodeDocKey(s.colID, id)
+		}
+		unlock := s.engine.LockKeys(docKeys)
+		defer unlock()
+
+		tb, bErr := s.engine.NewTrackedBatch(spec.Unique)
+		if bErr != nil {
+			return bErr
+		}
+		defer tb.Close()
+
+		for i, docID := range chunkDocIDs {
+			liveRaw, found, gErr := engStorage.Get(ctx, docKeys[i])
+			if gErr != nil {
+				return gErr
+			}
+			if !found {
+				continue // Deleted concurrently during online build -> skip cleanly!
+			}
+			payload, _, _, decErr := storage.DecodeRecordEnvelope(liveRaw)
+			if decErr != nil {
+				return decErr
+			}
+			entries, eErr := buildEntriesForIndex(s.colID, docID, payload, spec)
+			if eErr != nil {
+				return eErr
+			}
+			for _, ent := range entries {
+				if ent.UniqueSpec != nil {
+					if existVal, exists, uErr := tb.Get(ent.Key); uErr != nil {
+						return uErr
+					} else if exists {
+						existID, _, dErr := storage.DecodeUniqueValue(existVal)
+						if dErr == nil && existID != docID {
+							return &UniqueViolationError{Index: spec.Name, Fields: spec.FieldNames()}
+						}
+					}
+				}
+				if err := tb.Set(ent.Key, ent.Value); err != nil {
+					return err
+				}
+			}
+		}
+		if tb.Count() > 0 {
+			if err := tb.Commit(ctx); err != nil {
+				return err
+			}
+		}
+		chunkDocIDs = chunkDocIDs[:0]
+		return nil
+	}
+
+	var backfillErr error
+	for it.First(); it.Valid(); it.Next() {
+		if ctx.Err() != nil {
+			backfillErr = ctx.Err()
+			break
+		}
+		_, docID, ok := storage.DecodeDocKey(it.Key())
+		if !ok {
+			continue
+		}
+		chunkDocIDs = append(chunkDocIDs, docID)
+		if len(chunkDocIDs) >= backfillChunkSize {
+			if backfillErr = flushBackfillChunk(); backfillErr != nil {
+				break
+			}
+		}
+	}
+	if backfillErr == nil {
+		backfillErr = it.Error()
+	}
+	if backfillErr == nil {
+		backfillErr = flushBackfillChunk()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+
+	if backfillErr != nil {
+		rollbackBuilding()
+		return IndexSpec{}, backfillErr
+	}
+
+	// Phase 3: Atomically transition State -> READY in catalog & RAM
+	s.metaMu.Lock()
+	for i := range s.indexes {
+		if s.indexes[i].ID == spec.ID {
+			s.indexes[i].State = IndexStateReady
+			spec = s.indexes[i]
+			break
+		}
+	}
+	tb3, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	if err := s.persistCatalogLocked(ctx, tb3); err != nil {
+		_ = tb3.Close()
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	if err := tb3.Commit(ctx); err != nil {
+		_ = tb3.Close()
+		s.metaMu.Unlock()
+		return IndexSpec{}, err
+	}
+	_ = tb3.Close()
+	s.metaMu.Unlock()
+
+	return spec, nil
+}
+
+func equalIndexShape(a, b IndexSpec) bool {
+	if len(a.Fields) != len(b.Fields) || a.Unique != b.Unique || a.TTLSeconds != b.TTLSeconds || a.Multikey != b.Multikey {
+		return false
+	}
+	for i := range a.Fields {
+		if a.Fields[i] != b.Fields[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
+	if strings.TrimSpace(fieldOrName) == "" {
+		return ErrInvalidIndexField
+	}
+	if fieldOrName == globalconst.ID {
+		return fmt.Errorf("%w: cannot delete primary '_id' index", ErrInvalidIndexField)
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+
+	targetIdx := -1
+	for i, idx := range s.indexes {
+		if idx.Name == fieldOrName || (len(idx.Fields) == 1 && idx.Fields[0].Field == fieldOrName) {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return nil // Idempotent delete
+	}
+	spec := s.indexes[targetIdx]
+	s.indexes = append(s.indexes[:targetIdx], s.indexes[targetIdx+1:]...)
+	delete(s.statsByIdx, spec.ID)
+
+	tb, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		return err
+	}
+	defer tb.Close()
+
+	iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
+	if err := tb.DeleteRange(iStart, iEnd); err != nil {
+		return err
+	}
+	if spec.HasCI {
+		ciStart, ciEnd := storage.IndexRange(storage.NSIndexCI, s.colID, spec.ID)
+		if err := tb.DeleteRange(ciStart, ciEnd); err != nil {
+			return err
+		}
+	}
+	if err := tb.Delete(storage.EncodeStatsKey(s.colID, spec.ID)); err != nil {
+		return err
+	}
+	if err := s.persistCatalogLocked(ctx, tb); err != nil {
+		return err
+	}
+	return tb.Commit(ctx)
+}
+
+func (s *PebbleStore) DropIndex(fieldOrName string) error { return s.DeleteIndex(fieldOrName) }
+
+func (s *PebbleStore) ListIndexes() []string {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	out := make([]string, 0, len(s.indexes))
+	for _, idx := range s.indexes {
+		if idx.State == "" || idx.State == IndexStateReady {
+			out = append(out, idx.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *PebbleStore) ListIndexSpecs() []IndexSpec {
+	return s.snapshotIndexes(false)
+}
+
+func (s *PebbleStore) HasIndex(field string) bool {
+	_, ok := s.GetIndexByField(field)
+	return ok
+}
+
+// GetIndexByField returns the best ready non-partial index whose leftmost field matches `field`.
+func (s *PebbleStore) GetIndexByField(field string) (IndexSpec, bool) {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	var best IndexSpec
+	found := false
+	for _, idx := range s.indexes {
+		if idx.State != "" && idx.State != IndexStateReady {
+			continue
+		}
+		if len(idx.PartialFilter) > 0 || len(idx.Fields) == 0 || idx.Fields[0].Field != field {
+			continue
+		}
+		if !found || (len(idx.Fields) == 1 && len(best.Fields) > 1) || (!idx.Fields[0].IsDesc() && best.Fields[0].IsDesc()) {
+			best = idx
+			found = true
+		}
+	}
+	return best, found
+}
+
+func (s *PebbleStore) GetIndexByName(name string) (IndexSpec, bool) {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	for _, idx := range s.indexes {
+		if idx.Name == name && (idx.State == "" || idx.State == IndexStateReady) {
+			return idx, true
+		}
+	}
+	return IndexSpec{}, false
+}
+
+// FindBestIndex picks the ready non-partial index matching the longest leftmost prefix of `fields`.
+func (s *PebbleStore) FindBestIndex(fields []string) (IndexSpec, bool) {
+	if len(fields) == 0 {
+		return IndexSpec{}, false
+	}
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	var best IndexSpec
+	bestMatchLen := 0
+	for _, idx := range s.indexes {
+		if (idx.State != "" && idx.State != IndexStateReady) || len(idx.PartialFilter) > 0 {
+			continue
+		}
+		matchLen := 0
+		for i := 0; i < len(idx.Fields) && i < len(fields); i++ {
+			if idx.Fields[i].Field == fields[i] {
+				matchLen++
+			} else {
+				break
+			}
+		}
+		if matchLen > bestMatchLen {
+			bestMatchLen = matchLen
+			best = idx
+		}
+	}
+	return best, bestMatchLen > 0
+}
+
+// =========================================================================
+// SCHEMA & PERSISTENT ANALYZE STATISTICS
+// =========================================================================
+
+func (s *PebbleStore) SetSchema(schema *CollectionSchema) error {
+	if err := s.engine.CheckWritable(); err != nil {
+		return err
+	}
+	if err := ValidateCollectionSchema(schema); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	s.schema = schema
+	tb, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		return err
+	}
+	defer tb.Close()
+	if err := s.persistCatalogLocked(ctx, tb); err != nil {
+		return err
+	}
+	return tb.Commit(ctx)
+}
+
+func (s *PebbleStore) GetSchema() *CollectionSchema {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	if s.schema == nil {
+		return nil
+	}
+	cp := *s.schema
+	return &cp
+}
+
+func (s *PebbleStore) GetStats(idxID uint32) (*IndexStats, bool) {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	st, ok := s.statsByIdx[idxID]
+	return st, ok
+}
+
+func (s *PebbleStore) EstimatedDocCount() uint64 {
+	if c := s.approxDocCount.Load(); c > 0 {
+		return uint64(c)
+	}
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	for _, st := range s.statsByIdx {
+		if st.DocCount > 0 {
+			return st.DocCount
+		}
+	}
+	return 0
+}
+
+// Analyze computes persisted optimizer statistics (DocCount, DistinctCount, Top-32 MCV, 64-bucket histogram)
+// across all ready indexes of this collection over a single non-blocking Snapshot.
+func (s *PebbleStore) Analyze(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.engine.CheckWritable(); err != nil {
+		return 0, err
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return 0, err
+	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer snap.Close()
+
+	specs := s.snapshotIndexes(false)
+	tb, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		return 0, err
+	}
+	defer tb.Close()
+
+	analyzed := 0
+	now := time.Now().UTC()
+
+	for _, spec := range specs {
+		if ctx.Err() != nil {
+			return analyzed, ctx.Err()
+		}
+		iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
+		it, itErr := snap.NewIter(ctx, storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
+		if itErr != nil {
+			return analyzed, itErr
+		}
+
+		var docCount, distinctCount uint64
+		freqMap := make(map[string]uint64, 256)
+		var sampleKeys [][]byte
+		var lastCol0 []byte
+
+		for it.First(); it.Valid(); it.Next() {
+			k := it.Key()
+			if len(k) <= 9 {
+				continue
+			}
+			col0Len, ok := storage.ScalarEncodedLen(k[9:])
+			if !ok {
+				continue
+			}
+			col0 := k[9 : 9+col0Len]
+			docCount++
+			if lastCol0 == nil || !bytes.Equal(col0, lastCol0) {
+				distinctCount++
+				lastCol0 = append(lastCol0[:0], col0...)
+			}
+			if len(freqMap) < 4096 {
+				hexK := hex.EncodeToString(col0)
+				freqMap[hexK]++
+			} else if _, exists := freqMap[hex.EncodeToString(col0)]; exists {
+				freqMap[hex.EncodeToString(col0)]++
+			}
+			// Reservoir / uniform stride sampling for 64-bucket equi-depth histogram
+			if docCount <= 64 || docCount%(max(docCount/64, 1)) == 0 {
+				if len(sampleKeys) < 128 {
+					sampleKeys = append(sampleKeys, append([]byte(nil), col0...))
+				}
+			}
+		}
+		_ = it.Close()
+
+		// Keep top-32 Most Common Values (MCV)
+		type kv struct {
+			k string
+			c uint64
+		}
+		freqs := make([]kv, 0, len(freqMap))
+		for k, c := range freqMap {
+			freqs = append(freqs, kv{k: k, c: c})
+		}
+		sort.Slice(freqs, func(i, j int) bool { return freqs[i].c > freqs[j].c })
+		mcv := make(map[string]uint64, min(32, len(freqs)))
+		for i := 0; i < len(freqs) && i < 32; i++ {
+			mcv[freqs[i].k] = freqs[i].c
+		}
+
+		// Downsample histogram to at most 64 sorted boundary keys
+		var hist [][]byte
+		if len(sampleKeys) > 0 {
+			sort.Slice(sampleKeys, func(i, j int) bool { return bytes.Compare(sampleKeys[i], sampleKeys[j]) < 0 })
+			step := max(len(sampleKeys)/64, 1)
+			for i := 0; i < len(sampleKeys); i += step {
+				hist = append(hist, sampleKeys[i])
+			}
+		}
+
+		st := &IndexStats{
+			ColID:         s.colID,
+			IdxID:         spec.ID,
+			DocCount:      docCount,
+			DistinctCount: distinctCount,
+			MCV:           mcv,
+			Histogram:     hist,
+			UpdatedAt:     now,
+		}
+		rawSt, mErr := bson.Marshal(st)
+		if mErr != nil {
+			return analyzed, mErr
+		}
+		if err := tb.Set(storage.EncodeStatsKey(s.colID, spec.ID), storage.EncodeCheckedBytes(rawSt)); err != nil {
+			return analyzed, err
+		}
+
+		s.metaMu.Lock()
+		s.statsByIdx[spec.ID] = st
+		if spec.Name == globalconst.ID {
+			s.approxDocCount.Store(int64(docCount))
+		}
+		s.metaMu.Unlock()
+		analyzed++
+	}
+
+	if err := tb.Commit(ctx); err != nil {
+		return analyzed, err
+	}
+	s.mutCounter.Store(0)
+	return analyzed, nil
+}
+
+// =========================================================================
+// INDEX LOOKUPS, COMPOSITE SCANS, COVERING & KEYSET CURSOR (SINGLE PEBBLE!)
+// =========================================================================
+
+func (s *PebbleStore) Lookup(field string, value any) ([]string, bool) {
+	keys, used, _ := s.LookupCapped(field, value, 0)
+	return keys, used
+}
+
+func (s *PebbleStore) LookupCapped(field string, value any, maxKeys int) ([]string, bool, bool) {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return nil, false, false
+	}
+	desc := spec.Fields[0].IsDesc()
+	encVal := storage.EncodeScalar(value, desc)
+	if len(encVal) == 0 {
+		return nil, false, false
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return nil, false, false
+	}
+	prefix := append(storage.EncodeIndexPrefixHeader(storage.NSIndex, s.colID, spec.ID), encVal...)
+	upper := storage.PrefixUpperBound(prefix)
+
+	ctx := context.Background()
+	it, err := engStorage.NewIter(ctx, storage.IterOptions{
+		LowerBound:      prefix,
+		UpperBound:      upper,
+		UsePrefixFilter: true,
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	defer it.Close()
+
+	var keys []string
+	truncated := false
+	numFields := len(spec.Fields)
+
+	for okSeek := it.SeekPrefixGE(prefix); okSeek && it.Valid(); okSeek = it.Next() {
+		k := it.Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		docID, _, dErr := storage.DecodeIndexDocID(k, it.Value(), numFields, spec.Unique)
+		if dErr != nil || docID == "" {
+			continue
+		}
+		keys = append(keys, docID)
+		if maxKeys > 0 && len(keys) >= maxKeys {
+			truncated = true
+			break
+		}
+	}
+	return keys, true, truncated
+}
+
+func (s *PebbleStore) LookupRange(field string, low, high any, lowInc, highInc bool) ([]string, bool) {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return nil, false
+	}
+	var keys []string
+	err := s.StreamByIndexEx(context.Background(), spec, nil, low, high, lowInc, highInc, false, nil, func(row IndexScanRow) bool {
+		keys = append(keys, row.DocID)
+		return true
+	})
+	if err != nil {
+		return nil, false
+	}
+	return keys, true
+}
+
+func (s *PebbleStore) LookupPrefixCI(field string, prefix string) ([]string, bool) {
+	keys, used, _ := s.LookupPrefixCICapped(field, prefix, 0)
+	return keys, used
+}
+
+func (s *PebbleStore) LookupPrefixCICapped(field string, prefix string, maxKeys int) ([]string, bool, bool) {
+	if prefix == "" {
+		return nil, false, false
+	}
+	spec, ok := s.GetIndexByField(field)
+	if !ok || !spec.HasCI {
+		return nil, false, false
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return nil, false, false
+	}
+	foldedRaw := storage.EncodeStringPrefixRaw(storage.CanonicalCaseFold(prefix))
+	fullPrefix := append(storage.EncodeIndexPrefixHeader(storage.NSIndexCI, s.colID, spec.ID), foldedRaw...)
+	upper := storage.PrefixUpperBound(fullPrefix)
+
+	it, err := engStorage.NewIter(context.Background(), storage.IterOptions{
+		LowerBound: fullPrefix,
+		UpperBound: upper,
+	})
+	if err != nil {
+		return nil, false, false
+	}
+	defer it.Close()
+
+	var keys []string
+	truncated := false
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if !bytes.HasPrefix(k, fullPrefix) {
+			break
+		}
+		docID, _, dErr := storage.DecodeIndexDocID(k, nil, 1, false)
+		if dErr != nil || docID == "" {
+			continue
+		}
+		keys = append(keys, docID)
+		if maxKeys > 0 && len(keys) >= maxKeys {
+			truncated = true
+			break
+		}
+	}
+	return keys, true, truncated
+}
+
+func (s *PebbleStore) LookupComposite(
+	ctx context.Context,
+	spec IndexSpec,
+	eqPrefix []any,
+	low, high any,
+	lowInc, highInc bool,
+	maxKeys int,
+) ([]IndexScanRow, bool, error) {
+	var rows []IndexScanRow
+	truncated := false
+	err := s.StreamByIndexEx(ctx, spec, eqPrefix, low, high, lowInc, highInc, false, nil, func(row IndexScanRow) bool {
+		rows = append(rows, row)
+		if maxKeys > 0 && len(rows) >= maxKeys {
+			truncated = true
+			return false
+		}
+		return true
+	})
+	return rows, truncated, err
+}
+
+func (s *PebbleStore) StreamByIndex(field string, descending bool, callback func(key string) bool) bool {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return false
+	}
+	err := s.StreamByIndexEx(context.Background(), spec, nil, nil, nil, false, false, descending, nil, func(row IndexScanRow) bool {
+		return callback(row.DocID)
+	})
+	return err == nil
+}
+
+func (s *PebbleStore) StreamByIndexRange(field string, low, high any, lowInc, highInc bool, descending bool, callback func(key string) bool) bool {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return false
+	}
+	err := s.StreamByIndexEx(context.Background(), spec, nil, low, high, lowInc, highInc, descending, nil, func(row IndexScanRow) bool {
+		return callback(row.DocID)
+	})
+	return err == nil
+}
+
+// StreamByIndexEx executes a bounded single-iterator scan on any index (single, composite ASC/DESC, UNIQUE, covering)
+// with optional equality prefix, range bounds on the next column, requested sort direction, and O(log N) afterKey cursor!
+func (s *PebbleStore) StreamByIndexEx(
+	ctx context.Context,
+	spec IndexSpec,
+	eqPrefix []any,
+	low, high any,
+	lowInc, highInc bool,
+	descending bool,
+	afterKey []byte,
+	callback func(row IndexScanRow) bool,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return err
+	}
+	if len(eqPrefix) > len(spec.Fields) {
+		return ErrInvalidIndexField
+	}
+
+	// Build fixed equality prefix: [0x02][colID][idxID][enc(eq0)]...[enc(eq_{m-1})]
+	basePrefix := storage.EncodeIndexPrefixHeader(storage.NSIndex, s.colID, spec.ID)
+	for i, eqVal := range eqPrefix {
+		enc := storage.EncodeScalar(eqVal, spec.Fields[i].IsDesc())
+		if len(enc) == 0 {
+			return nil
+		}
+		basePrefix = append(basePrefix, enc...)
+	}
+
+	rangeColIdx := len(eqPrefix)
+	colDesc := false
+	if rangeColIdx < len(spec.Fields) {
+		colDesc = spec.Fields[rangeColIdx].IsDesc()
+	}
+
+	// Compute physical Pebble [lowerBound, upperBound) respecting both logical bounds and physical ASC/DESC encoding!
+	lowerBound := append([]byte(nil), basePrefix...)
+	upperBound := storage.PrefixUpperBound(basePrefix)
+
+	if rangeColIdx < len(spec.Fields) && (low != nil || high != nil) {
+		// Verify strict same-category type tag on low/high
+		var expectedTag byte
+		var lowEnc, highEnc []byte
+		if low != nil {
+			lowEnc = storage.EncodeScalar(low, colDesc)
+			if len(lowEnc) == 0 {
+				return nil
+			}
+			expectedTag = lowEnc[0]
+		}
+		if high != nil {
+			highEnc = storage.EncodeScalar(high, colDesc)
+			if len(highEnc) == 0 {
+				return nil
+			}
+			if expectedTag == 0 {
+				expectedTag = highEnc[0]
+			} else if expectedTag != highEnc[0] {
+				return nil // Cross-category range is always empty
+			}
+		}
+
+		if !colDesc {
+			// Physical ASC: logical low -> physical lower, logical high -> physical upper
+			if lowEnc != nil {
+				kLow := append(append([]byte(nil), basePrefix...), lowEnc...)
+				if lowInc {
+					lowerBound = kLow
+				} else {
+					lowerBound = storage.PrefixUpperBound(kLow)
+				}
+			} else {
+				lowerBound = append(append([]byte(nil), basePrefix...), expectedTag)
+			}
+			if highEnc != nil {
+				kHigh := append(append([]byte(nil), basePrefix...), highEnc...)
+				if highInc {
+					upperBound = storage.PrefixUpperBound(kHigh)
+				} else {
+					upperBound = kHigh
+				}
+			} else {
+				upperBound = storage.PrefixUpperBound(append(append([]byte(nil), basePrefix...), expectedTag))
+			}
+		} else {
+			// Physical DESC: logical HIGH sorts FIRST (physical lower), logical LOW sorts LAST (physical upper)!
+			if highEnc != nil {
+				kHigh := append(append([]byte(nil), basePrefix...), highEnc...)
+				if highInc {
+					lowerBound = kHigh
+				} else {
+					lowerBound = storage.PrefixUpperBound(kHigh)
+				}
+			} else {
+				lowerBound = append(append([]byte(nil), basePrefix...), expectedTag)
+			}
+			if lowEnc != nil {
+				kLow := append(append([]byte(nil), basePrefix...), lowEnc...)
+				if lowInc {
+					upperBound = storage.PrefixUpperBound(kLow)
+				} else {
+					upperBound = kLow
+				}
+			} else {
+				upperBound = storage.PrefixUpperBound(append(append([]byte(nil), basePrefix...), expectedTag))
+			}
+		}
+
+		if upperBound != nil && bytes.Compare(lowerBound, upperBound) >= 0 {
+			return nil // Empty range
+		}
+	}
+
+	// Determine whether physical iterator walks forward or backward:
+	// Walk backward iff (logical descending) XOR (column stored DESC).
+	walkReverse := descending != colDesc
+
+	// Apply O(log N) keyset cursor (afterKey): tighten lowerBound (forward) or upperBound (reverse)!
+	if len(afterKey) > 0 {
+		if !walkReverse {
+			nextAfter := append(append([]byte(nil), afterKey...), 0x00)
+			if bytes.Compare(nextAfter, lowerBound) > 0 {
+				lowerBound = nextAfter
+			}
+		} else {
+			if upperBound == nil || bytes.Compare(afterKey, upperBound) < 0 {
+				upperBound = append([]byte(nil), afterKey...)
+			}
+		}
+		if upperBound != nil && bytes.Compare(lowerBound, upperBound) >= 0 {
+			return nil
+		}
+	}
+
+	usePrefix := len(eqPrefix) > 0 && low == nil && high == nil && !walkReverse && len(afterKey) == 0
+	it, err := engStorage.NewIter(ctx, storage.IterOptions{
+		LowerBound:      lowerBound,
+		UpperBound:      upperBound,
+		UsePrefixFilter: usePrefix,
+	})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+
+	numFields := len(spec.Fields)
+	var valid bool
+	if walkReverse {
+		valid = it.Last()
+	} else if usePrefix {
+		valid = it.SeekPrefixGE(lowerBound)
+	} else {
+		valid = it.First()
+	}
+
+	rows := 0
+	for valid && it.Valid() {
+		rows++
+		if rows&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		k := it.Key()
+		docID, covBSON, dErr := storage.DecodeIndexDocID(k, it.Value(), numFields, spec.Unique)
+		if dErr == nil && docID != "" {
+			keyCopy := append([]byte(nil), k...)
+			if !callback(IndexScanRow{DocID: docID, CoveringBSON: covBSON, RawIndexKey: keyCopy}) {
+				break
+			}
+		}
+		if walkReverse {
+			valid = it.Prev()
+		} else {
+			valid = it.Next()
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return it.Error()
+}
+
+// =========================================================================
+// INDEX-ONLY DISTINCT, GROUP-BY & OPTIMIZER CARDINALITY ESTIMATES
+// =========================================================================
+
+func (s *PebbleStore) GetDistinctValues(field string) ([]any, bool) {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return nil, false
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return nil, false
+	}
+	iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
+	it, err := engStorage.NewIter(context.Background(), storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
+	if err != nil {
+		return nil, false
+	}
+	defer it.Close()
+
+	var results []any
+	var lastCol0 []byte
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) <= 9 {
+			continue
+		}
+		if k[9] == storage.IdxTypeNull || k[9] == storage.IdxTypeNullDesc {
+			continue
+		}
+		n, okLen := storage.ScalarEncodedLen(k[9:])
+		if !okLen {
+			continue
+		}
+		col0 := k[9 : 9+n]
+		if lastCol0 != nil && bytes.Equal(col0, lastCol0) {
+			continue
+		}
+		lastCol0 = append(lastCol0[:0], col0...)
+		if val, _, okDec := storage.DecodeScalar(col0); okDec && val != nil {
+			results = append(results, val)
+		}
+	}
+	return results, true
+}
+
+func (s *PebbleStore) GetGroupedCount(field string) (map[any]int, bool) {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return nil, false
+	}
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return nil, false
+	}
+	iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
+	it, err := engStorage.NewIter(context.Background(), storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
+	if err != nil {
+		return nil, false
+	}
+	defer it.Close()
+
+	grouped := make(map[any]int)
+	var lastCol0 []byte
+	var currentVal any
+	var currentValid bool
+	var currentCount int
+
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) <= 9 {
+			continue
+		}
+		n, okLen := storage.ScalarEncodedLen(k[9:])
+		if !okLen {
+			continue
+		}
+		col0 := k[9 : 9+n]
+		if lastCol0 == nil || !bytes.Equal(col0, lastCol0) {
+			if lastCol0 != nil && currentValid {
+				grouped[currentVal] += currentCount
+			}
+			lastCol0 = append(lastCol0[:0], col0...)
+			val, _, okDec := storage.DecodeScalar(col0)
+			currentVal = val
+			currentValid = okDec
+			currentCount = 1
+		} else {
+			currentCount++
+		}
+	}
+	if lastCol0 != nil && currentValid {
+		grouped[currentVal] += currentCount
+	}
+	return grouped, true
+}
+
+// IndexCount estimates equality cardinality using persisted _stats MCV/NDV in O(1),
+// falling back to a fast capped probe (max 5001 keys) if ANALYZE hasn't run yet.
+func (s *PebbleStore) IndexCount(field string, value any) int {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return 0
+	}
+	enc := storage.EncodeScalar(value, spec.Fields[0].IsDesc())
+	if len(enc) == 0 {
+		return 0
+	}
+
+	// O(1) lookup from persisted ANALYZE stats when available!
+	if st, hasStats := s.GetStats(spec.ID); hasStats && st.DocCount > 0 {
+		if freq, isMCV := st.MCV[hex.EncodeToString(enc)]; isMCV {
+			return int(freq)
+		}
+		if st.DistinctCount > 0 {
+			est := int(st.DocCount / st.DistinctCount)
+			if est < 1 {
+				est = 1
+			}
+			return est
+		}
+	}
+
+	// Bounded fallback probe (capped at 5001 keys — NEVER scans millions of keys in planner!)
+	keys, _, trunc := s.LookupCapped(field, value, 5001)
+	if trunc {
+		return 5001
+	}
+	return len(keys)
+}
+
+func (s *PebbleStore) IndexPrefixCICount(field string, prefix string) int {
+	if prefix == "" {
+		return 0
+	}
+	keys, _, trunc := s.LookupPrefixCICapped(field, prefix, 5001)
+	if trunc {
+		return 5001
+	}
+	return len(keys)
+}
+
+// IndexRangeCount estimates range cardinality using persisted _stats histograms in O(log B)
+// (or Pebble EstimateDiskUsage / bounded 5001-key probe when stats are absent).
+func (s *PebbleStore) IndexRangeCount(field string, low, high any, lowInc, highInc bool) int {
+	spec, ok := s.GetIndexByField(field)
+	if !ok {
+		return 0
+	}
+	colDesc := spec.Fields[0].IsDesc()
+
+	if st, hasStats := s.GetStats(spec.ID); hasStats && st.DocCount > 0 && len(st.Histogram) > 1 {
+		var lowB, highB []byte
+		if low != nil {
+			lowB = storage.EncodeScalar(low, colDesc)
+		}
+		if high != nil {
+			highB = storage.EncodeScalar(high, colDesc)
+		}
+		if colDesc {
+			lowB, highB = highB, lowB
+		}
+		n := len(st.Histogram)
+		loIdx := 0
+		if lowB != nil {
+			loIdx = sort.Search(n, func(i int) bool { return bytes.Compare(st.Histogram[i], lowB) >= 0 })
+		}
+		hiIdx := n
+		if highB != nil {
+			hiIdx = sort.Search(n, func(i int) bool { return bytes.Compare(st.Histogram[i], highB) > 0 })
+		}
+		if hiIdx <= loIdx {
+			return 1
+		}
+		frac := float64(hiIdx-loIdx) / float64(n)
+		est := int(float64(st.DocCount) * frac)
+		if est < 1 {
+			est = 1
+		}
+		return est
+	}
+
+	// Fast bounded probe (max 5001 keys — never scans millions of rows just to pick a query plan!)
+	count := 0
+	_ = s.StreamByIndexEx(context.Background(), spec, nil, low, high, lowInc, highInc, false, nil, func(_ IndexScanRow) bool {
+		count++
+		return count < 5001
+	})
+	return count
+}
+
+// =========================================================================
+// TTL BACKGROUND SWEEP (BOUNDED BATCHES)
+// =========================================================================
+
+func (s *PebbleStore) sweepExpiredTTL(ctx context.Context, now time.Time) int {
+	specs := s.snapshotIndexes(false)
+	totalDeleted := 0
+	for _, spec := range specs {
+		if spec.TTLSeconds <= 0 {
+			continue
+		}
+		cutoff := now.Add(-time.Duration(spec.TTLSeconds) * time.Second)
+		const maxBatch = 1000
+		var expiredIDs []string
+		_ = s.StreamByIndexEx(ctx, spec, nil, nil, cutoff, false, true, false, nil, func(row IndexScanRow) bool {
+			expiredIDs = append(expiredIDs, row.DocID)
+			return len(expiredIDs) < maxBatch
+		})
+		if len(expiredIDs) > 0 {
+			if n, err := s.DeleteMany(expiredIDs); err == nil {
+				totalDeleted += n
+			}
+		}
+	}
+	return totalDeleted
+}

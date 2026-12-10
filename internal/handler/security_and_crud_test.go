@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -29,9 +28,10 @@ func setupHandlerTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	ResetAuthRateLimiter()
 	tmpDir := t.TempDir()
-	dbBase := filepath.Join(tmpDir, "luna.db")
-	if err := store.InitDiskEngine(dbBase, 4); err != nil {
-		t.Fatalf("InitDiskEngine failed: %v", err)
+	opts := store.DefaultEngineOptions(tmpDir)
+	opts.MinFreeDiskBytes = 0
+	if err := store.InitEngine(opts); err != nil {
+		t.Fatalf("InitEngine failed: %v", err)
 	}
 	cm := store.NewCollectionManager()
 	if err := cm.InitializeFromDisk(); err != nil {
@@ -71,7 +71,7 @@ func setupHandlerTestEnv(t *testing.T) *testEnv {
 	t.Cleanup(func() {
 		ResetAuthRateLimiter()
 		tm.StopGC()
-		_ = store.CloseDiskEngine()
+		_ = store.CloseEngine()
 	})
 
 	return &testEnv{cm: cm, tm: tm}

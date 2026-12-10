@@ -84,7 +84,7 @@ func resolveHistoryFilePath() string {
 // isSensitiveCommand identifica comandos cuyos argumentos incluyen contraseñas que jamás deben persistirse en el historial.
 func isSensitiveCommand(cmd string) bool {
 	switch cmd {
-	case "login", "user create", "update password":
+	case "login", "login token", "user create", "update password":
 		return true
 	default:
 		return false
@@ -178,7 +178,7 @@ func (c *cli) mainLoop() error {
 			continue
 		}
 
-		if !c.isAuthenticated && cmd != "login" && cmd != "help" && cmd != "clear" && cmd != "exit" {
+		if !c.isAuthenticated && cmd != "login" && cmd != "login token" && cmd != "hello" && cmd != "help" && cmd != "clear" && cmd != "exit" {
 			fmt.Println(colorErr("Error: You must log in first. Use: login <username> [<password>]"))
 			continue
 		}

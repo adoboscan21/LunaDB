@@ -40,7 +40,7 @@ func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 
 	if err := h.TransactionManager.Commit(txID); err != nil {
 		slog.Error("Transaction failed to commit and was rolled back", "txID", txID, "error", err, "user", h.AuthenticatedUser)
-		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Transaction failed and was rolled back: %v", err), nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Transaction failed and was rolled back: %v", err), err)
 		return
 	}
 

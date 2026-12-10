@@ -2,7 +2,6 @@ package main
 
 import (
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -17,12 +16,13 @@ import (
 
 func TestBootstrapUsersAndGracefulShutdownWithTimeouts(t *testing.T) {
 	tmpDir := t.TempDir()
-	dbBase := filepath.Join(tmpDir, "luna.db")
-	if err := store.InitDiskEngine(dbBase, 2); err != nil {
-		t.Fatalf("InitDiskEngine failed: %v", err)
+	opts := store.DefaultEngineOptions(tmpDir)
+	opts.MinFreeDiskBytes = 0
+	if err := store.InitEngine(opts); err != nil {
+		t.Fatalf("InitEngine failed: %v", err)
 	}
 	defer func() {
-		_ = store.CloseDiskEngine()
+		_ = store.CloseEngine()
 	}()
 
 	cm := store.NewCollectionManager()

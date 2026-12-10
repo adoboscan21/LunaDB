@@ -1,22 +1,67 @@
 services:
-  server:
+  lunadb:
     build:
       context: .
       dockerfile: Dockerfile
+      target: server
     # Starts entrypoint briefly as root solely to chown auto-created Linux bind-mounts to 1000:1000,
     # then immediately drops privileges to non-root `lunadb:lunadb` (1000:1000) via `exec su-exec` (PID 1).
     # Switch to `user: "1000:1000"` if your host directories are pre-owned by UID/GID 1000 or named volumes.
     user: "0:0"
     ports:
       - "5876:5876"
+      # Optional: expose internal Prometheus metrics (LUNADB_METRICS_ADDR=":9100")
+      # - "9100:9100"
     volumes:
       - ./certificates:/data/certificates
       - ./data:/data/data
       - ./backups:/data/backups
+      - ./wal_archive:/data/wal_archive
       - ./logs:/data/logs
       - ./json:/data/json
     env_file:
-      - ./.env
+      - path: ./.env
+        required: false
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5876"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    networks:
+      - lunadb-net
     stop_signal: SIGTERM
     stop_grace_period: 15s
     restart: unless-stopped
+
+  lunadb-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    depends_on:
+      lunadb:
+        condition: service_healthy
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./certificates:/app/certificates:ro
+    environment:
+      LUNADB_API_LISTEN_ADDR: ":8443"
+      LUNADB_API_TLS_CERT: "/app/certificates/server.crt"
+      LUNADB_API_TLS_KEY: "/app/certificates/server.key"
+      LUNADB_API_UPSTREAM_HOST: "lunadb"
+      LUNADB_API_UPSTREAM_PORT: "5876"
+      LUNADB_API_UPSTREAM_CA: "/app/certificates/server.crt"
+      LUNADB_API_POOL_SIZE: "32"
+      LUNADB_API_REQUEST_TIMEOUT: "30s"
+      LUNADB_API_LOG_LEVEL: "info"
+    networks:
+      - lunadb-net
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+networks:
+  lunadb-net:
+    driver: bridge

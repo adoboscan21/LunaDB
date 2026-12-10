@@ -52,9 +52,9 @@ const (
 	CmdRollback
 )
 
-// IsValidCommandType verifica si el byte de comando corresponde a una operación definida del protocolo.
+// IsValidCommandType verifies whether the command byte corresponds to a defined v1 or v2 protocol opcode.
 func IsValidCommandType(cmd CommandType) bool {
-	return cmd >= CmdCollectionCreate && cmd <= CmdRollback
+	return cmd >= CmdCollectionCreate && cmd <= CmdReplStream
 }
 
 // ResponseStatus defines the status of a server response.

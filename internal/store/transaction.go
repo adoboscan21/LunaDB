@@ -1,45 +1,19 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"go.etcd.io/bbolt"
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/globalconst"
+	"lunadb/internal/storage"
 )
-
-// errSimulated2PCCrash permite a los tests de recuperación simular un corte eléctrico abrupto (kill -9)
-// sin ejecutar limpieza en memoria, dejando el estado persistido en el WAL/shards para probar recover2PCUnlocked.
-var errSimulated2PCCrash = errors.New("simulated 2PC power failure")
-
-// test2PCFaultHook es un hook interno de pruebas para inyectar fallos deterministas en fases del 2PC.
-var (
-	test2PCFaultMu   sync.RWMutex
-	test2PCFaultHook func(stage string, shardID int) error
-)
-
-func set2PCFaultHook(fn func(stage string, shardID int) error) {
-	test2PCFaultMu.Lock()
-	test2PCFaultHook = fn
-	test2PCFaultMu.Unlock()
-}
-
-func run2PCFaultHook(stage string, shardID int) error {
-	test2PCFaultMu.RLock()
-	fn := test2PCFaultHook
-	test2PCFaultMu.RUnlock()
-	if fn != nil {
-		return fn(stage, shardID)
-	}
-	return nil
-}
 
 type TransactionState int
 
@@ -57,6 +31,7 @@ const (
 	OpTypeDelete
 )
 
+// WriteOperation represents a buffered mutation queued inside an active transaction.
 type WriteOperation struct {
 	Collection string
 	Key        string
@@ -64,14 +39,36 @@ type WriteOperation struct {
 	OpType     TransactionOpType
 }
 
-type Transaction struct {
-	ID        string
-	State     TransactionState
-	WriteSet  []WriteOperation
-	startTime time.Time
-	mu        sync.RWMutex
+// TxOptions configures extended transaction behavior (Protocol v2 CmdBeginEx).
+type TxOptions struct {
+	ReadOnly        bool          `bson:"read_only,omitempty" json:"read_only,omitempty"`
+	TimeoutMs       int64         `bson:"timeout_ms,omitempty" json:"timeout_ms,omitempty"`
+	MaxWriteSetSize int           `bson:"-" json:"-"`
 }
 
+// Transaction holds a true MVCC Snapshot Isolation context pinned to a Pebble Snapshot + startSeq watermark.
+type Transaction struct {
+	ID              string
+	State           TransactionState
+	ReadOnly        bool
+	StartSeq        uint64
+	Snap            storage.Snapshot
+	WriteSet        []WriteOperation
+	WriteSetBytes   int
+	MaxWriteSetSize int
+	StartTime       time.Time
+	Deadline        time.Time
+	mu              sync.RWMutex
+}
+
+func (tx *Transaction) closeSnapshotLocked() {
+	if tx.Snap != nil {
+		_ = tx.Snap.Close()
+		tx.Snap = nil
+	}
+}
+
+// TransactionManager coordinates MVCC Snapshot Isolation transactions, conflict detection, and GC.
 type TransactionManager struct {
 	transactions map[string]*Transaction
 	mu           sync.RWMutex
@@ -81,7 +78,7 @@ type TransactionManager struct {
 	wg           sync.WaitGroup
 }
 
-// NewTransactionManager inicializa el gestor de transacciones coordinado con el motor 2PC.
+// NewTransactionManager initializes the v2 MVCC Snapshot Isolation transaction manager.
 func NewTransactionManager(cm *CollectionManager) *TransactionManager {
 	tm := &TransactionManager{
 		transactions: make(map[string]*Transaction),
@@ -92,13 +89,18 @@ func NewTransactionManager(cm *CollectionManager) *TransactionManager {
 	return tm
 }
 
-// StartGC inicia el recolector de basura para transacciones abandonadas o huérfanas.
+// StartGC starts the background cleaner for abandoned/expired transactions and MVCC commitLog pruning.
 func (tm *TransactionManager) StartGC(timeout, interval time.Duration) {
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
 	tm.wg.Add(1)
 	go tm.runGC(timeout, interval)
 }
 
-// StopGC detiene de forma idempotente el recolector de transacciones.
 func (tm *TransactionManager) StopGC() {
 	tm.gcStopOnce.Do(func() {
 		close(tm.gcQuitChan)
@@ -106,7 +108,7 @@ func (tm *TransactionManager) StopGC() {
 	tm.wg.Wait()
 }
 
-func (tm *TransactionManager) runGC(timeout, interval time.Duration) {
+func (tm *TransactionManager) runGC(defaultTimeout, interval time.Duration) {
 	defer tm.wg.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -114,19 +116,46 @@ func (tm *TransactionManager) runGC(timeout, interval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			var txIDsToRollback []string
+			now := time.Now()
+			var toAbort []string
+			var minStartSeq uint64 = ^uint64(0)
+			hasActive := false
+			var oldestTxID string
+			var oldestStart time.Time
+
 			tm.mu.RLock()
 			for txID, tx := range tm.transactions {
 				tx.mu.RLock()
-				if tx.State == StateActive && time.Since(tx.startTime) > timeout {
-					txIDsToRollback = append(txIDsToRollback, txID)
+				if tx.State == StateActive {
+					expired := (!tx.Deadline.IsZero() && now.After(tx.Deadline)) || now.Sub(tx.StartTime) > defaultTimeout
+					if expired {
+						toAbort = append(toAbort, txID)
+					} else {
+						hasActive = true
+						if tx.StartSeq < minStartSeq {
+							minStartSeq = tx.StartSeq
+						}
+						if oldestTxID == "" || tx.StartTime.Before(oldestStart) {
+							oldestTxID = txID
+							oldestStart = tx.StartTime
+						}
+					}
 				}
 				tx.mu.RUnlock()
 			}
 			tm.mu.RUnlock()
-			for _, txID := range txIDsToRollback {
-				slog.Warn("Rolling back abandoned transaction", "txID", txID)
+
+			for _, txID := range toAbort {
+				slog.Warn("Rolling back expired/abandoned transaction", "txID", txID)
 				_ = tm.Rollback(txID)
+			}
+
+			if eng := GetEngine(); eng != nil {
+				eng.PruneCommitLog(minStartSeq, hasActive)
+				if eng.CommitLogSize() > maxCommitLogEntries && oldestTxID != "" {
+					slog.Warn("Aborting oldest transaction to enforce commitLog RAM cap", "txID", oldestTxID)
+					_ = tm.Rollback(oldestTxID)
+				}
 			}
 		case <-tm.gcQuitChan:
 			return
@@ -134,39 +163,104 @@ func (tm *TransactionManager) runGC(timeout, interval time.Duration) {
 	}
 }
 
-// AbortAllActive cancela todas las transacciones en memoria (utilizado durante una restauración global).
+// AbortAllActive rolls back all active transactions and closes every open Pebble Snapshot cleanly.
 func (tm *TransactionManager) AbortAllActive() {
+	tm.abortAllActiveWithEngine(GetEngine())
+}
+
+func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) {
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
+	txList := make([]*Transaction, 0, len(tm.transactions))
 	for txID, tx := range tm.transactions {
-		tx.mu.Lock()
-		tx.State = StateAborted
-		tx.mu.Unlock()
+		txList = append(txList, tx)
 		delete(tm.transactions, txID)
+	}
+	tm.mu.Unlock()
+
+	for _, tx := range txList {
+		tx.mu.Lock()
+		if tx.State == StateActive {
+			tx.State = StateAborted
+			tx.closeSnapshotLocked()
+			if eng != nil {
+				eng.activeTxCount.Add(-1)
+			}
+		}
+		tx.mu.Unlock()
+	}
+	if eng != nil {
+		eng.PruneCommitLog(0, false)
 	}
 }
 
-// Begin inicia una nueva transacción activa.
+// ActiveCount returns the number of currently active MVCC transactions.
+func (tm *TransactionManager) ActiveCount() int {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return len(tm.transactions)
+}
+
+// Begin starts a standard read-write Snapshot Isolation transaction.
 func (tm *TransactionManager) Begin() (string, error) {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
+	return tm.BeginEx(TxOptions{})
+}
+
+// BeginEx starts an MVCC Snapshot Isolation transaction with optional ReadOnly and TimeoutMs settings.
+func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
+	eng := GetEngine()
+	if eng == nil {
+		return "", ErrEngineClosed
+	}
+	if !opts.ReadOnly && eng.IsReplica() {
+		return "", ErrReadOnlyReplica
+	}
+	if !opts.ReadOnly {
+		if err := eng.CheckWritable(); err != nil {
+			return "", err
+		}
+	}
+
+	snap, startSeq, err := eng.CaptureSnapshotAndStartSeq(context.Background())
+	if err != nil {
+		return "", err
+	}
+
+	maxBytes := opts.MaxWriteSetSize
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxTxWriteSetBytes
+	}
+	now := time.Now()
+	var deadline time.Time
+	if opts.TimeoutMs > 0 {
+		deadline = now.Add(time.Duration(opts.TimeoutMs) * time.Millisecond)
+	}
 
 	txID := uuid.New().String()
-	tm.transactions[txID] = &Transaction{
-		ID:        txID,
-		State:     StateActive,
-		WriteSet:  make([]WriteOperation, 0),
-		startTime: time.Now(),
+	tx := &Transaction{
+		ID:              txID,
+		State:           StateActive,
+		ReadOnly:        opts.ReadOnly,
+		StartSeq:        startSeq,
+		Snap:            snap,
+		WriteSet:        make([]WriteOperation, 0, 8),
+		MaxWriteSetSize: maxBytes,
+		StartTime:       now,
+		Deadline:        deadline,
 	}
+
+	tm.mu.Lock()
+	tm.transactions[txID] = tx
+	tm.mu.Unlock()
+	eng.activeTxCount.Add(1)
 	return txID, nil
 }
 
-// RecordWrite encola una operación de escritura validada en la transacción actual.
+// RecordWrite buffers a write operation inside the transaction, enforcing read_only and maxTxWriteSetBytes.
 func (tm *TransactionManager) RecordWrite(txID string, op WriteOperation) error {
 	if op.Collection == "" {
 		return ErrInvalidCollection
 	}
-	if op.Key == "" || len(op.Key) > MaxBboltKeySize {
+	if op.Key == "" || len(op.Key) > MaxKeySize {
 		return ErrInvalidKey
 	}
 	if op.OpType != OpTypeDelete {
@@ -191,17 +285,28 @@ func (tm *TransactionManager) RecordWrite(txID string, op WriteOperation) error 
 	if tx.State != StateActive {
 		return fmt.Errorf("transaction %s is not active", txID)
 	}
+	if tx.ReadOnly {
+		return ErrReadOnlyTx
+	}
+	if !tx.Deadline.IsZero() && time.Now().After(tx.Deadline) {
+		return ErrTimeout
+	}
+
+	opSize := len(op.Collection) + len(op.Key) + len(op.Value) + 64
+	if tx.WriteSetBytes+opSize > tx.MaxWriteSetSize {
+		return fmt.Errorf("%w: transaction write buffer exceeds %d bytes", ErrResourceExhausted, tx.MaxWriteSetSize)
+	}
 
 	valCopy := make([]byte, len(op.Value))
 	copy(valCopy, op.Value)
 	op.Value = valCopy
-
 	tx.WriteSet = append(tx.WriteSet, op)
+	tx.WriteSetBytes += opSize
 	return nil
 }
 
-// GetEffectiveValue devuelve el valor visible dentro de la transacción aplicando Read-Your-Own-Writes
-// sobre el WriteSet pendiente antes de consultar el disco.
+// GetEffectiveValue reads from the transaction's uncommitted WriteSet (RYW) first, then from its
+// immutable Pebble Snapshot (true repeatable-read MVCC Snapshot Isolation!).
 func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([]byte, bool, error) {
 	tm.mu.RLock()
 	tx, exists := tm.transactions[txID]
@@ -215,11 +320,14 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 		tx.mu.RUnlock()
 		return nil, false, fmt.Errorf("transaction %s is not active", txID)
 	}
+	if !tx.Deadline.IsZero() && time.Now().After(tx.Deadline) {
+		tx.mu.RUnlock()
+		return nil, false, ErrTimeout
+	}
 
 	var touched bool
 	var currentVal []byte
 	var currentExists bool
-
 	for _, op := range tx.WriteSet {
 		if op.Collection == collection && op.Key == key {
 			touched = true
@@ -234,18 +342,17 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 			}
 		}
 	}
+	snap := tx.Snap
 	tx.mu.RUnlock()
 
 	if touched {
 		return currentVal, currentExists, nil
 	}
-
-	if !tm.cm.CollectionExists(collection) {
+	ps, ok := tm.cm.GetPebbleStore(collection)
+	if !ok || ps == nil {
 		return nil, false, nil
 	}
-	colStore := tm.cm.GetCollection(collection)
-	val, found := colStore.Get(key)
-	return val, found, nil
+	return ps.GetWithSnapshot(snap, key)
 }
 
 type colKey struct {
@@ -253,57 +360,190 @@ type colKey struct {
 	key string
 }
 
-var errTxNoOp = errors.New("transaction produced no physical mutations")
-
 type txKeyOpsGroup struct {
 	target colKey
+	store  *PebbleStore
+	docKey []byte
 	ops    []WriteOperation
 }
 
-// buildShardMutationsTx valida el estado vivo en dbTx, pliega el WriteSet con read-your-own-writes
-// y genera el conjunto determinista de mutaciones de datos e índices para una partición.
-func buildShardMutationsTx(
-	dbTx *bbolt.Tx,
-	shardGroups []*txKeyOpsGroup,
-	colIndexSnapshots map[string]map[string]string,
-	now time.Time,
-) ([]ShardMutation, error) {
-	shardMutations := make([]ShardMutation, 0, len(shardGroups)*2)
+// Commit validates write-write conflicts (MVCC SI), schema, and UNIQUE constraints, and applies all
+// multi-collection mutations in ONE atomic durable Pebble batch (1 single fsync, 0 2PC overhead!).
+func (tm *TransactionManager) Commit(txID string) error {
+	eng := GetEngine()
+	if eng == nil {
+		_ = tm.Rollback(txID)
+		return ErrEngineClosed
+	}
 
-	for _, grp := range shardGroups {
-		colBytes := []byte(grp.target.col)
-		keyBytes := []byte(grp.target.key)
+	tm.mu.Lock()
+	tx, exists := tm.transactions[txID]
+	if !exists {
+		tm.mu.Unlock()
+		return fmt.Errorf("transaction %s not found", txID)
+	}
+	delete(tm.transactions, txID)
+	tm.mu.Unlock()
 
-		var oldRec ItemRecord
-		var originallyExisted bool
-		if b := dbTx.Bucket(colBytes); b != nil {
-			if existingBytes := b.Get(keyBytes); existingBytes != nil {
-				if err := UnmarshalRecord(existingBytes, &oldRec); err != nil {
-					return nil, fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, err)
-				}
-				originallyExisted = true
+	tx.mu.Lock()
+	if tx.State != StateActive {
+		tx.mu.Unlock()
+		return errors.New("cannot commit, transaction state is not active")
+	}
+	if !tx.Deadline.IsZero() && time.Now().After(tx.Deadline) {
+		tx.State = StateAborted
+		tx.closeSnapshotLocked()
+		tx.mu.Unlock()
+		eng.activeTxCount.Add(-1)
+		return ErrTimeout
+	}
+	writeSet := make([]WriteOperation, len(tx.WriteSet))
+	copy(writeSet, tx.WriteSet)
+	startSeq := tx.StartSeq
+	readOnly := tx.ReadOnly
+	tx.State = StateCommitted
+	// Keep snap open until after commit/abort is done, then guarantee close.
+	defer func() {
+		tx.mu.Lock()
+		tx.closeSnapshotLocked()
+		tx.mu.Unlock()
+		eng.activeTxCount.Add(-1)
+	}()
+	tx.mu.Unlock()
+
+	// Empty or read-only transaction commits cleanly in memory (0 disk I/O).
+	if readOnly || len(writeSet) == 0 {
+		return nil
+	}
+	if err := eng.CheckWritable(); err != nil {
+		return err
+	}
+
+	// Ensure target collections exist and group operations chronologically per (collection, key).
+	groupLookup := make(map[colKey]*txKeyOpsGroup, len(writeSet))
+	groups := make([]*txKeyOpsGroup, 0, len(writeSet))
+	colSpecs := make(map[string][]IndexSpec)
+	colSchemas := make(map[string]*CollectionSchema)
+
+	for _, op := range writeSet {
+		if op.Collection == "" {
+			return ErrInvalidCollection
+		}
+		if op.Key == "" || len(op.Key) > MaxKeySize {
+			return ErrInvalidKey
+		}
+		ps, ok := tm.cm.GetPebbleStore(op.Collection)
+		if !ok {
+			if _, cErr := tm.cm.CreateCollection(op.Collection); cErr != nil {
+				return cErr
+			}
+			ps, ok = tm.cm.GetPebbleStore(op.Collection)
+			if !ok {
+				return fmt.Errorf("%w: collection '%s' missing", ErrInvalidCollection, op.Collection)
+			}
+		}
+		if _, cached := colSpecs[op.Collection]; !cached {
+			colSpecs[op.Collection] = ps.snapshotIndexes(true)
+			colSchemas[op.Collection] = ps.currentSchema()
+		}
+		ck := colKey{col: op.Collection, key: op.Key}
+		grp, seen := groupLookup[ck]
+		if !seen {
+			grp = &txKeyOpsGroup{
+				target: ck,
+				store:  ps,
+				docKey: storage.EncodeDocKey(ps.colID, op.Key),
+			}
+			groupLookup[ck] = grp
+			groups = append(groups, grp)
+		}
+		grp.ops = append(grp.ops, op)
+	}
+
+	// Collect all document keys + candidate UNIQUE keys for deadlock-free sorted striped lock acquisition.
+	lockKeys := make([][]byte, 0, len(groups)*2)
+	for _, grp := range groups {
+		lockKeys = append(lockKeys, grp.docKey)
+		specs := colSpecs[grp.target.col]
+		for _, op := range grp.ops {
+			if op.OpType != OpTypeDelete && len(op.Value) > 0 {
+				lockKeys = append(lockKeys, collectCandidateUniqueKeys(grp.store.colID, grp.target.key, op.Value, specs)...)
+			}
+		}
+	}
+
+	unlock := eng.LockKeys(lockKeys)
+	defer unlock()
+
+	ctx := context.Background()
+	engStorage, err := eng.Storage()
+	if err != nil {
+		return err
+	}
+
+	// 1. Strict MVCC Write-Write Conflict Detection (double-check: commitLog AND live RecordEnvelope.CommitSeq!)
+	for _, grp := range groups {
+		dkStr := string(grp.docKey)
+		if lastSeq := eng.LastCommitSeqFor(dkStr); lastSeq > startSeq {
+			return fmt.Errorf("%w: key '%s' in '%s' modified concurrently", ErrMVCCConflict, grp.target.key, grp.target.col)
+		}
+		if liveEnv, found, gErr := engStorage.Get(ctx, grp.docKey); gErr != nil {
+			return gErr
+		} else if found {
+			liveSeq, seqErr := storage.DecodeRecordCommitSeq(liveEnv)
+			if seqErr != nil {
+				return seqErr
+			}
+			if liveSeq > startSeq {
+				return fmt.Errorf("%w: key '%s' in '%s' modified concurrently (seq %d > %d)", ErrMVCCConflict, grp.target.key, grp.target.col, liveSeq, startSeq)
+			}
+		}
+	}
+
+	// 2. Fold RYW WriteSet against live state, validate Schema + UNIQUE, build single atomic TrackedBatch!
+	tb, err := eng.NewTrackedBatch(true)
+	if err != nil {
+		return err
+	}
+	defer tb.Close()
+
+	now := time.Now().UTC()
+	nowNano := now.UnixNano()
+	commitSeq := eng.BeginInFlightCommit()
+	defer func() { eng.EndInFlightCommit(commitSeq) }()
+
+	writtenDocKeys := make([]string, 0, len(groups))
+	docCountDeltas := make(map[*PebbleStore]int64)
+
+	for _, grp := range groups {
+		existingEnv, originallyExisted, gErr := tb.Get(grp.docKey)
+		if gErr != nil {
+			return gErr
+		}
+		var oldPayload []byte
+		var oldCreatedNano int64
+		if originallyExisted {
+			var decErr error
+			oldPayload, oldCreatedNano, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
+			if decErr != nil {
+				return fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, decErr)
 			}
 		}
 
 		currExists := originallyExisted
-		var currVal []byte
-		if originallyExisted {
-			currVal = oldRec.Value
-		}
+		currVal := oldPayload
 		var currDoc bson.M
 		docDirty := false
 
-		// Simular secuencia cronológica de operaciones sobre esta clave (Read-Your-Own-Writes)
-		// manteniendo currDoc en memoria para evitar marshals/unmarshals intermedios redundantes.
 		for _, op := range grp.ops {
 			switch op.OpType {
 			case OpTypeSet:
 				if currExists {
-					return nil, fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
+					return fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
 				}
 				var data bson.M
 				if err := bson.Unmarshal(op.Value, &data); err != nil || data == nil {
-					return nil, fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+					return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
 				}
 				data[globalconst.ID] = op.Key
 				data[globalconst.CREATED_AT] = now
@@ -315,32 +555,32 @@ func buildShardMutationsTx(
 
 			case OpTypeUpdate:
 				if !currExists {
-					return nil, fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+					return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
 				}
 				var patchDoc bson.M
 				if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
-					return nil, fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+					return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
 				}
 				if currDoc == nil {
 					if len(currVal) > 0 {
 						if err := bson.Unmarshal(currVal, &currDoc); err != nil || currDoc == nil {
-							return nil, fmt.Errorf("commit failed: corrupted current document '%s': %w", op.Key, err)
+							return fmt.Errorf("commit failed: corrupted document '%s': %w", op.Key, err)
 						}
 					} else {
 						currDoc = make(bson.M)
 					}
 				}
-				preservedCreated, hasPreservedCreated := currDoc[globalconst.CREATED_AT]
+				preservedCreated, hasPreserved := currDoc[globalconst.CREATED_AT]
 				for k, v := range patchDoc {
 					if k != globalconst.ID && k != globalconst.CREATED_AT {
 						currDoc[k] = v
 					}
 				}
 				currDoc[globalconst.ID] = op.Key
-				if hasPreservedCreated && preservedCreated != nil {
+				if hasPreserved && preservedCreated != nil {
 					currDoc[globalconst.CREATED_AT] = preservedCreated
-				} else if originallyExisted && !oldRec.CreatedAt.IsZero() {
-					currDoc[globalconst.CREATED_AT] = oldRec.CreatedAt
+				} else if originallyExisted && oldCreatedNano != 0 {
+					currDoc[globalconst.CREATED_AT] = time.Unix(0, oldCreatedNano).UTC()
 				} else {
 					currDoc[globalconst.CREATED_AT] = now
 				}
@@ -350,7 +590,7 @@ func buildShardMutationsTx(
 
 			case OpTypeDelete:
 				if !currExists {
-					return nil, fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+					return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
 				}
 				currDoc = nil
 				currVal = nil
@@ -360,538 +600,114 @@ func buildShardMutationsTx(
 		}
 
 		if currExists && docDirty {
-			encoded, err := bson.Marshal(currDoc)
-			if err != nil {
-				return nil, fmt.Errorf("commit failed: marshal error for key '%s': %w", grp.target.key, err)
+			encoded, mErr := bson.Marshal(currDoc)
+			if mErr != nil {
+				return fmt.Errorf("commit failed: marshal error for key '%s': %w", grp.target.key, mErr)
 			}
 			currVal = encoded
 		}
 
-		idxBuckets := colIndexSnapshots[grp.target.col]
+		if currExists {
+			if err := ValidateDocumentSchema(grp.target.col, currVal, colSchemas[grp.target.col]); err != nil {
+				return err
+			}
+		}
 
+		specs := colSpecs[grp.target.col]
 		switch {
 		case !originallyExisted && !currExists:
-			// Ejemplo: SET seguido de DELETE sobre una clave nueva -> efecto neto nulo.
-			continue
-
+			continue // Set then Delete on a new key -> net no-op
 		case !originallyExisted && currExists:
-			recBytes, err := MarshalRecord(ItemRecord{
-				Value:     currVal,
-				CreatedAt: now,
-				Version:   1,
-			})
-			if err != nil {
-				return nil, err
+			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, nil, false, currVal, true, specs)
+			if pErr != nil {
+				return pErr
 			}
-			_, idxPuts, err := computeIndexMutations(grp.target.key, nil, false, currVal, true, idxBuckets)
-			if err != nil {
-				return nil, err
+			if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+				return err
 			}
-			shardMutations = append(shardMutations, ShardMutation{
-				Bucket: colBytes,
-				Key:    keyBytes,
-				Value:  recBytes,
-			})
-			shardMutations = append(shardMutations, idxPuts...)
+			env := storage.EncodeRecordEnvelope(currVal, nowNano, commitSeq)
+			if err := tb.Set(grp.docKey, env); err != nil {
+				return err
+			}
+			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
+			docCountDeltas[grp.store]++
 
 		case originallyExisted && currExists:
-			preservedRecCreated := oldRec.CreatedAt
-			if preservedRecCreated.IsZero() {
-				preservedRecCreated = now
+			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, currVal, true, specs)
+			if pErr != nil {
+				return pErr
 			}
-			recBytes, err := MarshalRecord(ItemRecord{
-				Value:     currVal,
-				CreatedAt: preservedRecCreated,
-				Version:   oldRec.Version + 1,
-			})
-			if err != nil {
-				return nil, err
+			if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+				return err
 			}
-			idxDels, idxPuts, err := computeIndexMutations(grp.target.key, oldRec.Value, true, currVal, true, idxBuckets)
-			if err != nil {
-				return nil, err
+			cNano := oldCreatedNano
+			if cNano == 0 {
+				cNano = nowNano
 			}
-			shardMutations = append(shardMutations, ShardMutation{
-				Bucket: colBytes,
-				Key:    keyBytes,
-				Value:  recBytes,
-			})
-			shardMutations = append(shardMutations, idxDels...)
-			shardMutations = append(shardMutations, idxPuts...)
+			env := storage.EncodeRecordEnvelope(currVal, cNano, commitSeq)
+			if err := tb.Set(grp.docKey, env); err != nil {
+				return err
+			}
+			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
 
 		case originallyExisted && !currExists:
-			idxDels, _, err := computeIndexMutations(grp.target.key, oldRec.Value, true, nil, false, idxBuckets)
-			if err != nil {
-				return nil, err
+			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, nil, false, specs)
+			if pErr != nil {
+				return pErr
 			}
-			shardMutations = append(shardMutations, ShardMutation{
-				Bucket:   colBytes,
-				Key:      keyBytes,
-				IsDelete: true,
-			})
-			shardMutations = append(shardMutations, idxDels...)
+			for _, delK := range plan.Deletes {
+				if err := tb.Delete(delK); err != nil {
+					return err
+				}
+			}
+			if err := tb.Delete(grp.docKey); err != nil {
+				return err
+			}
+			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
+			docCountDeltas[grp.store]--
 		}
 	}
 
-	return shardMutations, nil
-}
+	if tb.Count() == 0 {
+		return nil
+	}
 
-// applyShardMutationsTx aplica directamente un lote de mutaciones dentro de una bbolt.Tx abierta.
-func applyShardMutationsTx(dbTx *bbolt.Tx, mutations []ShardMutation) error {
-	for _, m := range mutations {
-		if m.IsDelete {
-			if b := dbTx.Bucket(m.Bucket); b != nil {
-				if err := b.Delete(m.Key); err != nil {
-					return fmt.Errorf("failed to delete key in bucket '%s': %w", m.Bucket, err)
-				}
-			}
-		} else {
-			b, err := dbTx.CreateBucketIfNotExists(m.Bucket)
-			if err != nil {
-				return fmt.Errorf("failed to ensure bucket '%s': %w", m.Bucket, err)
-			}
-			if err := b.Put(m.Key, m.Value); err != nil {
-				return fmt.Errorf("failed to put key in bucket '%s': %w", m.Bucket, err)
-			}
+	// 3. Single atomic durable Pebble commit (1 fsync across all collections and indexes!)
+	if err := tb.Commit(ctx); err != nil {
+		return err
+	}
+	eng.RecordCommitLog(writtenDocKeys, commitSeq)
+	for ps, delta := range docCountDeltas {
+		if delta != 0 {
+			ps.approxDocCount.Add(delta)
 		}
+		ps.mutCounter.Add(1)
 	}
 	return nil
 }
 
-// Commit aplica la transacción de forma atómica y duradera:
-//
-//	0. Pre-crea colecciones nuevas (si aún no existen) fuera de engineMu.RLock() sin alterar tx.State.
-//	1. Adquiere engineMu.RLock() ANTES de verificar tx.State == StateActive, pasar a StateCommitted,
-//	   validar colecciones y capturar colIndexSnapshots (elimina TOCTOU con DDL/UnifiedRestore).
-//	   Si 0 shards tienen mutaciones (TX vacía / solo lectura), confirma en memoria sin I/O.
-//	2. Adquiere ShardLocks en orden estrictamente ascendente (0..N-1).
-//	2b. Fast-Path 1PC (1 único shard): ejecuta validación RYW + escritura de documentos e índices en una
-//	   única transacción bbolt.Update atómica y duradera sobre ese shard (1 fsync, sin WAL coordinador).
-//	3. Fase 1 (PREPARE, 2+ shards): Valida cada clave (soportando read-your-own-writes), calcula el plan físico exacto
-//	   (documento + diff de índices + Version++ + CreatedAt preservado) y persiste en _2pc_prepared y GlobalWALDB (LSN).
-//	4. Punto de Commit Atómico: Transición PREPARED -> COMMITTED con fsync en GlobalWALDB bajo clave LSN monotónica.
-//	5. Fase 2 (APPLY): Aplica los planes con reintentos breves manteniendo ShardLocks; ante fallo persistente o error al
-//	   marcar DONE, activa write fence para impedir divergencia de escrituras posteriores frente al WAL.
-func (tm *TransactionManager) Commit(txID string) error {
-	// 0. Inspeccionar sin mutar estado qué colecciones podrían no existir aún para crearlas antes de engineMu.RLock()
-	//    (evita auto-deadlock RLock->Lock en GetCollection para colecciones nuevas).
-	tm.mu.RLock()
-	txPreview, exists := tm.transactions[txID]
-	if !exists {
-		tm.mu.RUnlock()
-		return fmt.Errorf("transaction %s not found", txID)
-	}
-	txPreview.mu.RLock()
-	if txPreview.State != StateActive {
-		txPreview.mu.RUnlock()
-		tm.mu.RUnlock()
-		return errors.New("cannot commit, transaction state is not active")
-	}
-	previewCols := make(map[string]struct{})
-	for _, op := range txPreview.WriteSet {
-		if op.Collection == "" {
-			txPreview.mu.RUnlock()
-			tm.mu.RUnlock()
-			_ = tm.Rollback(txID)
-			return ErrInvalidCollection
-		}
-		if op.Key == "" || len(op.Key) > MaxBboltKeySize {
-			txPreview.mu.RUnlock()
-			tm.mu.RUnlock()
-			_ = tm.Rollback(txID)
-			return ErrInvalidKey
-		}
-		previewCols[op.Collection] = struct{}{}
-	}
-	txPreview.mu.RUnlock()
-	tm.mu.RUnlock()
-
-	for colName := range previewCols {
-		tm.cm.mu.RLock()
-		_, cached := tm.cm.collections[colName]
-		tm.cm.mu.RUnlock()
-		if !cached {
-			_ = tm.cm.GetCollection(colName)
-		}
-	}
-
-	if hookErr := run2PCFaultHook("before_commit_rlock", -1); hookErr != nil {
-		return hookErr
-	}
-
-	// 1. Adquirir engineMu.RLock() ANTES de verificar/transicionar tx.State y capturar colIndexSnapshots (jerarquía:
-	//    engineMu -> tm.mu / cm.mu -> tx.mu / im.mu -> ShardLocks -> walMu -> bbolt.Tx).
-	engineMu.RLock()
-	defer engineMu.RUnlock()
-
-	if !engineOpen {
-		_ = tm.Rollback(txID)
-		return ErrEngineClosed
-	}
-	if writeFenced.Load() {
-		_ = tm.Rollback(txID)
-		return ErrWriteFenced
-	}
-
-	tm.mu.RLock()
-	tx, exists := tm.transactions[txID]
-	if !exists {
-		tm.mu.RUnlock()
-		return fmt.Errorf("transaction %s not found", txID)
-	}
-	tx.mu.Lock()
-	if tx.State != StateActive {
-		tx.mu.Unlock()
-		tm.mu.RUnlock()
-		return errors.New("cannot commit, transaction state is not active")
-	}
-	writeSetToProcess := make([]WriteOperation, len(tx.WriteSet))
-	copy(writeSetToProcess, tx.WriteSet)
-	tx.State = StateCommitted
-	tx.mu.Unlock()
-	tm.mu.RUnlock()
-
-	if len(writeSetToProcess) == 0 {
-		tm.mu.Lock()
-		delete(tm.transactions, txID)
-		tm.mu.Unlock()
-		return nil
-	}
-
-	uniqueCols := make(map[string]struct{})
-	for _, op := range writeSetToProcess {
-		if op.Collection == "" {
-			_ = tm.Rollback(txID)
-			return ErrInvalidCollection
-		}
-		if op.Key == "" || len(op.Key) > MaxBboltKeySize {
-			_ = tm.Rollback(txID)
-			return ErrInvalidKey
-		}
-		uniqueCols[op.Collection] = struct{}{}
-	}
-
-	// Validar que todas las colecciones siguen existiendo y capturar snapshots frescos de índices bajo engineMu.RLock().
-	colIndexSnapshots := make(map[string]map[string]string, len(uniqueCols))
-	tm.cm.mu.RLock()
-	for colName := range uniqueCols {
-		colStore, found := tm.cm.collections[colName]
-		if !found || colStore == nil {
-			tm.cm.mu.RUnlock()
-			_ = tm.Rollback(txID)
-			return fmt.Errorf("%w: collection '%s' no longer exists", ErrInvalidCollection, colName)
-		}
-		if ds, ok := colStore.(*DiskStore); ok {
-			colIndexSnapshots[colName] = ds.indexes.Snapshot()
-		}
-	}
-	tm.cm.mu.RUnlock()
-
-	// Agrupar operaciones cronológicamente por (colección, llave) y partición.
-	groupsByShard := make(map[int][]*txKeyOpsGroup)
-	groupLookup := make(map[colKey]*txKeyOpsGroup)
-	var touchedShards []int
-
-	for _, op := range writeSetToProcess {
-		shardID := GetShardID(op.Key, TotalShards)
-		ck := colKey{col: op.Collection, key: op.Key}
-		grp, seen := groupLookup[ck]
-		if !seen {
-			if _, shardSeen := groupsByShard[shardID]; !shardSeen {
-				touchedShards = append(touchedShards, shardID)
-			}
-			grp = &txKeyOpsGroup{target: ck}
-			groupLookup[ck] = grp
-			groupsByShard[shardID] = append(groupsByShard[shardID], grp)
-		}
-		grp.ops = append(grp.ops, op)
-	}
-
-	sort.Ints(touchedShards)
-
-	// 2. Adquirir ShardLocks en orden determinista ascendente (0..N-1) para impedir deadlocks e interferencias.
-	for _, sID := range touchedShards {
-		ShardLocks[sID].Lock()
-	}
-	defer func() {
-		for i := len(touchedShards) - 1; i >= 0; i-- {
-			ShardLocks[touchedShards[i]].Unlock()
-		}
-	}()
-
-	now := time.Now().UTC()
-
-	// 2b. FAST-PATH 1PC (1 único shard):
-	// La atomicidad y durabilidad ACID ya están garantizadas por el B+Tree Copy-on-Write y fsync
-	// del propio archivo bbolt del shard, omitiendo los fsyncs redundantes del WAL coordinador 2PC.
-	if len(touchedShards) == 1 {
-		sID := touchedShards[0]
-		shardGroups := groupsByShard[sID]
-
-		err := GlobalDBs[sID].Update(func(dbTx *bbolt.Tx) error {
-			shardMutations, err := buildShardMutationsTx(dbTx, shardGroups, colIndexSnapshots, now)
-			if err != nil {
-				return err
-			}
-			if len(shardMutations) == 0 {
-				return errTxNoOp
-			}
-			return applyShardMutationsTx(dbTx, shardMutations)
-		})
-		if err != nil && !errors.Is(err, errTxNoOp) {
-			_ = tm.Rollback(txID)
-			return err
-		}
-
-		tm.mu.Lock()
-		delete(tm.transactions, txID)
-		tm.mu.Unlock()
-
-		slog.Debug("Transaction committed atomically via 1PC single-shard fast-path", "txID", txID, "shard", sID)
-		return nil
-	}
-
-	preparedPlans := make([]ShardPreparedPlan, 0, len(touchedShards))
-	var preparedShardIDs []int
-	var lsn uint64
-	var lsnKey []byte
-
-	abortPrepared := func() {
-		for _, sID := range preparedShardIDs {
-			_ = GlobalDBs[sID].Update(func(dbTx *bbolt.Tx) error {
-				if prepB := dbTx.Bucket([]byte(Prepared2PCBucketName)); prepB != nil {
-					return prepB.Delete([]byte(txID))
-				}
-				return nil
-			})
-		}
-		if len(lsnKey) > 0 {
-			walMu.Lock()
-			if GlobalWALDB != nil {
-				_ = GlobalWALDB.Update(func(wTx *bbolt.Tx) error {
-					if wb := wTx.Bucket([]byte(TxWalBucketName)); wb != nil {
-						return wb.Delete(lsnKey)
-					}
-					return nil
-				})
-			}
-			walMu.Unlock()
-		}
-	}
-
-	// 3. FASE 1 (PREPARE, 2+ shards): Validar estado, plegar WriteSet con read-your-own-writes y persistir plan en _2pc_prepared.
-	for _, sID := range touchedShards {
-		if hookErr := run2PCFaultHook("before_shard_prepare", sID); hookErr != nil {
-			if !errors.Is(hookErr, errSimulated2PCCrash) {
-				abortPrepared()
-				_ = tm.Rollback(txID)
-			}
-			return hookErr
-		}
-
-		shardGroups := groupsByShard[sID]
-
-		prepErr := GlobalDBs[sID].Update(func(dbTx *bbolt.Tx) error {
-			shardMutations, err := buildShardMutationsTx(dbTx, shardGroups, colIndexSnapshots, now)
-			if err != nil {
-				return err
-			}
-
-			plan := ShardPreparedPlan{
-				ShardID:   sID,
-				Mutations: shardMutations,
-			}
-			planBytes, err := bson.Marshal(plan)
-			if err != nil {
-				return fmt.Errorf("failed to marshal 2PC prepare plan for shard %d: %w", sID, err)
-			}
-			prepB, err := dbTx.CreateBucketIfNotExists([]byte(Prepared2PCBucketName))
-			if err != nil {
-				return fmt.Errorf("failed to ensure _2pc_prepared bucket on shard %d: %w", sID, err)
-			}
-			if err := prepB.Put([]byte(txID), planBytes); err != nil {
-				return fmt.Errorf("failed to persist 2PC prepare record on shard %d: %w", sID, err)
-			}
-
-			preparedPlans = append(preparedPlans, plan)
-			return nil
-		})
-
-		if prepErr != nil {
-			abortPrepared()
-			_ = tm.Rollback(txID)
-			return prepErr
-		}
-		preparedShardIDs = append(preparedShardIDs, sID)
-	}
-
-	// Persistir estado PREPARED en el WAL coordinador bajo un LSN monotónico big-endian de 8 bytes.
-	walRec := WalRecord{
-		TxID:      txID,
-		State:     WalStatePrepared,
-		CreatedAt: now,
-		Plans:     preparedPlans,
-	}
-
-	writeWalState := func(state WalState) error {
-		walMu.Lock()
-		defer walMu.Unlock()
-
-		if lsn == 0 {
-			walNextLSN++
-			lsn = walNextLSN
-			lsnKey = encodeLSNKey(lsn)
-		}
-		walRec.LSN = lsn
-		walRec.State = state
-		rawWal, err := bson.Marshal(walRec)
-		if err != nil {
-			return fmt.Errorf("failed to marshal WAL record: %w", err)
-		}
-		return GlobalWALDB.Update(func(wTx *bbolt.Tx) error {
-			metaB, err := wTx.CreateBucketIfNotExists([]byte(TxWalMetaBucketName))
-			if err != nil {
-				return err
-			}
-			if err := metaB.Put([]byte(txWalLastLSNKey), lsnKey); err != nil {
-				return err
-			}
-			wb, err := wTx.CreateBucketIfNotExists([]byte(TxWalBucketName))
-			if err != nil {
-				return err
-			}
-			return wb.Put(lsnKey, rawWal)
-		})
-	}
-
-	if err := writeWalState(WalStatePrepared); err != nil {
-		abortPrepared()
-		_ = tm.Rollback(txID)
-		return fmt.Errorf("2PC WAL prepare failed: %w", err)
-	}
-
-	if hookErr := run2PCFaultHook("after_wal_prepared", -1); hookErr != nil {
-		if !errors.Is(hookErr, errSimulated2PCCrash) {
-			abortPrepared()
-			_ = tm.Rollback(txID)
-		}
-		return hookErr
-	}
-
-	// 4. PUNTO DE COMMIT ATÓMICO: Transición PREPARED -> COMMITTED con fsync en GlobalWALDB.
-	if err := writeWalState(WalStateCommitted); err != nil {
-		abortPrepared()
-		_ = tm.Rollback(txID)
-		return fmt.Errorf("2PC WAL commit failed: %w", err)
-	}
-
-	if hookErr := run2PCFaultHook("after_wal_committed", -1); hookErr != nil {
-		return hookErr
-	}
-
-	// 5. FASE 2 (APPLY): Aplicar planes preparados manteniendo ShardLocks con reintentos breves ante fallos transitorios.
-	const maxPhase2Retries = 3
-	retryBackoffs := [...]time.Duration{10 * time.Millisecond, 25 * time.Millisecond}
-
-	var applyErr error
-	for _, plan := range preparedPlans {
-		p := plan
-		var shardErr error
-		for attempt := 0; attempt < maxPhase2Retries; attempt++ {
-			if hookErr := run2PCFaultHook("before_shard_apply", p.ShardID); hookErr != nil {
-				shardErr = hookErr
-				if errors.Is(hookErr, errSimulated2PCCrash) {
-					break
-				}
-			} else {
-				shardErr = GlobalDBs[p.ShardID].Update(func(dbTx *bbolt.Tx) error {
-					return applyShardPreparedPlanTx(dbTx, txID, p)
-				})
-			}
-			if shardErr == nil {
-				break
-			}
-			if attempt < len(retryBackoffs) {
-				slog.Warn("2PC Phase-2 shard apply failed; retrying while holding ShardLocks",
-					"txID", txID, "lsn", lsn, "shard", p.ShardID, "attempt", attempt+1, "error", shardErr)
-				time.Sleep(retryBackoffs[attempt])
-			}
-		}
-		if shardErr != nil {
-			if errors.Is(shardErr, errSimulated2PCCrash) {
-				return shardErr
-			}
-			applyErr = fmt.Errorf("2PC apply failed persistently on shard %d (lsn=%d): %w", p.ShardID, lsn, shardErr)
-			break
-		}
-		if hookErr := run2PCFaultHook("after_shard_apply", p.ShardID); hookErr != nil {
-			if errors.Is(hookErr, errSimulated2PCCrash) {
-				return hookErr
-			}
-			applyErr = fmt.Errorf("2PC post-apply fault on shard %d (lsn=%d): %w", p.ShardID, lsn, hookErr)
-			break
-		}
-	}
-
-	if applyErr != nil {
-		// Nota crítica 2PC: La transacción ya está COMMITTED en GlobalWALDB.
-		// NO se hace Rollback; activamos write fence para impedir que nuevas escrituras diverjan del WAL antes de reiniciar.
-		setWriteFenced(true)
-		slog.Error("CRITICAL: 2PC Phase-2 failed persistently after WAL commit; activating write fence",
-			"txID", txID, "lsn", lsn, "error", applyErr)
-		return fmt.Errorf("%w: %v", ErrWriteFenced, applyErr)
-	}
-
-	// Transición COMMITTED -> DONE: eliminar registro activo del WAL verificando estrictamente el error.
-	var walDoneErr error
-	for attempt := 0; attempt < maxPhase2Retries; attempt++ {
-		if hookErr := run2PCFaultHook("wal_mark_done", -1); hookErr != nil {
-			walDoneErr = hookErr
-			if errors.Is(hookErr, errSimulated2PCCrash) {
-				return hookErr
-			}
-		} else {
-			walMu.Lock()
-			walDoneErr = GlobalWALDB.Update(func(wTx *bbolt.Tx) error {
-				if wb := wTx.Bucket([]byte(TxWalBucketName)); wb != nil {
-					return wb.Delete(lsnKey)
-				}
-				return nil
-			})
-			walMu.Unlock()
-		}
-		if walDoneErr == nil {
-			break
-		}
-		if attempt < len(retryBackoffs) {
-			time.Sleep(retryBackoffs[attempt])
-		}
-	}
-	if walDoneErr != nil {
-		setWriteFenced(true)
-		slog.Error("CRITICAL: Failed to finalize 2PC WAL entry DONE; activating write fence",
-			"txID", txID, "lsn", lsn, "error", walDoneErr)
-		return fmt.Errorf("%w: failed to mark WAL DONE for tx '%s' (lsn=%d): %v", ErrWriteFenced, txID, lsn, walDoneErr)
-	}
-
-	tm.mu.Lock()
-	delete(tm.transactions, txID)
-	tm.mu.Unlock()
-
-	slog.Info("Transaction committed atomically via 2PC WAL", "txID", txID, "lsn", lsn, "shards_touched", len(preparedPlans))
-	return nil
-}
-
-// Rollback cancela y limpia la transacción no confirmada de la memoria.
+// Rollback discards buffered writes and immediately releases the Pebble Snapshot.
 func (tm *TransactionManager) Rollback(txID string) error {
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
-	if tx, exists := tm.transactions[txID]; exists {
-		tx.mu.Lock()
-		tx.State = StateAborted
-		tx.mu.Unlock()
+	tx, exists := tm.transactions[txID]
+	if exists {
 		delete(tm.transactions, txID)
+	}
+	tm.mu.Unlock()
+
+	if !exists {
+		return nil
+	}
+	tx.mu.Lock()
+	wasActive := tx.State == StateActive
+	tx.State = StateAborted
+	tx.closeSnapshotLocked()
+	tx.mu.Unlock()
+
+	if wasActive {
+		if eng := GetEngine(); eng != nil {
+			eng.activeTxCount.Add(-1)
+		}
 	}
 	return nil
 }

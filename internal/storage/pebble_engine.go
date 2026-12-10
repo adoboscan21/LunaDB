@@ -1,0 +1,881 @@
+package storage
+
+import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/bloom"
+	"github.com/cockroachdb/pebble/v2/sstable"
+	"github.com/google/uuid"
+	"github.com/klauspost/compress/zstd"
+)
+
+// AtomicWriteFile writes data to a temporary file in the same directory, fsyncs the file,
+// atomically renames it into path, and fsyncs the parent directory.
+func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	if err := SyncParentDir(path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// PebbleOptions configures the v2 Pebble storage engine.
+type PebbleOptions struct {
+	DataDir           string
+	CacheSizeBytes    int64
+	MemTableSizeBytes uint64
+	MaxOpenFiles      int
+	MinFreeDiskBytes  uint64
+	ReadOnly          bool
+}
+
+// DefaultPebbleOptions returns production defaults matching v2_architecture_blueprint.md.
+func DefaultPebbleOptions(dataDir string) PebbleOptions {
+	return PebbleOptions{
+		DataDir:           dataDir,
+		CacheSizeBytes:    256 << 20, // 256 MB Clock-Pro block cache
+		MemTableSizeBytes: 64 << 20,  // 64 MB memtable
+		MaxOpenFiles:      1000,
+		MinFreeDiskBytes:  512 << 20, // 512 MB anti-ENOSPC safety watermark
+	}
+}
+
+type pebbleEngine struct {
+	mu               sync.RWMutex
+	db               *pebble.DB
+	cache            *pebble.Cache
+	dataDir          string
+	pebbleDir        string
+	clusterID        string
+	minFreeDiskBytes uint64
+	closed           atomic.Bool
+
+	// Cached disk-space watermark check to avoid calling statfs on every single write.
+	diskCheckMu      sync.Mutex
+	lastDiskCheck    time.Time
+	lastFreeBytes    uint64
+	diskConstrained  atomic.Bool
+	writeOpsCounter  atomic.Uint64
+}
+
+// OpenPebble opens or creates a v2 Pebble storage engine in opts.DataDir.
+// Detects incompatible legacy v1 bbolt directories and returns ErrIncompatibleFormat without touching them.
+func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
+	if strings.TrimSpace(opts.DataDir) == "" {
+		return nil, errors.New("storage: DataDir cannot be empty")
+	}
+	if opts.CacheSizeBytes <= 0 {
+		opts.CacheSizeBytes = 256 << 20
+	}
+	if opts.MemTableSizeBytes == 0 {
+		opts.MemTableSizeBytes = 64 << 20
+	}
+	if opts.MaxOpenFiles <= 0 {
+		opts.MaxOpenFiles = 1000
+	}
+
+	if err := os.MkdirAll(opts.DataDir, 0750); err != nil {
+		return nil, fmt.Errorf("storage: failed to create data dir '%s': %w", opts.DataDir, err)
+	}
+
+	metaPath := filepath.Join(opts.DataDir, "system_metadata.json")
+	pebbleDir := filepath.Join(opts.DataDir, "pebble")
+	var meta EngineMetadata
+
+	if metaBytes, err := os.ReadFile(metaPath); err == nil {
+		if err := json.Unmarshal(metaBytes, &meta); err != nil {
+			return nil, fmt.Errorf("storage: corrupted system_metadata.json: %w", err)
+		}
+		if meta.FormatVersion < 2 || meta.Engine != "pebble" {
+			return nil, fmt.Errorf(
+				"%w: found format_version=%d engine=%q in '%s'; LunaDB v2.0 requires a clean v2 Pebble data directory",
+				ErrIncompatibleFormat, meta.FormatVersion, meta.Engine, metaPath,
+			)
+		}
+		if meta.ClusterID == "" {
+			meta.ClusterID = uuid.New().String()
+		}
+	} else if os.IsNotExist(err) {
+		// Guard against legacy v1 bbolt shard files even if system_metadata.json was removed.
+		if legacyMatches, _ := filepath.Glob(filepath.Join(opts.DataDir, "luna_*.db")); len(legacyMatches) > 0 {
+			return nil, fmt.Errorf(
+				"%w: found legacy bbolt shard file(s) such as '%s' in '%s'",
+				ErrIncompatibleFormat, filepath.Base(legacyMatches[0]), opts.DataDir,
+			)
+		}
+		meta = EngineMetadata{
+			FormatVersion: 2,
+			Engine:        "pebble",
+			ClusterID:     uuid.New().String(),
+			CreatedAt:     time.Now().UTC(),
+		}
+		if !opts.ReadOnly {
+			metaBytes, mErr := json.MarshalIndent(meta, "", "  ")
+			if mErr != nil {
+				return nil, mErr
+			}
+			if wErr := AtomicWriteFile(metaPath, metaBytes, 0640); wErr != nil {
+				return nil, fmt.Errorf("storage: failed to write system_metadata.json: %w", wErr)
+			}
+		}
+	} else {
+		return nil, fmt.Errorf("storage: failed to read system_metadata.json: %w", err)
+	}
+
+	if err := os.MkdirAll(pebbleDir, 0750); err != nil {
+		return nil, fmt.Errorf("storage: failed to create pebble dir: %w", err)
+	}
+
+	cache := pebble.NewCache(opts.CacheSizeBytes)
+	maxCompactions := runtime.NumCPU() / 2
+	if maxCompactions < 4 {
+		maxCompactions = 4
+	}
+	pOpts := &pebble.Options{
+		Cache:                       cache,
+		Comparer:                    NewLunaDBComparer(),
+		MemTableSize:                opts.MemTableSizeBytes,
+		MemTableStopWritesThreshold: 4,
+		L0CompactionThreshold:       2,
+		L0CompactionFileThreshold:   64,
+		L0StopWritesThreshold:       12,
+		BytesPerSync:                512 << 10,
+		WALBytesPerSync:             0,
+		MaxOpenFiles:                opts.MaxOpenFiles,
+		FormatMajorVersion:          pebble.FormatTableFormatV6,
+		CompactionConcurrencyRange:  func() (int, int) { return 2, maxCompactions },
+		ReadOnly:                    opts.ReadOnly,
+		Logger:                      pebbleSlogLogger{},
+	}
+	pOpts.Experimental.TombstoneDenseCompactionThreshold = 0.10
+	pOpts.Experimental.ReadCompactionRate = 16 << 20
+	pOpts.Experimental.EnableDeleteOnlyCompactionExcises = func() bool { return true }
+
+	for i := range pOpts.Levels {
+		pOpts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		pOpts.Levels[i].FilterType = pebble.TableFilter
+		if i < 5 {
+			pOpts.Levels[i].Compression = func() *sstable.CompressionProfile { return sstable.SnappyCompression }
+		} else {
+			pOpts.Levels[i].Compression = func() *sstable.CompressionProfile { return sstable.ZstdCompression }
+		}
+	}
+
+	db, err := pebble.Open(pebbleDir, pOpts)
+	if err != nil {
+		cache.Unref()
+		return nil, fmt.Errorf("storage: pebble.Open failed in '%s': %w", pebbleDir, err)
+	}
+
+	_ = SyncDir(opts.DataDir)
+
+	eng := &pebbleEngine{
+		db:               db,
+		cache:            cache,
+		dataDir:          opts.DataDir,
+		pebbleDir:        pebbleDir,
+		clusterID:        meta.ClusterID,
+		minFreeDiskBytes: opts.MinFreeDiskBytes,
+	}
+	eng.refreshDiskSpace(true)
+	return eng, nil
+}
+
+type pebbleSlogLogger struct{}
+
+func (pebbleSlogLogger) Infof(format string, args ...any) {
+	slog.Debug(fmt.Sprintf("[pebble] "+format, args...))
+}
+
+func (pebbleSlogLogger) Errorf(format string, args ...any) {
+	slog.Error(fmt.Sprintf("[pebble] "+format, args...))
+}
+
+func (pebbleSlogLogger) Fatalf(format string, args ...any) {
+	slog.Error(fmt.Sprintf("[pebble FATAL] "+format, args...))
+}
+
+func (e *pebbleEngine) DataDir() string   { return e.dataDir }
+func (e *pebbleEngine) ClusterID() string { return e.clusterID }
+
+func (e *pebbleEngine) refreshDiskSpace(force bool) uint64 {
+	if e.minFreeDiskBytes == 0 {
+		return math.MaxUint64
+	}
+	e.diskCheckMu.Lock()
+	defer e.diskCheckMu.Unlock()
+	if !force && time.Since(e.lastDiskCheck) < time.Second {
+		return e.lastFreeBytes
+	}
+	free, err := FreeDiskBytes(e.dataDir)
+	if err == nil {
+		e.lastFreeBytes = free
+		e.lastDiskCheck = time.Now()
+		e.diskConstrained.Store(free < e.minFreeDiskBytes)
+	}
+	return e.lastFreeBytes
+}
+
+func (e *pebbleEngine) CheckDiskSpace() error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if e.minFreeDiskBytes == 0 {
+		return nil
+	}
+	if e.diskConstrained.Load() {
+		// Re-check immediately in case admin freed disk space.
+		free := e.refreshDiskSpace(true)
+		if free < e.minFreeDiskBytes {
+			return fmt.Errorf("%w: free=%d bytes < min=%d bytes", ErrDiskFull, free, e.minFreeDiskBytes)
+		}
+		return nil
+	}
+	if e.writeOpsCounter.Add(1)&511 == 0 {
+		free := e.refreshDiskSpace(false)
+		if free < e.minFreeDiskBytes {
+			return fmt.Errorf("%w: free=%d bytes < min=%d bytes", ErrDiskFull, free, e.minFreeDiskBytes)
+		}
+	}
+	return nil
+}
+
+func (e *pebbleEngine) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return nil, false, ErrEngineClosed
+	}
+	val, closer, err := e.db.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := make([]byte, len(val))
+	copy(out, val)
+	_ = closer.Close()
+	return out, true, nil
+}
+
+func (e *pebbleEngine) NewSnapshot(ctx context.Context) (Snapshot, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return nil, ErrEngineClosed
+	}
+	return &pebbleSnapshot{snap: e.db.NewSnapshot()}, nil
+}
+
+func (e *pebbleEngine) NewBatch(indexed bool) WriteBatch {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return &pebbleBatch{engine: e}
+	}
+	var b *pebble.Batch
+	if indexed {
+		b = e.db.NewIndexedBatch()
+	} else {
+		b = e.db.NewBatch()
+	}
+	return &pebbleBatch{engine: e, batch: b, indexed: indexed}
+}
+
+func (e *pebbleEngine) NewIter(ctx context.Context, opts IterOptions) (Iterator, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return nil, ErrEngineClosed
+	}
+	it, err := e.db.NewIterWithContext(ctx, &pebble.IterOptions{
+		LowerBound:   opts.LowerBound,
+		UpperBound:   opts.UpperBound,
+		UseL6Filters: opts.UsePrefixFilter,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &pebbleIterator{it: it}, nil
+}
+
+func (e *pebbleEngine) Checkpoint(ctx context.Context, destDir string) (*CheckpointResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return nil, ErrEngineClosed
+	}
+	if err := e.db.Checkpoint(destDir, pebble.WithFlushedWAL()); err != nil {
+		return nil, err
+	}
+	var fileCount int
+	var totalBytes int64
+	_ = filepath.WalkDir(destDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, sErr := d.Info(); sErr == nil {
+			fileCount++
+			totalBytes += info.Size()
+		}
+		return nil
+	})
+	return &CheckpointResult{
+		DirPath:   destDir,
+		FileCount: fileCount,
+		SizeBytes: totalBytes,
+		CreatedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (e *pebbleEngine) CompactRange(ctx context.Context, start, end []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return ErrEngineClosed
+	}
+	return e.db.Compact(ctx, start, end, true)
+}
+
+func (e *pebbleEngine) EstimateDiskUsage(ctx context.Context, start, end []byte) (uint64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return 0, ErrEngineClosed
+	}
+	return e.db.EstimateDiskUsage(start, end)
+}
+
+func (e *pebbleEngine) Flush(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return ErrEngineClosed
+	}
+	return e.db.Flush()
+}
+
+func (e *pebbleEngine) Stats() EngineStats {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return EngineStats{}
+	}
+	m := e.db.Metrics()
+	totalLookups := m.BlockCache.Hits + m.BlockCache.Misses
+	hitRatio := 0.0
+	if totalLookups > 0 {
+		hitRatio = float64(m.BlockCache.Hits) / float64(totalLookups)
+	}
+	freeBytes := e.refreshDiskSpace(false)
+	return EngineStats{
+		DiskBytes:            int64(m.DiskSpaceUsage()),
+		MemTableBytes:        m.MemTable.Size,
+		CacheSizeBytes:       m.BlockCache.Size,
+		CacheHits:            m.BlockCache.Hits,
+		CacheMisses:          m.BlockCache.Misses,
+		CacheHitRatio:        hitRatio,
+		L0Files:              m.Levels[0].TablesCount,
+		CompactionsActive:    m.Compact.NumInProgress,
+		CompactionsTotal:     m.Compact.Count,
+		WriteStallCount:      m.MemTable.Count,
+		ReadAmp:              m.ReadAmp(),
+		FreeDiskBytes:        freeBytes,
+		MinFreeDiskBytes:     e.minFreeDiskBytes,
+		DiskSpaceConstrained: e.diskConstrained.Load(),
+	}
+}
+
+func (e *pebbleEngine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Swap(true) {
+		return nil
+	}
+	var err error
+	if e.db != nil {
+		err = e.db.Close()
+		e.db = nil
+	}
+	if e.cache != nil {
+		e.cache.Unref()
+		e.cache = nil
+	}
+	return err
+}
+
+// --- Snapshot wrapper ---
+
+type pebbleSnapshot struct {
+	snap   *pebble.Snapshot
+	closed atomic.Bool
+}
+
+func (s *pebbleSnapshot) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if s.closed.Load() || s.snap == nil {
+		return nil, false, ErrEngineClosed
+	}
+	val, closer, err := s.snap.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := make([]byte, len(val))
+	copy(out, val)
+	_ = closer.Close()
+	return out, true, nil
+}
+
+func (s *pebbleSnapshot) NewIter(ctx context.Context, opts IterOptions) (Iterator, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if s.closed.Load() || s.snap == nil {
+		return nil, ErrEngineClosed
+	}
+	it, err := s.snap.NewIterWithContext(ctx, &pebble.IterOptions{
+		LowerBound:   opts.LowerBound,
+		UpperBound:   opts.UpperBound,
+		UseL6Filters: opts.UsePrefixFilter,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &pebbleIterator{it: it}, nil
+}
+
+func (s *pebbleSnapshot) Close() error {
+	if s.closed.Swap(true) || s.snap == nil {
+		return nil
+	}
+	return s.snap.Close()
+}
+
+// --- WriteBatch wrapper ---
+
+type pebbleBatch struct {
+	engine  *pebbleEngine
+	batch   *pebble.Batch
+	indexed bool
+	closed  atomic.Bool
+}
+
+func (b *pebbleBatch) Set(key, value []byte) error {
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	return b.batch.Set(key, value, nil)
+}
+
+func (b *pebbleBatch) Delete(key []byte) error {
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	return b.batch.Delete(key, nil)
+}
+
+func (b *pebbleBatch) DeleteRange(start, end []byte) error {
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	return b.batch.DeleteRange(start, end, nil)
+}
+
+func (b *pebbleBatch) Get(key []byte) ([]byte, bool, error) {
+	if b.batch == nil || b.closed.Load() {
+		return nil, false, ErrEngineClosed
+	}
+	if !b.indexed {
+		return b.engine.Get(context.Background(), key)
+	}
+	val, closer, err := b.batch.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	out := make([]byte, len(val))
+	copy(out, val)
+	_ = closer.Close()
+	return out, true, nil
+}
+
+func (b *pebbleBatch) Count() int {
+	if b.batch == nil {
+		return 0
+	}
+	return int(b.batch.Count())
+}
+
+func (b *pebbleBatch) EstimatedBytes() int {
+	if b.batch == nil {
+		return 0
+	}
+	return b.batch.Len()
+}
+
+func (b *pebbleBatch) Commit(ctx context.Context, sync SyncMode) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	if err := b.engine.CheckDiskSpace(); err != nil {
+		return err
+	}
+	wo := pebble.Sync
+	if sync == SyncNoSync {
+		wo = pebble.NoSync
+	}
+	return b.batch.Commit(wo)
+}
+
+func (b *pebbleBatch) Close() error {
+	if b.closed.Swap(true) || b.batch == nil {
+		return nil
+	}
+	return b.batch.Close()
+}
+
+// --- Iterator wrapper ---
+
+type pebbleIterator struct {
+	it *pebble.Iterator
+}
+
+func (p *pebbleIterator) First() bool                    { return p.it.First() }
+func (p *pebbleIterator) Last() bool                     { return p.it.Last() }
+func (p *pebbleIterator) SeekGE(key []byte) bool         { return p.it.SeekGE(key) }
+func (p *pebbleIterator) SeekPrefixGE(key []byte) bool   { return p.it.SeekPrefixGE(key) }
+func (p *pebbleIterator) SeekLT(key []byte) bool         { return p.it.SeekLT(key) }
+func (p *pebbleIterator) Next() bool                     { return p.it.Next() }
+func (p *pebbleIterator) Prev() bool                     { return p.it.Prev() }
+func (p *pebbleIterator) Valid() bool                    { return p.it.Valid() }
+func (p *pebbleIterator) Key() []byte                    { return p.it.Key() }
+func (p *pebbleIterator) Value() []byte                  { return p.it.Value() }
+func (p *pebbleIterator) Error() error                   { return p.it.Error() }
+func (p *pebbleIterator) Close() error                   { return p.it.Close() }
+
+// =========================================================================
+// TAR.ZST ARCHIVING WITH SHA-256 MANIFEST (FOR CHECKPOINT BACKUPS & REPL)
+// =========================================================================
+
+// BackupManifest is embedded inside every .tar.zst backup archive for full pre-restore verification.
+type BackupManifest struct {
+	FormatVersion int               `json:"format_version"`
+	Engine        string            `json:"engine"`
+	ClusterID     string            `json:"cluster_id"`
+	BaseLSN       uint64            `json:"base_lsn"`
+	CreatedAt     time.Time         `json:"created_at"`
+	Files         map[string]string `json:"files"` // relative filename -> hex SHA-256
+}
+
+const BackupManifestFilename = "backup_manifest.json"
+
+// ArchiveDirTarZstd packs all regular files in srcDir into destArchivePath (atomic temp + fsync + rename + dir.Sync)
+// along with a SHA-256 verified BackupManifest.
+func ArchiveDirTarZstd(srcDir, destArchivePath string, clusterID string, baseLSN uint64) (*BackupManifest, error) {
+	destDir := filepath.Dir(destArchivePath)
+	if err := os.MkdirAll(destDir, 0750); err != nil {
+		return nil, err
+	}
+	tmpFile, err := os.CreateTemp(destDir, ".lunadb_backup_*.tar.zst.tmp")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	manifest, err := StreamDirTarZstd(srcDir, tmpFile, clusterID, baseLSN)
+	if err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, destArchivePath); err != nil {
+		return nil, err
+	}
+	if err := SyncParentDir(destArchivePath); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	return manifest, nil
+}
+
+// StreamDirTarZstd streams all regular files in srcDir plus backup_manifest.json as tar+zstd into w.
+func StreamDirTarZstd(srcDir string, w io.Writer, clusterID string, baseLSN uint64) (*BackupManifest, error) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	zw, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		return nil, err
+	}
+	tw := tar.NewWriter(zw)
+
+	manifest := &BackupManifest{
+		FormatVersion: 2,
+		Engine:        "pebble",
+		ClusterID:     clusterID,
+		BaseLSN:       baseLSN,
+		CreatedAt:     time.Now().UTC(),
+		Files:         make(map[string]string, len(entries)),
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "LOCK" || name == BackupManifestFilename {
+			continue
+		}
+		fullPath := filepath.Join(srcDir, name)
+		info, err := entry.Info()
+		if err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		hdr := &tar.Header{
+			Name:    name,
+			Mode:    0600,
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+		f, err := os.Open(fullPath)
+		if err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(tw, h), f); err != nil {
+			_ = f.Close()
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+		_ = f.Close()
+		manifest.Files[name] = hex.EncodeToString(h.Sum(nil))
+	}
+
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:    BackupManifestFilename,
+		Mode:    0600,
+		Size:    int64(len(manifestBytes)),
+		ModTime: manifest.CreatedAt,
+	}); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+	if _, err := tw.Write(manifestBytes); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
+// ExtractAndVerifyTarZstd extracts a .tar.zst backup stream into destDir and verifies every file's SHA-256
+// against the embedded BackupManifest, rejecting path traversal or missing/corrupted files.
+func ExtractAndVerifyTarZstd(r io.Reader, destDir string) (*BackupManifest, error) {
+	if err := os.MkdirAll(destDir, 0750); err != nil {
+		return nil, err
+	}
+	zr, err := zstd.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid zstd stream: %v", ErrCorruptedData, err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	actualHashes := make(map[string]string)
+	var manifest *BackupManifest
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: corrupted tar stream: %v", ErrCorruptedData, err)
+		}
+		cleanName := filepath.Base(hdr.Name)
+		if cleanName == "" || cleanName == "." || cleanName == ".." || cleanName != hdr.Name || strings.ContainsAny(hdr.Name, `/\:`+"\x00") {
+			return nil, fmt.Errorf("%w: unsafe entry path %q in backup archive", ErrCorruptedData, hdr.Name)
+		}
+		if cleanName == BackupManifestFilename {
+			data, err := io.ReadAll(io.LimitReader(tr, 16<<20))
+			if err != nil {
+				return nil, err
+			}
+			var m BackupManifest
+			if err := json.Unmarshal(data, &m); err != nil {
+				return nil, fmt.Errorf("%w: invalid backup manifest JSON: %v", ErrCorruptedData, err)
+			}
+			manifest = &m
+			continue
+		}
+		outPath := filepath.Join(destDir, cleanName)
+		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(f, h), tr); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		actualHashes[cleanName] = hex.EncodeToString(h.Sum(nil))
+	}
+
+	if manifest == nil || manifest.FormatVersion != 2 || manifest.Engine != "pebble" {
+		return nil, fmt.Errorf("%w: missing or incompatible v2 Pebble backup manifest", ErrCorruptedData)
+	}
+	if len(manifest.Files) == 0 {
+		return nil, fmt.Errorf("%w: backup manifest lists zero files", ErrCorruptedData)
+	}
+	for fname, expectedHash := range manifest.Files {
+		gotHash, ok := actualHashes[fname]
+		if !ok {
+			return nil, fmt.Errorf("%w: backup missing expected file '%s'", ErrCorruptedData, fname)
+		}
+		if gotHash != expectedHash {
+			return nil, fmt.Errorf("%w: SHA-256 mismatch for '%s' (expected %s, got %s)", ErrCorruptedData, fname, expectedHash, gotHash)
+		}
+	}
+	if err := SyncDir(destDir); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}

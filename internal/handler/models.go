@@ -33,6 +33,9 @@ type Query struct {
 	Projection   []string               `bson:"projection,omitempty"`
 	Lookups      []LookupClause         `bson:"lookups,omitempty"`
 	Explain      bool                   `bson:"explain,omitempty"`
+	AfterCursor  string                 `bson:"after_cursor,omitempty"`
+	MaxTimeMs    int64                  `bson:"max_time_ms,omitempty"`
+	AllowDiskUse bool                   `bson:"allow_disk_use,omitempty"`
 }
 
 // OrderByClause defines a single ordering criterion.
@@ -61,6 +64,9 @@ func (q *Query) Reset() {
 	q.Projection = nil
 	q.Lookups = nil
 	q.Explain = false
+	q.AfterCursor = ""
+	q.MaxTimeMs = 0
+	q.AllowDiskUse = false
 }
 
 // A pool for Query objects to reduce memory allocation overhead.

@@ -1,577 +1,499 @@
-# LunaDB
+# LunaDB v2.0
 
-**LunaDB** is a high-performance, disk-first document and key-value database written from scratch in Go. It combines schema-flexible BSON documents with real ACID durability, sharded on-disk B+Tree secondary indexes, single-shard 1PC / multi-shard 2PC transactions, and a rich server-side query engine over a mandatory TLS 1.2+ binary protocol.
+LunaDB is a high-performance, crash-safe, **ACID-compliant document database** written in pure Go (`CGO_ENABLED=0`) with native BSON storage, **MVCC Snapshot Isolation**, industrial secondary indexing, **Primary-Replica WAL streaming**, **Point-in-Time Recovery (PITR)**, mandatory **TLS 1.2+**, and a clean three-binary architecture:
+
+- **`lunadb-server`** (`.`): Core TCP/TLS 1.2+ binary protocol database server (Pebble v2 LSM + MVCC SI + WAL streaming/PITR + optional Prometheus `/metrics`).
+- **`lunadb-client`** (`./cmd/client`): Interactive TLS 1.2+ CLI client ([docs/client.md](docs/client.md)).
+- **`lunadb-api`** (`./cmd/api`): Standalone, decoupled HTTP/2 + HTTP/1.1 Edge/Serverless gateway backed by a persistent TCP/TLS upstream connection pool to `lunadb-server` ([docs/api.md](docs/api.md)).
 
 ---
 
 ## Table of Contents
 
 1. [Overview & Internal Architecture](#1-overview--internal-architecture)
-2. [When to Choose LunaDB](#2-when-to-choose-lunadb)
-3. [Installation, TLS Certificates & Deployment](#3-installation-tls-certificates--deployment)
-4. [Complete Configuration Reference (`.env`)](#4-complete-configuration-reference-env)
-5. [First Boot, Login & RBAC Model](#5-first-boot-login--rbac-model)
-6. [Complete Functional Reference (All 27 Commands)](#6-complete-functional-reference-all-27-commands)
-   - [Protocol Commands & Status Codes](#protocol-commands--status-codes)
-   - [Collections & Indexes](#collections--indexes)
-   - [Single & Bulk CRUD](#single--bulk-crud)
-   - [Query Engine](#query-engine)
-   - [BSON Data Types & Protocol Limits](#bson-data-types--protocol-limits)
-   - [ACID Transactions (1PC / 2PC)](#acid-transactions-1pc--2pc)
-   - [Backup & Restore](#backup--restore)
-7. [Interactive CLI Client](#7-interactive-cli-client)
-8. [Real Benchmarks (`LunaDB` vs `PostgreSQL 18.3`)](#8-real-benchmarks-lunadb-vs-postgresql-183)
-9. [Official Connectors](#9-official-connectors)
-10. [Support the Project](#10-support-the-project)
+2. [Installation, TLS Certificates & Deployment](#2-installation-tls-certificates--deployment)
+3. [Complete Configuration Reference (`.env`)](#3-complete-configuration-reference-env)
+4. [First Boot, Authentication, Fast-Auth & RBAC](#4-first-boot-authentication-fast-auth--rbac)
+5. [Protocol v2 & Complete Functional Reference (Opcodes 1–37)](#5-protocol-v2--complete-functional-reference-opcodes-137)
+   - [Collections, Industrial Indexes v2 & Schema Validation](#collections-industrial-indexes-v2--schema-validation)
+   - [Single & Bulk CRUD Operations](#single--bulk-crud-operations)
+   - [Query Engine, External Sort, Keyset Cursors & EXPLAIN](#query-engine-external-sort-keyset-cursors--explain)
+   - [BSON Type Fidelity & Protocol Limits](#bson-type-fidelity--protocol-limits)
+   - [MVCC Snapshot Isolation Transactions](#mvcc-snapshot-isolation-transactions)
+   - [High Availability (Primary-Replica), Hot Backups & PITR](#high-availability-primary-replica-hot-backups--pitr)
+   - [Day-2 Operations & Observability](#day-2-operations--observability)
+   - [Standalone HTTP/2 Edge / Serverless Gateway (`cmd/api`)](#standalone-http2-edge--serverless-gateway-cmdapi)
+6. [Interactive CLI Client](#6-interactive-cli-client)
+7. [Benchmarks: LunaDB v2.0 vs PostgreSQL](#7-benchmarks-lunadb-v20-vs-postgresql)
+8. [Official Connectors](#8-official-connectors)
 
 ---
 
 ## 1. Overview & Internal Architecture
 
-LunaDB is engineered for predictable disk-backed durability without trading away sub-millisecond read latency:
+LunaDB v2.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
 
-- **Static FNV-1a Sharding & Immutable Topology:** Data is deterministically partitioned across `N` physical `bbolt` database files (`data/luna_0.db` .. `data/luna_{N-1}.db`) using FNV-1a hashing of document keys. On first boot, the shard count is recorded atomically in `data/system_metadata.json` (`num_shards`, `created_at`). Subsequent boots validate `LUNADB_NUM_SHARDS` against this metadata and abort startup on mismatch to prevent key routing corruption.
-- **Disk-First ACID Storage (`bbolt` CoW B+Tree):** Every shard uses `bbolt` (`NoFreelistSync: true`, `FreelistType: bbolt.FreelistMapType`). LunaDB never sends an `OK` response for a write until the physical `fsync` completes on disk.
-- **Selective `zlib` Compression with Anti-Zip-Bomb Guard:** Payloads larger than `512` bytes are compressed with `zlib` only if the compressed output is strictly smaller than the uncompressed BSON payload. Decompression enforces a `64 MB` hard cap (`DefaultMaxDecompressedSize`) to prevent decompression-bomb OOM attacks.
-- **Adaptive `WriteBatcher` (`0 ms` Idle Flush + Group Commit):** Each shard runs a dedicated `WriteBatcher` worker (`maxBatch = 50,000` operations):
-  - When a shard is idle (`lastBatchSize <= 1` or more than `2 ms` since the previous flush), incoming writes enter `bbolt.Update` immediately (`0 ms` artificial wait).
-  - While an `fsync` is in flight, concurrent writers arriving at the same shard automatically accumulate in the queue and flush together in a single `bbolt.Update` transaction. Under sustained concurrent load, a bounded `400 µs` micro-linger (with early exit as soon as `lastBatchSize` is reached) maximizes `fsync` coalescing without penalizing single-writer latency.
-  - Sequential intra-batch validation preserves exact `MustNotExist` insert semantics, atomic patch updates, and secondary index consistency.
-- **ACID Transactions (1PC Fast-Path + Multi-Shard 2PC):**
-  - **0 shards (empty / read-only TX):** Commits in memory without touching disk.
-  - **1 shard (1PC Fast-Path):** Acquires the shard lock and commits all Read-Your-Own-Writes folded mutations and index updates in a single atomic `bbolt.Update` (`1 fsync`), bypassing the coordinator WAL because `bbolt` CoW guarantees single-file atomicity and durability.
-  - **2+ shards (Full 2PC):** Acquires `ShardLocks` in ascending shard-ID order, stages mutations in `_2pc_prepared`, persists coordinator WAL transitions (`PREPARED` -> `COMMITTED` -> `DONE`) keyed by a monotonic 8-byte big-endian LSN in `data/luna_tx_wal.db`, replays committed transactions idempotently in LSN order during boot crash recovery, and enables a read-only write fence if Phase-2 persistence fails after `COMMITTED`.
-  - Abandoned transactions are garbage-collected automatically (`5m` TTL, swept every `1m`) and rolled back immediately if a client socket disconnects.
-- **18-Byte Typed On-Disk B-Tree Secondary Indexes:**
-  - Tracked in an explicit `_catalog` bucket inside each shard (supporting arbitrary user collection names containing underscores). Every collection automatically maintains a primary `_id` index.
-  - Canonical index bucket names follow `_idx_<len(collection)>:<collection>_<field>`.
-  - Indexed values are encoded into order-preserving binary keys with strict type tags: `Null (0) < Number (1) < String (2) < Bool (3) < DateTime (4)`. Numeric keys store an 8-byte order-preserving IEEE-754 `float64` prefix followed by an 8-byte exact `int64` delta, preserving exact ordering and equality for `int64` values beyond `2^53` without type coercion. String keys use null-byte escaping (`0x00 -> 0x00 0x01`, terminated by `0x00 0x00`).
-- **Auxiliary Case-Folded Index (`_idx_ci_`) for O(1) Per-Shard `LIKE 'prefix%'`:**
-  - String values on indexed fields are also indexed in `_idx_ci_<len(collection)>:<collection>_<field>` using `CanonicalCaseFold` (ASCII fast-path + exact `unicode.SimpleFold` orbit representative).
-  - `LIKE 'prefix%'` queries execute a single bounded range scan per shard for prefixes of any length without affecting case-sensitive semantics of `=`, `!=`, `<`, `<=`, `>`, `>=`, `ORDER BY`, `DISTINCT`, or `GROUP BY`.
-  - Pre-existing disks and backups missing `_idx_ci_` buckets are automatically migrated on boot and during `Restore`.
-- **Zero-Copy Query Execution & Deep Pagination:**
-  - `UnmarshalRecordValue` decodes records without reflection, `marshalRawResultsEnvelope` assembles raw BSON envelopes directly when no projection/lookups are requested, and `StreamByIndexRange` provides O(log N) bounded scans with **Index-Only Offset Skipping** (skipping `OFFSET` entries inside the shard K-Way Merge without reading or decompressing skipped documents).
-  - Pure aggregations execute via 64-way Lock-Striped parallel streaming.
-- **Security Hardening:**
-  - Mandatory **TLS 1.2+** on all connections with `TCP_NODELAY` (`SetNoDelay(true)`) enabled before the TLS handshake.
-  - Strict **pre-auth barrier**: any command other than `CmdAuthenticate` before login returns `StatusUnauthorized` and closes the socket immediately; any wire/framing error or unknown opcode returns `StatusBadCommand` and terminates the connection immediately.
-  - Constant-time `bcrypt` verification (`dummyBcryptHash`) with unified error messages (preventing username enumeration and `root`-account oracles), `<= 72`-byte password limit, per-IP rate limiting (`10` failed attempts within `30s` triggers a `5s` block), and instant session revocation via the atomic `globalAuthGeneration` counter.
+- **Unified Ordered Keyspace (`NewLunaDBComparer` / `"lunadb.v2"`):** Documents (`0x01`), ordered secondary/composite/unique/covering indexes (`0x02`), case-folded prefix indexes (`0x03`), catalog/schemas/statistics/auth metadata (`0x04`), and monotonic LSN replication records (`0x05`) share a single globally ordered LSM keyspace with custom prefix splitting (`Comparer.Split`) for 10-bit Prefix Bloom filters.
+- **100% Real Durability & Crash Safety:** Every durable commit executes `pebble.Sync` (`fsync`) with Pebble's native lock-free WAL Group Commit coalescing concurrent writers into sequential disk appends. Every document envelope carries a 22-byte header with a **CRC32C (`crc32.Castagnoli`)** checksum, metadata and backup renames call portable `SyncParentDir()` (`fsync` on parent directories), and an anti-`ENOSPC` safety watermark (`LUNADB_MIN_FREE_DISK_MB`) cleanly switches the node to read-only (`ERR_DISK_FULL`) before exhausting disk space.
+- **Explicit Out-of-Core Caching & Compression:** A configurable Clock-Pro block cache (`LUNADB_CACHE_SIZE_MB`) insulates hot keys from sequential scans, paired with per-level Snappy (L0–L4) and Zstd (L5–L6) SSTable block compression, aggressive tombstone compaction, and `DeleteRange` O(1) collection/index removal.
+- **MVCC Snapshot Isolation (SI):** Transactions read from a point-in-time `pebble.Snapshot` tracked by an in-flight commit watermark (`inFlight`), guaranteeing zero dirty reads, zero non-repeatable reads, and zero read tearing. Concurrent write-write conflicts are blocked atomically under ascending striped key locks (`4,096` stripes) using a bounded sharded `commitLog` + live `CommitSeq` check, returning `ERR_MVCC_CONFLICT` (First-Committer-Wins).
+- **Industrial Indexes v2 & Online DDL:** Supports `UNIQUE` (simple and composite, with configurable `unique_nulls_distinct`), composite multi-field indexes with mixed `ASC`/`DESC` bit-inverted ordering, **Covering Indexes (`include`)** that satisfy projections with zero document reads, **Multikey** (scalar array elements), **Partial** (`partial_filter`), **TTL** (`ttl_seconds` with incremental background expiry), and an automatic case-folded auxiliary index (`_idx_ci_`) for O(1) `LIKE 'prefix%'` range scans. Index creation runs online in 3 phases (`BUILDING` -> paginated `Snapshot` backfill -> `READY`) without Stop-The-World freezes.
+- **Scalable Query Execution Beyond RAM:** Cooperative `context.Context` cancellation and per-query memory budgets (`QueryBudget`, `LUNADB_MAX_QUERY_MEMORY_MB`, `LUNADB_MAX_QUERY_DURATION`), **External K-Way Merge Sort** spilling temporary `.run` files to `data/tmp/` when `allow_disk_use: true`, persistent optimizer statistics (`CmdAnalyze` -> `_stats`), **O(log N) Keyset Cursor Pagination** (`after_cursor` / `next_cursor`), O(1)-RAM streaming `COUNT(*)`, and lock-free parallel `GROUP BY` over sub-key ranges.
+- **Zero-Downtime Hot Backups, HA Replication & PITR:** `CmdBackup` creates an ephemeral Pebble `Checkpoint()` hardlink snapshot (sub-millisecond, non-blocking), packages a standalone `.tar.zst` archive with a SHA-256 manifest, syncs the parent directory, and immediately deletes the temporary checkpoint directory. Primary nodes stream sequential CRC32C-protected `ReplRecord`s by monotonic LSN to read-only replicas (`async` or `semi_sync`), and optionally archive compressed `.lwal.zst` WAL segments for **Point-in-Time Recovery (PITR)** up to an exact UTC timestamp or LSN.
+- **Defense-in-Depth Security:** Mandatory TLS 1.2+ with zero-downtime certificate hot-reload (`SIGHUP` + portable mtime watcher), `TCP_NODELAY` on both client and server sockets, strict pre-auth barrier disconnecting immediately on wire/framing errors, per-IP exponential rate limiting, `bcrypt` with anti-timing dummy hashing, Fast-Auth HMAC-SHA256 session tokens (`CmdAuthToken` / `CmdTokenIssue`) bound to `globalAuthGeneration`, and complete process isolation between `lunadb-server` and the standalone `cmd/api` HTTP/2 gateway.
 
 ---
 
-## 2. When to Choose LunaDB
-
-| Workload / Use Case | LunaDB Fit | When to Prefer PostgreSQL / MongoDB |
-|---|---|---|
-| **Read-heavy document catalogs & APIs** | **Strong fit.** `mmap`-backed B+Trees, zero-copy BSON envelopes, and typed secondary indexes deliver `48,754 ops/s` (`0.02 ms` p50) on point lookups and `19,961 ops/s` (`0.04 ms` p50) on indexed queries over TLS. | Choose PostgreSQL if you need complex multi-table relational constraints, triggers, views, or SQL window functions. |
-| **Edge deployments, embedded services & local POS** | **Strong fit.** Compiles to a single Go binary with zero external database dependencies, starts in under a second, and requires no DBA tuning. | Choose MongoDB or PostgreSQL if you require multi-node HA clusters or distributed horizontal scaling. |
-| **Persistent L2 document/KV cache** | **Strong fit.** Survives restarts with full ACID durability and scales beyond RAM via OS page-cache `mmap`. | Choose Redis if you require strictly in-memory sub-microsecond operations and can trade away per-write `fsync` durability. |
-| **Write-heavy high-contention OLTP** | **Trade-off.** `bbolt` uses copy-on-write page serialization per shard (unlike PostgreSQL's sequential WAL + row-level MVCC), so bulk writes (`SetMany`/`UpdateMany`) match PostgreSQL, while single-row concurrent write rushes are slower. | Choose PostgreSQL for high-contention row-level OLTP workloads with heavy concurrent mixed writes. |
-| **Multi-node HA / Replication** | **Not currently supported.** LunaDB is a single-node sharded engine with hot backup and online restore. | Choose PostgreSQL streaming replication or MongoDB Replica Sets for automatic multi-node failover. |
-
----
-
-## 3. Installation, TLS Certificates & Deployment
+## 2. Installation, TLS Certificates & Deployment
 
 ### Prerequisites
 
-- **Go `1.24.4` or higher** (for local builds) or **Docker / Docker Compose**
-- **OpenSSL** (for generating local self-signed TLS certificates)
+- **Go 1.24+** (verified on Go 1.26.1 with `CGO_ENABLED=0` on both Linux and Windows)
+- **OpenSSL** (for local TLS certificate generation)
 
-### Option A: Docker Compose (Quick Start)
-
-1. Copy the example environment configuration and set strong passwords:
+### Build from Source
 
 ```bash
-cp .example.env .env
+# Build all three static binaries (zero CGO)
+CGO_ENABLED=0 go build -o lunadb-server .
+CGO_ENABLED=0 go build -o lunadb-client ./cmd/client
+CGO_ENABLED=0 go build -o lunadb-api ./cmd/api
+
+# Cross-compile for Windows (amd64)
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-server.exe .
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-client.exe ./cmd/client
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-api.exe ./cmd/api
 ```
 
-2. Build and start the container:
+### Generate Local TLS Certificates (with SAN)
 
-```bash
-docker compose up -d --build
-```
-
-The Docker entrypoint (`Dockerfile` uses multi-stage `golang:1.24.4-alpine3.21` -> `alpine:3.21`):
-- Runs as non-root user `lunadb:lunadb` (`1000:1000`) via `su-exec`.
-- Automatically generates an atomic per-instance RSA-4096 self-signed TLS certificate with SAN `DNS:localhost,IP:127.0.0.1,IP:::1` inside `./certificates/` if `server.crt` / `server.key` are not mounted.
-- Exposes port `5876` and mounts `./certificates`, `./data`, `./backups`, `./logs`, and `./json`.
-- Handles `SIGTERM` gracefully using `LUNADB_SHUTDOWN_TIMEOUT`.
-
-### Option B: Local Build & Execution
-
-#### 1. Generate Local TLS Certificates
-
-LunaDB requires `./certificates/server.crt` and `./certificates/server.key` on startup. For local development (including IPv4 and IPv6 loopback SANs):
+LunaDB enforces TLS 1.2+ on the binary protocol port and expects `certificates/server.crt` and `certificates/server.key` relative to its working directory:
 
 ```bash
 mkdir -p certificates
-openssl req -x509 -newkey rsa:4096 -nodes \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -keyout certificates/server.key \
   -out certificates/server.crt \
-  -days 3650 \
+  -days 365 \
   -subj "/CN=localhost" \
   -addext "subjectAltName = DNS:localhost,IP:127.0.0.1,IP:::1"
 chmod 600 certificates/server.key
 ```
 
-> **Production TLS Guidance:** Do not rely on self-signed certificates with verification disabled in production. Provision a CA-signed certificate (internal PKI or public CA) whose `subjectAltName` matches the server's DNS hostname or IP address, place the certificate chain in `certificates/server.crt` and private key in `certificates/server.key` (`chmod 600`), and configure every client to verify against your CA certificate (`ServerCertPath`/`ServerCertPEM` in Go, `serverCertPath`/`ca` in Node.js, `-cert` in the CLI).
+> **Production guidance:** Always deploy certificates signed by your organization's internal CA or ACME/Let's Encrypt with matching DNS/IP SAN entries. To rotate certificates without dropping active connections, replace `certificates/server.crt` and `certificates/server.key` atomically and send `SIGHUP` (on Unix) or wait up to 30 seconds for the portable mtime watcher to hot-reload the keypair automatically.
 
-#### 2. Compile Server and CLI Binaries
-
-```bash
-go build -o ./bin/lunadb-server .
-go build -o ./bin/lunadb-client ./cmd/client
-```
-
-#### 3. Configure `.env` and Start the Server
+### Run Locally
 
 ```bash
 cp .example.env .env
-# Edit .env to set strong LUNADB_ROOT_PASSWORD and LUNADB_ADMIN_PASSWORD
-./bin/lunadb-server
+# Edit .env and set strong LUNADB_ROOT_PASSWORD and LUNADB_ADMIN_PASSWORD
+./lunadb-server
 ```
 
-Logs are emitted in structured JSON to both `stdout` and `logs/lunadb.log`.
+### Docker & Docker Compose
+
+`Dockerfile` supports independent multi-stage targets for the database server (`--target server`, default) and the standalone HTTP/2 Edge API (`--target api`):
+
+```bash
+# Build separate hardened non-root images (CGO_ENABLED=0)
+docker build --target server -t lunadb-server:2.0.0 .
+docker build --target api -t lunadb-api:2.0.0 .
+
+# Start the full stack (lunadb on :5876 + lunadb-api on :8443 over internal Docker TLS network)
+docker compose up -d
+
+# Or start only the core TCP/TLS database server
+docker compose up -d lunadb
+```
+
+> **Storage format compatibility:** LunaDB v2.0 uses the unified Pebble v2 storage format (`system_metadata.json` with `"format_version": 2, "engine": "pebble"`). If pointed at an incompatible legacy v1 data directory (`format_version < 2`), the server refuses to start with `ErrIncompatibleFormat` without modifying existing files.
 
 ---
 
-## 4. Complete Configuration Reference (`.env`)
+## 3. Complete Configuration Reference (`.env`)
 
-LunaDB loads `.env` (if present) and environment variables via `internal/config/config.go`:
+LunaDB loads `.env` from the current working directory if present; already-exported process environment variables always take precedence.
 
-| Environment Variable | Default | Type / Units | Description |
-|---|---|---|---|
-| `LUNADB_PORT` | `":5876"` | `host:port` or `:port` | TCP listen address for the TLS server. |
-| `LUNADB_WORKER_POOL_SIZE` | `100` | Integer (`>= 1`) | Maximum concurrent client connections. When saturated, new connections wait up to `5s` for a slot before being rejected. |
-| `LUNADB_NUM_SHARDS` | `16` | Integer (`>= 1`) | Number of physical `bbolt` shards (`data/luna_0.db` .. `data/luna_{N-1}.db`). **Immutable once locked** in `data/system_metadata.json` on first boot; changing it requires restoring from a unified backup into a clean `data/` directory. |
-| `LUNADB_ROOT_PASSWORD` | `"rootpass"` | String (`<= 72 B`) | Initial password for the auto-bootstrapped `root` user (used only if `root` does not yet exist in `_system`). |
-| `LUNADB_ADMIN_PASSWORD` | `"adminpass"` | String (`<= 72 B`) | Initial password for the auto-bootstrapped `admin` user (used only if `admin` does not yet exist in `_system`). |
-| `LUNADB_LOG_LEVEL` | `"info"` | `debug`, `info`, `warn`/`warning`, `error` | Minimum log level for JSON output written to `stdout` and `logs/lunadb.log`. |
-| `LUNADB_SHUTDOWN_TIMEOUT` | `"10s"` | Go duration | Maximum wait time for active connections to drain on `SIGINT`/`SIGTERM` before force-closing sockets. |
-| `LUNADB_TLS_HANDSHAKE_TIMEOUT` | `"10s"` | Go duration | Deadline applied to the initial TLS handshake per incoming TCP connection. |
-| `LUNADB_READ_TIMEOUT` | `"30s"` | Go duration | Per-frame payload read deadline once a command opcode has been received. |
-| `LUNADB_WRITE_TIMEOUT` | `"30s"` | Go duration | Per-response socket write deadline. |
-| `LUNADB_IDLE_TIMEOUT` | `"5m"` | Go duration | Maximum time an authenticated connection may remain idle waiting for the next command opcode before being closed. |
-| `LUNADB_RESTORE_FILE` | `""` | File path | Optional path to a unified backup `.db` file to restore at startup before accepting connections. Upon completion, the file is renamed to `<path>.restored` (boot aborts if renaming fails to prevent overwrite loops). |
-
----
-
-## 5. First Boot, Login & RBAC Model
-
-### Auto-Bootstrapped Users
-
-On first boot, `BootstrapDefaultUsers` creates two users in the internal `_system` collection:
-
-| User | `IsRoot` | Default Permissions | Network Restriction | Capabilities |
-|---|---|---|---|---|
-| `root` | `true` | Full superuser | **Strictly `localhost` (`127.0.0.1` / `::1`) only** | All operations, including `root`-only commands (`CmdCollectionItemList`, `CmdChangeUserPassword`, `CmdBackup`, `CmdRestore`) and full `_system` user administration. |
-| `admin` | `false` | `{"*": "write"}` | Any reachable host over TLS | Read/write access to all user collections. **Does NOT grant access to internal `_*` collections** (`_system`, `_catalog`, `_idx_*`). |
-
-> **Security Warning:** Always change the default bootstrap passwords via `.env` prior to first boot or rotate them immediately using `CmdChangeUserPassword` (`update password` in the CLI) as `root` from `localhost`.
-
-### Granular Permissions & Rules
-
-- **Permission levels:**
-  - `"read"` — allows `Get`, `Query` (including `lookups[].from` targets), `CollectionIndexList`, and visibility in `CollectionList`.
-  - `"write"` — implies `"read"` plus `Create`/`Delete` collection, index DDL, and all single/bulk/conditional write mutations.
-  - `"*"` key — wildcard matching **user collections only**. Internal collections prefixed with `_` (such as `_system`) are never matched by `"*"`.
-  - `"_system": "write"` — explicitly delegates `UserCreate`, `UserUpdate`, and `UserDelete` (for non-`root` users) to a non-`root` account.
-- **Protected `root` invariants:**
-  - Non-`root` users cannot modify or delete `root`.
-  - `CmdChangeUserPassword` (`19`), `CmdCollectionItemList` (`11`), `CmdBackup` (`23`), and `CmdRestore` (`24`) are strictly **`root`-only**.
-- **Password & Rate-Limit Rules:**
-  - Passwords are hashed with `bcrypt` and limited to **`72` UTF-8 bytes** (`MaxBcryptPasswordBytes`).
-  - Failed logins are rate-limited per client IP (`10` failures in a `30s` rolling window trigger a `5s` lockout).
-- **Instant Session Revocation:**
-  - Every `UserCreate`, `UserUpdate`, `UserDelete`, `ChangeUserPassword`, and `Restore` atomically increments `globalAuthGeneration`.
-  - On the very next command from any already-connected session, the server detects the generation mismatch, reloads the user's record from `_system`, and either refreshes updated permissions live or immediately closes the socket with `StatusUnauthorized` (`"Session invalidated..."`) if the user was deleted or had their password rotated.
+| Variable | Default | Description |
+|---|---|---|
+| `LUNADB_PORT` | `:5876` | Bind address (`host:port` or `:port`) for the TLS 1.2+ binary protocol server. |
+| `LUNADB_DATA_DIR` | `data` | Root directory for Pebble LSM storage (`pebble/`), `system_metadata.json`, and `tmp/`. |
+| `LUNADB_WORKER_POOL_SIZE` | `100` | Maximum concurrent client connections admitted simultaneously (non-blocking rejection when full). |
+| `LUNADB_LOG_LEVEL` | `info` | Structured JSON log level: `debug`, `info`, `warn`, or `error`. |
+| `LUNADB_LOG_MAX_SIZE_MB` | `100` | Maximum size in MiB of `logs/lunadb.log` before automatic log rotation. |
+| `LUNADB_LOG_MAX_BACKUPS` | `5` | Number of rotated log archives retained in `logs/`. |
+| `LUNADB_ROOT_PASSWORD` | `root` | Initial password for `root` on first primary bootstrap (strictly `<= 72` UTF-8 bytes; **must be changed in production**). |
+| `LUNADB_ADMIN_PASSWORD` | `admin` | Initial password for `admin` on first primary bootstrap (`<= 72` UTF-8 bytes; **must be changed in production**). |
+| `LUNADB_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown draining deadline for in-flight requests and background workers. |
+| `LUNADB_TLS_HANDSHAKE_TIMEOUT` | `10s` | Maximum time allowed for a client TLS handshake. |
+| `LUNADB_READ_TIMEOUT` | `30s` | Per-command socket read deadline. |
+| `LUNADB_WRITE_TIMEOUT` | `30s` | Per-response socket write deadline. |
+| `LUNADB_IDLE_TIMEOUT` | `5m` | Idle connection disconnect timeout. |
+| `LUNADB_CACHE_SIZE_MB` | `256` | Pebble Clock-Pro block cache size in MiB. |
+| `LUNADB_MEMTABLE_SIZE_MB` | `64` | Pebble MemTable write buffer size in MiB. |
+| `LUNADB_MAX_OPEN_FILES` | `1000` | Maximum open SSTable file descriptors in Pebble. |
+| `LUNADB_MIN_FREE_DISK_MB` | `512` | Anti-`ENOSPC` free disk space safety watermark in MiB (`0` disables). Rejects writes with `ERR_DISK_FULL` when breached. |
+| `LUNADB_MAX_QUERY_MEMORY_MB` | `64` | In-memory budget per query in MiB before rejecting (`ERR_RESOURCE_EXHAUSTED`) or spilling external sort runs (`allow_disk_use: true`). |
+| `LUNADB_MAX_QUERY_DURATION` | `30s` | Server-side cooperative timeout ceiling per query (`ERR_TIMEOUT`). |
+| `LUNADB_SLOW_QUERY_THRESHOLD` | `100ms` | Logs a structured slow-query warning whenever query execution exceeds this duration. |
+| `LUNADB_METRICS_ADDR` | `""` *(disabled)* | Optional bind address (e.g., `127.0.0.1:9100`) serving Prometheus `/metrics`, `/healthz`, and `/readyz`. |
+| `LUNADB_AUTH_CACHE_TTL` | `5m` | TTL for the generation-bound LRU cache of verified `bcrypt` credentials (cleared instantly on any auth/password mutation). |
+| `LUNADB_TOKEN_SECRET` | `""` *(random)* | Persistent HMAC-SHA256 signing secret for `CmdAuthToken` and `CmdTokenIssue` session tokens (random 32-byte key per boot if empty). |
+| `LUNADB_ROLE` | `primary` | Node replication role: `primary` (read/write) or `replica` (read-only WAL stream consumer). |
+| `LUNADB_REPL_ENABLED` | `false` | Persists committed batches to `NSRepl (0x05)` (auto-enabled whenever a replica connects or `LUNADB_WAL_ARCHIVE_DIR` is set). |
+| `LUNADB_PRIMARY_ADDR` | `""` | Primary server `host:port` dialed by a `replica` node. |
+| `LUNADB_REPL_USER` | `""` | Username used by a replica to authenticate to the primary (`root` or `_system:write`). |
+| `LUNADB_REPL_PASSWORD` | `""` | Password for `LUNADB_REPL_USER`. |
+| `LUNADB_REPL_SYNC_MODE` | `async` | Primary replication commit mode: `async` or `semi_sync` (waits for at least one replica ACK up to `LUNADB_REPL_SYNC_TIMEOUT`). |
+| `LUNADB_REPL_SYNC_TIMEOUT` | `5s` | Maximum wait before `semi_sync` falls back to local commit confirmation with a warning log. |
+| `LUNADB_REPL_CERT_PATH` | `certificates/server.crt` | CA/server PEM certificate path used by a replica to verify the primary's TLS identity. |
+| `LUNADB_REPL_INSECURE_SKIP_VERIFY` | `false` | Disables TLS certificate verification on replica-to-primary connections (testing only). |
+| `LUNADB_WAL_ARCHIVE_DIR` | `""` *(disabled)* | Directory where the background PITR archiver writes compressed `.lwal.zst` WAL segments. |
+| `LUNADB_RESTORE_FILE` | `""` *(disabled)* | Optional `.tar.zst` backup path restored automatically on startup and atomically renamed to `<file>.restored`. |
+| `LUNADB_RESTORE_TARGET_TIME` | `""` | Optional RFC3339 UTC timestamp ceiling for boot-time PITR WAL replay (requires `LUNADB_WAL_ARCHIVE_DIR`). |
+| `LUNADB_RESTORE_TARGET_LSN` | `0` | Optional monotonic LSN ceiling for boot-time PITR WAL replay (`0` disables LSN ceiling). |
 
 ---
 
-## 6. Complete Functional Reference (All 27 Commands)
+## 4. First Boot, Authentication, Fast-Auth & RBAC
 
-### Protocol Commands & Status Codes
+On first startup of a `primary` node, LunaDB bootstraps two default accounts in the protected `_system` collection:
 
-LunaDB uses a Little-Endian binary protocol over TLS 1.2+. Every request begins with a 1-byte `CommandType` opcode (`1..27`) followed by length-prefixed strings (`uint32` length + UTF-8 bytes) and/or BSON byte payloads (`uint32` length + BSON bytes). Every response returns a 1-byte `ResponseStatus` (`1..6`), a length-prefixed status message, and a length-prefixed data payload.
+| Account | Default Permissions | Restrictions |
+|---|---|---|
+| `root` | Full superuser across all collections, `_system`, backups, restore, compaction, password rotation, and replication streams. | **Strictly restricted to localhost** (`127.0.0.1` / `::1`). Remote logins as `root` are rejected. |
+| `admin` | `{"*": "write"}` — read/write access on all user collections. | **Isolated from system collections** (`_*`); cannot create users, rotate passwords, or run root-only server maintenance unless explicitly granted `_system:write`. |
 
-#### All 27 Opcodes (`internal/protocol/protocol.go`)
+### Granular RBAC Permissions
 
-| Opcode | Constant | Permission Required | TX-Capable | Behavior |
-|---:|---|---|:---:|---|
-| `1` | `CmdCollectionCreate` | `write` on collection | No | Creates a user collection (non-`_*`, `<= 255` chars) and registers its automatic `_id` index. |
-| `2` | `CmdCollectionDelete` | `write` on collection | No | Drops a collection, its catalog entry, and all associated secondary and case-folded indexes across shards. |
-| `3` | `CmdCollectionList` | Authenticated | No | Returns `{"list": [...]}` containing all user collections visible to the user (`read` or `write`). |
-| `4` | `CmdCollectionIndexCreate` | `write` on collection | No | Creates a typed B-Tree index (`_idx_*`) and case-folded index (`_idx_ci_*`) with atomic backfill of existing documents. |
-| `5` | `CmdCollectionIndexDelete` | `write` on collection | No | Removes an index (and its `_idx_ci_*` companion) from all shards and `_catalog`. `_id` cannot be deleted. |
-| `6` | `CmdCollectionIndexList` | `read` on collection | No | Returns `{"list": [...]}` of indexed fields for the collection (`StatusNotFound` if collection does not exist). |
-| `7` | `CmdCollectionItemSet` | `write` on collection | Yes | Atomic `MustNotExist` insert. Empty key auto-generates a UUID. Sets `_id`, `created_at`, `updated_at` (UTC) and returns the stored BSON document. |
-| `8` | `CmdCollectionItemSetMany` | `write` on collection | Yes | Bulk insert from BSON `{"array": [...]}` with duplicate-key protection and auto-UUIDs for missing `_id`. |
-| `9` | `CmdCollectionItemGet` | `read` on collection | Yes (RYW) | Point lookup by key. Returns stored BSON document or `StatusNotFound`. Observes uncommitted writes inside a transaction. |
-| `10` | `CmdCollectionItemDelete` | `write` on collection | Yes | Deletes a document by key and removes its index entries (`StatusNotFound` if missing outside a transaction). |
-| `11` | `CmdCollectionItemList` | **`root` only** | No | Streams all documents in a collection as `{"results": [...]}`. |
-| `12` | `CmdCollectionQuery` | `read` on collection (+ `read` on each `lookups[].from`) | No | Executes structured queries (filter, sort, pagination, projection, `COUNT`, `DISTINCT`, `GROUP BY`/aggregations, `HAVING`, 1-to-N `lookups`, `EXPLAIN`). |
-| `13` | `CmdCollectionItemDeleteMany` | `write` on collection | Yes | Deletes up to `100,000` keys in one call. |
-| `14` | `CmdCollectionItemUpdate` | `write` on collection | Yes | Shallow patch merge onto an existing document (`StatusNotFound` if missing). Preserves `_id` and `created_at`, refreshes `updated_at`, returns updated BSON doc outside TX. |
-| `15` | `CmdCollectionItemUpdateMany` | `write` on collection | Yes | Applies `{"array": [{"_id": "...", "patch": {...}}]}`. Returns `{"failed_keys": [...]}` if any keys failed or were not found. |
-| `16` | `CmdCollectionUpdateWhere` | `write` on collection | Yes | Queries matching keys and applies a shallow patch in bounded `10,000`-key chunks. |
-| `17` | `CmdCollectionDeleteWhere` | `write` on collection | Yes | Queries matching keys and deletes them in bounded `10,000`-key chunks. |
-| `18` | `CmdAuthenticate` | Pre-auth | No | Authenticates a session (`username <= 1024 B`, `password <= 72 B`). |
-| `19` | `CmdChangeUserPassword` | **`root` only** | No | Rotates a user's `bcrypt` password (`<= 72 B`) and bumps `globalAuthGeneration`. |
-| `20` | `CmdUserCreate` | `root` or `_system:write` | No | Atomically creates a new user (`MustNotExist`, `<= 72 B` password) with a permissions map and bumps `globalAuthGeneration`. |
-| `21` | `CmdUserUpdate` | `root` or `_system:write` | No | Replaces a non-`root` user's permissions map and bumps `globalAuthGeneration`. |
-| `22` | `CmdUserDelete` | `root` or `_system:write` | No | Deletes a non-`root` user and immediately revokes their active sessions via `globalAuthGeneration`. |
-| `23` | `CmdBackup` | **`root` only** | No | Takes an atomic, cross-shard hot unified backup into `backups/lunadb_backup_YYYYMMDD_HHMMSS_<usec>_<seq>.db`. |
-| `24` | `CmdRestore` | **`root` only** | No | Pre-validates and restores a backup file from `backups/`, re-shards across current `LUNADB_NUM_SHARDS`, aborts active TXs, reloads catalog, and bumps `globalAuthGeneration`. |
-| `25` | `CmdBegin` | Authenticated | Starts TX | Begins an isolated transaction on the connection and returns its TX ID bytes. |
-| `26` | `CmdCommit` | Authenticated | Ends TX | Atomically commits buffered writes (0-shard no-op, 1-shard 1PC, or multi-shard 2PC). |
-| `27` | `CmdRollback` | Authenticated | Ends TX | Aborts the active transaction and discards its write buffer. |
+User permission maps are `map[collectionName]level`:
+- `"read"` — allows `Get`, `Query` (including target collections in `lookups`), `IndexList`, `SchemaGet`, and `Analyze`.
+- `"write"` — implies `"read"` plus `Set`, `Update`, `Delete`, bulk/where mutations, `CollectionCreate`/`Delete`, `IndexCreate`/`Delete`, `SchemaSet`, and transactions.
+- `"*"` — wildcard matching all user collections (never matches system collections prefixed with `_`).
+- `"_system": "write"` — allows `UserCreate`, `UserUpdate`, and `UserDelete` on non-root accounts.
 
-#### Response Status Codes (`1..6`)
+### Password Limits, Fast-Auth & Instant Session Revocation
 
-| Code | Constant | Name | Meaning |
+- Passwords are hashed with `bcrypt` and strictly validated to **`<= 72` UTF-8 bytes** across `Authenticate`, `UserCreate`, and `ChangeUserPassword`.
+- `ChangeUserPassword` is **strictly `root`-only** (from localhost).
+- Any user deletion, permission update, or password rotation atomically increments `globalAuthGeneration`, **instantly revoking** every active TCP session, cached `bcrypt` verification entry, and signed HMAC-SHA256 token on the next command.
+- **Fast-Auth (`CmdTokenIssue` / `CmdAuthToken`):** An authenticated client can request a short-lived HMAC-SHA256 session token (default 300s) and reuse it on subsequent connections or serverless invocations without paying `bcrypt` CPU latency.
+
+---
+
+## 5. Protocol v2 & Complete Functional Reference (Opcodes 1–37)
+
+LunaDB speaks a compact Little-Endian binary protocol over TLS 1.2+. Protocol v2 is **100% backward compatible** with v1 clients: legacy clients sending opcodes `1..27` directly work seamlessly, while v2 clients send `CmdHello (28)` before authentication to negotiate structured error payloads and discover server role, version, cluster ID, and capabilities.
+
+### Protocol Command Summary
+
+| Opcode | Command | Required Permission | Description |
 |---:|---|---|---|
-| `1` | `StatusOk` | `OK` | Command succeeded. |
-| `2` | `StatusNotFound` | `NOT_FOUND` | Requested collection, item, user, index, or backup does not exist. |
-| `3` | `StatusError` | `ERROR` | Server-side execution error (e.g., duplicate key on `Set`, transaction commit failure, I/O error). |
-| `4` | `StatusBadCommand` | `BAD_COMMAND` | Malformed wire frame or unknown opcode. **The server immediately closes the TCP socket.** |
-| `5` | `StatusUnauthorized` | `UNAUTHORIZED` | Missing authentication, insufficient RBAC permission, or revoked session (`"Session invalidated..."` closes the socket). |
-| `6` | `StatusBadRequest` | `BAD_REQUEST` | Invalid arguments, query syntax, collection name, or limit violation (connection remains open). |
+| `1` | `CmdAuthenticate` | Pre-auth | Authenticate with `username` + `password` (`bcrypt` + generation-bound LRU cache). |
+| `2` | `CmdCollectionCreate` | `col:write` | Create a collection in the catalog. |
+| `3` | `CmdCollectionDelete` | `col:write` | Delete a collection and reclaim all data/index keys via `DeleteRange`. |
+| `4` | `CmdCollectionList` | Any authenticated | List all user collections visible to the caller. |
+| `5` | `CmdCollectionItemSet` | `col:write` | Insert a document (`MustNotExist`; auto-generates UUID v4 if key is empty). |
+| `6` | `CmdCollectionItemSetMany` | `col:write` | Atomic bulk insert (`MustNotExist` per item, deduplicates existing keys). |
+| `7` | `CmdCollectionItemGet` | `col:read` | Point lookup by `_id` (supports Read-Your-Own-Writes inside active `Tx`). |
+| `8` | `CmdCollectionItemDelete` | `col:write` | Delete a single document and all of its secondary index entries. |
+| `9` | `CmdCollectionItemDeleteMany` | `col:write` | Atomic bulk delete (up to `100,000` keys per request). |
+| `10` | `CmdCollectionItemUpdate` | `col:write` | Shallow partial patch (preserves `_id` and `created_at`, refreshes `updated_at`). |
+| `11` | `CmdCollectionItemList` | `root` | Stream all documents in a collection. |
+| `12` | `CmdCollectionQuery` | `col:read` (+ lookup targets) | Full query engine (`filter`, `order_by`, `limit`, `offset`, `projection`, `count`, `distinct`, `group_by`, `aggregations`, `having`, `lookups`, `explain`, `after_cursor`, `max_time_ms`, `allow_disk_use`). |
+| `13` | `CmdCollectionIndexCreate` | `col:write` | Create a single-field ascending index with online 3-phase backfill. |
+| `14` | `CmdCollectionIndexDelete` | `col:write` | Delete an index by field or name and remove its key ranges. |
+| `15` | `CmdCollectionIndexList` | `col:read` | List ready indexes on a collection. |
+| `16` | `CmdBegin` | Any authenticated | Start an MVCC Snapshot Isolation transaction. |
+| `17` | `CmdCommit` | Active `Tx` | Atomically validate MVCC write-write conflicts and commit via `pebble.Sync`. |
+| `18` | `CmdRollback` | Active `Tx` | Discard staged writes and release the Pebble snapshot. |
+| `19` | `CmdChangeUserPassword` | `root` (localhost) | Rotate a user's password and invalidate active sessions. |
+| `20` | `CmdUserCreate` | `root` or `_system:write` | Create a new RBAC user. |
+| `21` | `CmdUserDelete` | `root` or `_system:write` | Delete a non-root user and revoke active sessions. |
+| `22` | `CmdUserUpdate` | `root` or `_system:write` | Replace a non-root user's permissions map and revoke sessions. |
+| `23` | `CmdBackup` | `root` | Trigger a non-blocking online `.tar.zst` backup with SHA-256 manifest. |
+| `24` | `CmdRestore` | `root` | Verify SHA-256 and atomically restore a `.tar.zst` archive from `backups/`. |
+| `25` | `CmdCollectionItemUpdateMany` | `col:write` | Atomic bulk partial update returning partial `failed_keys` if any keys are missing or violate constraints. |
+| `26` | `CmdCollectionUpdateWhere` | `col:write` | Query-matched atomic bulk patch. |
+| `27` | `CmdCollectionDeleteWhere` | `col:write` | Query-matched atomic bulk delete. |
+| `28` | `CmdHello` | Pre-auth | Negotiate Protocol v2 capabilities (`structured_errors`, `index_v2`, `schema`, `tx_options`, `auth_token`, `cursor`, `analyze`, `compact`). |
+| `29` | `CmdIndexCreateEx` | `col:write` | Create an industrial v2 index (`UNIQUE`, composite `ASC/DESC`, covering `include`, `multikey`, `partial_filter`, `ttl_seconds`). |
+| `30` | `CmdCollectionSchemaSet` | `col:write` | Set or clear (empty payload) optional BSON schema validation on a collection. |
+| `31` | `CmdCollectionSchemaGet` | `col:read` | Retrieve the configured BSON schema (`StatusNotFound` if unset). |
+| `32` | `CmdBeginEx` | Any authenticated | Start an MVCC transaction with explicit `TxOptions` (`read_only`, `timeout_ms`, `max_write_bytes`). |
+| `33` | `CmdAuthToken` | Pre-auth | Fast-Auth using an HMAC-SHA256 signed session token. |
+| `34` | `CmdTokenIssue` | Any authenticated | Issue a signed HMAC-SHA256 session token for the current user (`ttlSeconds`). |
+| `35` | `CmdAnalyze` | `col:read` | Compute and persist collection/index statistics (`doc_count`, NDV, MCV, histograms) in `_stats`. |
+| `36` | `CmdCompact` | `root` | Trigger online Pebble LSM compaction on a collection or the entire database (empty name). |
+| `37` | `CmdReplStream` | `root` or `_system:write` | Upgrade connection to Primary-Replica WAL streaming (`Checkpoint()` snapshot + live LSN records + ACKs). |
+
+### Response Statuses & Structured Error Codes
+
+Every command returns a 1-byte `ResponseStatus` (`1 = OK`, `2 = NOT_FOUND`, `3 = ERROR`, `4 = BAD_COMMAND`, `5 = UNAUTHORIZED`, `6 = BAD_REQUEST`). When Protocol v2 `"structured_errors"` is negotiated, non-OK responses include a BSON `StructuredError` payload (`{ code, message, retryable, details }`):
+
+| Structured Code | Wire Status | Retryable | Meaning |
+|---|---|---|---|
+| `ERR_MVCC_CONFLICT` | `StatusError` | `true` | Concurrent write-write conflict detected at `Commit` (First-Committer-Wins). |
+| `ERR_UNIQUE_VIOLATION` | `StatusBadRequest` | `false` | Insert or update violated a `UNIQUE` simple or composite index. |
+| `ERR_SCHEMA_VIOLATION` | `StatusBadRequest` | `false` | Document failed collection BSON schema validation (`mode: "strict"`). |
+| `ERR_KEY_EXISTS` | `StatusBadRequest` | `false` | `Set` attempted to overwrite an existing `_id` (`MustNotExist`). |
+| `ERR_READ_ONLY_TX` | `StatusBadRequest` | `false` | Write attempted inside a `read_only: true` transaction. |
+| `ERR_READ_ONLY_REPLICA` | `StatusError` | `false` | Write or DDL attempted on a node running with `LUNADB_ROLE=replica`. |
+| `ERR_RESOURCE_EXHAUSTED` | `StatusError` | `false` | Query exceeded `LUNADB_MAX_QUERY_MEMORY_MB` (with `allow_disk_use: false`) or transaction exceeded `max_write_bytes`. |
+| `ERR_TIMEOUT` | `StatusError` | `true` | Query exceeded `max_time_ms` / `LUNADB_MAX_QUERY_DURATION` or transaction timed out. |
+| `ERR_DISK_FULL` | `StatusError` | `false` | Free disk space fell below `LUNADB_MIN_FREE_DISK_MB`. |
+| `ERR_AUTH_INVALID` | `StatusUnauthorized` | `false` | Invalid credentials, expired token, or session invalidated by `globalAuthGeneration`. |
 
 ---
 
-### Collections & Indexes
+### Collections, Industrial Indexes v2 & Schema Validation
 
-- **Collection names:** Must be non-empty, `<= 255` characters, and cannot start with `_` (reserved for internal system/index buckets). Underscores inside names (e.g., `order_items_2026`) are fully supported.
-- **Automatic `_id` index:** Every collection automatically receives an `_id` index upon creation.
-- **Secondary index creation (`CmdCollectionIndexCreate`):** Atomically creates both `_idx_<len>:<col>_<field>` and `_idx_ci_<len>:<col>_<field>` and backfills all existing documents across every shard. Dot-notation fields (e.g., `"meta.tier"`) are supported for indexing and querying.
-
----
-
-### Single & Bulk CRUD
-
-- **`Set` (`CmdCollectionItemSet`):**
-  - Strictly enforces **`MustNotExist`**: if the explicit key already exists, the server returns `StatusError` (`"already exists"`). Use `Update` to modify existing documents.
-  - Passing an empty key (`""`) instructs the server to generate a unique UUIDv4 as `_id` (retrying up to 5 times on collision).
-  - Automatically populates `_id`, `created_at` (UTC), and `updated_at` (UTC) and returns the persisted BSON document.
-- **`Get` (`CmdCollectionItemGet`):**
-  - Returns the stored BSON document (`StatusOk`) or `StatusNotFound` if the key does not exist.
-  - Inside an active transaction, returns uncommitted writes from the transaction buffer (**Read-Your-Own-Writes**), including `StatusNotFound` for keys deleted within the same transaction.
-- **`Update` (`CmdCollectionItemUpdate`):**
-  - Performs a **shallow merge** of top-level patch fields onto the existing document.
-  - Protects `_id` and `created_at` from modification and automatically updates `updated_at` (UTC).
-  - Atomically removes stale secondary index entries and inserts updated ones.
-  - Outside a transaction, returns the full updated BSON document in the response payload.
-- **`Delete` (`CmdCollectionItemDelete`):**
-  - Removes the document and all of its secondary/case-folded index entries. Returns `StatusNotFound` if the key does not exist outside a transaction.
-- **`SetMany` (`CmdCollectionItemSetMany`):**
-  - Accepts a BSON document wrapping an array: `{"array": [doc1, doc2, ...]}`.
-  - Assigns UUIDs to items without `_id`, deduplicates keys, and persists batches per shard.
-- **`UpdateMany` (`CmdCollectionItemUpdateMany`):**
-  - Accepts `{"array": [{"_id": "key1", "patch": {"status": "shipped"}}, ...]}`.
-  - If any keys fail or do not exist, the response payload includes `{"failed_keys": ["missing_key", ...]}` while valid keys are updated.
-- **`DeleteMany` (`CmdCollectionItemDeleteMany`):**
-  - Deletes up to **`100,000` keys** in a single command (`MaxDeleteKeysCount`).
-- **`UpdateWhere` & `DeleteWhere` (`CmdCollectionUpdateWhere`, `CmdCollectionDeleteWhere`):**
-  - Evaluates a standard `Query` filter and streams matching keys in bounded **`10,000`-key chunks** to avoid OOM spikes on large collections.
-- **`CollectionItemList` (`CmdCollectionItemList`):**
-  - Strictly **`root`-only**. Streams every document in the collection wrapped in `{"results": [...]}`.
-
----
-
-### Query Engine
-
-Queries are serialized as BSON documents matching `handler.Query`:
+#### Industrial Index Specification (`CmdIndexCreateEx`)
 
 ```json
 {
-  "filter": { ... },
-  "order_by": [{ "field": "amount", "direction": "desc" }],
-  "limit": 50,
-  "offset": 0,
-  "projection": ["_id", "customer_id", "amount", "meta.tier"],
-  "count": false,
-  "distinct": "",
-  "group_by": [],
-  "aggregations": {},
-  "having": {},
-  "lookups": [],
-  "explain": false
+  "name": "idx_org_score_cov",
+  "fields": [
+    { "field": "org", "direction": "asc" },
+    { "field": "score", "direction": "desc" }
+  ],
+  "unique": false,
+  "unique_nulls_distinct": true,
+  "include": ["email", "tier"],
+  "multikey": false,
+  "partial_filter": { "field": "active", "op": "=", "value": true },
+  "ttl_seconds": 0
 }
 ```
 
-#### `limit` and Default `order_by` Semantics
+- **`unique` & `unique_nulls_distinct`:** Enforced atomically within the same `pebble.Batch` under striped locks. By default (`unique_nulls_distinct: true`), multiple `null` or missing values are permitted (matching SQL/PostgreSQL `UNIQUE`); set `unique_nulls_distinct: false` to allow at most one `null`.
+- **Composite `ASC`/`DESC`:** Bitwise-inverted (`^byte`) encoding for `DESC` fields preserves strict cross-type ordering (`Null < Number (18B exact > 2^53) < String (null-escaped) < Bool < DateTime`) with zero terminator collisions.
+- **Covering Indexes (`include`):** Stores projected non-key fields inline inside the index entry value so queries projecting only indexed + included fields + `_id` execute with **zero `NSData` lookups**.
+- **Multikey (`multikey: true`):** Indexes each scalar element of an array field (e.g., `tags: ["go", "lsm"]`) so equality and `in` filters use the index directly.
+- **Partial (`partial_filter`):** Indexes only documents matching the filter AST, minimizing storage and write amplification.
+- **TTL (`ttl_seconds > 0`):** Automatically expires documents whose indexed `DateTime` field is older than `ttl_seconds` via a bounded incremental background worker.
 
-- **Document queries** (queries without `count`, `distinct`, `group_by`, or `aggregations`):
-  - If `limit` is omitted (`nil`) or exceeds `1000`, the server automatically defaults/caps `limit` to **`1000`**.
-  - Passing an explicit **`"limit": 0`** returns an empty result array `[]` (never falls back to `1000`).
-  - If `order_by` is omitted, the server defaults to `[{"field": "_id", "direction": "asc"}]` for deterministic pagination across shards.
-- **Analytical queries** (`count`, `distinct`, `group_by`, `aggregations`):
-  - Never truncated by the `1000`-row cap unless you explicitly supply `limit` (and optional `offset`/`order_by`).
+#### Optional BSON Schema Validation (`CmdCollectionSchemaSet`)
 
-#### All 11 Leaf Filter Operators
+```json
+{
+  "mode": "strict",
+  "required": ["email", "price"],
+  "properties": {
+    "email": { "type": "string" },
+    "status": { "type": "string", "enum": ["open", "paid", "void"] },
+    "price": { "type": "number", "min": 0, "max": 1000000 }
+  },
+  "additional_properties": false
+}
+```
 
-Leaf conditions use `{ "field": "<path>", "op": "<operator>", "value": <val> }` (no `$` prefixes). Nested document fields are accessed via dot-notation (e.g. `"meta.score"`).
+Supported BSON types in `properties.<field>.type`: `"string"`, `"number"`, `"int"`, `"int64"`, `"double"`, `"bool"`, `"date"`, `"array"`, `"object"`, `"binary"`, `"null"`. Set `"mode": "warn"` to log violations without rejecting writes, or pass an empty payload to clear the schema.
 
-| Operator | Syntax / `value` Type | Notes |
-|---|---|---|
-| `"="` | Any BSON scalar (or `null`) | Strict type equality (no string-to-number coercion; exact `int64`/`float64` comparison). Uses secondary index when present. |
-| `"!="` | Any BSON scalar | Strict inequality within comparable types. |
-| `">"` | Number, String, Bool, DateTime | Strict same-category comparison. Uses B-Tree index range scan. |
-| `">="` | Number, String, Bool, DateTime | Inclusive lower bound. Uses B-Tree index range scan. |
-| `"<"` | Number, String, Bool, DateTime | Exclusive upper bound. Uses B-Tree index range scan. |
-| `"<="` | Number, String, Bool, DateTime | Inclusive upper bound. Uses B-Tree index range scan. |
-| `"like"` | String pattern | **Case-insensitive.** `%` is the multi-character wildcard (`"pre%"`, `"%suf"`, `"%mid%"`). **`_` is matched literally** (not a single-character wildcard). Uses the `_idx_ci_` case-folded index for `'prefix%'` patterns of any length in O(1) per shard; falls back to zero-alloc fast matchers or bounded LRU regex cache (512 entries) for `%mid%`/`%suf`. |
-| `"in"` | Array `[v1, v2, ...]` | Matches if the field strictly equals any element in the list. |
-| `"between"` | 2-element Array `[low, high]` | Inclusive range `low <= field <= high`. Uses B-Tree index range scan. |
-| `"is null"` | *(omit `value`)* | Matches documents where the field is missing or explicitly `null`. |
-| `"is not null"` | *(omit `value`)* | Matches documents where the field exists and is non-`null`. |
+---
 
-#### All 3 Logical Operators (`and`, `or`, `not`)
+### Single & Bulk CRUD Operations
 
-Logical operators can be nested arbitrarily (no `$` prefix):
+- **`Set`:** Strict `MustNotExist` semantics (`ERR_KEY_EXISTS` on duplicate key). Passing an empty key auto-generates a UUID v4 `_id`. Automatically injects `created_at` and `updated_at` UTC timestamps.
+- **`Get`:** O(1) Bloom-filtered point lookup in Pebble (`~0.02 ms` p50). Inside an active transaction, serves **Read-Your-Own-Writes** from the transaction write buffer overlaid on the transaction's `pebble.Snapshot`.
+- **`Update`:** Shallow top-level merge preserving `_id` and `created_at`, updating `updated_at`, re-validating schema and `UNIQUE` constraints, and updating only modified index entries.
+- **`SetMany` / `UpdateMany` / `DeleteMany`:** Each executes as a **single atomic `pebble.Batch` + 1 `fsync`**. `UpdateMany` returns `{ "failed_keys": [...] }` when specific keys are missing or violate constraints while committing valid updates.
+- **`UpdateWhere` / `DeleteWhere`:** Evaluates a full `Query` and applies mutations atomically.
+
+---
+
+### Query Engine, External Sort, Keyset Cursors & EXPLAIN
+
+#### Complete `Query` Document Structure
 
 ```json
 {
   "filter": {
     "and": [
       { "field": "status", "op": "=", "value": "paid" },
-      {
-        "or": [
-          { "field": "meta.tier", "op": "in", "value": ["gold", "platinum"] },
-          { "field": "amount", "op": "between", "value": [500, 2000] }
-        ]
-      },
-      {
-        "not": { "field": "email", "op": "like", "value": "%@blocked.test" }
-      }
+      { "field": "amount", "op": "between", "value": [100, 5000] },
+      { "field": "meta.tier", "op": "in", "value": ["pro", "enterprise"] },
+      { "not": { "field": "code", "op": "like", "value": "TEST%" } }
     ]
-  }
-}
-```
-
-#### `ORDER BY`, `LIMIT`, `OFFSET` & `projection`
-
-- `order_by`: Array of `{"field": "<path>", "direction": "asc" | "desc"}`. When sorting by a single indexed field whose filter bounds are fully satisfied by that index, LunaDB uses the **B-Tree Order Scan Fast Path** with **Index-Only Offset Skipping** (skipping `offset` keys in the shard merge without reading or decompressing the skipped documents from disk).
-- `projection`: Explicit list of field paths to include in returned documents (supports nested dot-notation like `"meta.tier"`). **`_id` is included only if explicitly listed in `projection`.**
-
-#### `COUNT(*)`, `DISTINCT`, `GROUP BY`, Aggregations & `HAVING`
-
-- **`COUNT(*)`:** Set `"count": true` (with optional `"filter"`). Returns `{"results": {"count": 42}}`.
-- **`DISTINCT`:** Set `"distinct": "country"` (with optional `"filter"`, `"order_by"`, `"limit"`, `"offset"`). Uses an **Index-Only Distinct Scan** when unfiltered on an indexed field. Returns `{"results": ["AR", "CO", "US"]}` (or `[]` when empty).
-- **`GROUP BY` + 5 Aggregations + `HAVING`:**
-  - Supported aggregation functions (`func`): `"count"`, `"sum"`, `"avg"`, `"min"`, `"max"`.
-  - Unfiltered single-field `GROUP BY` with only `count("*")` runs as an **Index-Only Group-By Scan** when indexed.
-  - Pure unfiltered aggregations execute via **64-way Lock-Striped Parallel Streaming**.
-  - Empty aggregation results return an empty array `[]`.
-
-```json
-{
-  "filter": { "field": "status", "op": "!=", "value": "cancelled" },
-  "group_by": ["country"],
-  "aggregations": {
-    "order_count": { "func": "count", "field": "*" },
-    "total_sales": { "func": "sum", "field": "amount" },
-    "avg_order":   { "func": "avg", "field": "amount" },
-    "min_order":   { "func": "min", "field": "amount" },
-    "max_order":   { "func": "max", "field": "amount" }
   },
-  "having": { "field": "total_sales", "op": ">=", "value": 1000 },
-  "order_by": [{ "field": "total_sales", "direction": "desc" }]
-}
-```
-
-#### 1-to-N `lookups` (Single & Chained Joins)
-
-`lookups` performs server-side left-outer 1-to-N joins. Each stage **always** populates the `as` field with an **array** (`[]` when no foreign documents match). The authenticated user must hold `read` permission on every `from` collection (validated before execution). Chained joins can reference fields populated by earlier stages using dot-notation.
-
-```json
-{
-  "filter": { "field": "status", "op": "=", "value": "paid" },
+  "order_by": [{ "field": "amount", "direction": "desc" }],
+  "limit": 50,
+  "offset": 0,
+  "after_cursor": "",
+  "projection": ["_id", "customer_id", "amount", "meta.tier"],
   "lookups": [
-    {
-      "from": "customers",
-      "localField": "customer_id",
-      "foreignField": "_id",
-      "as": "customer_docs"
-    },
-    {
-      "from": "regions",
-      "localField": "customer_docs.region_id",
-      "foreignField": "_id",
-      "as": "region_docs"
-    }
+    { "from": "customers", "localField": "customer_id", "foreignField": "_id", "as": "customer" }
   ],
-  "limit": 20
+  "max_time_ms": 5000,
+  "allow_disk_use": true,
+  "explain": false
 }
 ```
 
-#### Execution Plans (`EXPLAIN`)
+- **All 11 Leaf Operators:** `=`, `!=`, `>`, `>=`, `<`, `<=`, `like` (case-insensitive: `'prefix%'` uses `_idx_ci_` O(1) range scan; `'%mid%'`, `'%suffix'`, `_` use regex), `in`, `between` (`[low, high]` inclusive), `is null`, `is not null`. All field paths support nested dot notation (`"meta.score"`).
+- **All 3 Logical Operators:** `and` (array of sub-filters), `or` (array of sub-filters; uses union Index Merge when branches are indexed), `not` (single sub-filter).
+- **`limit` Behavior:** Defaults to `1000` when omitted. Explicitly passing `limit: 0` returns an empty array `[]` cleanly.
+- **`projection`:** Explicit field list (including dot-notation paths). `_id` is included only if requested. When all projected fields are covered by the selected index + `include` columns, LunaDB executes a zero-`NSData`-read **Covering Index Scan**.
+- **`count`, `distinct`, `group_by` + `aggregations` + `having`:**
+  - `count: true` streams counts in O(1) RAM and returns `{"results": {"count": N}}`.
+  - `distinct: "field"` uses an index-only fast path when indexed and returns `{"results": [...]}` (always `[]` when empty, never `null`).
+  - `group_by` + `aggregations` supports all 5 functions (`count`, `sum`, `avg`, `min`, `max`), post-aggregation `having` filters, and lock-free parallel scanning across Pebble key sub-ranges when unfiltered.
+- **1-to-N `lookups`:** Supports single and chained joins. The `as` target field is **always an array** (`[]` when no foreign rows match). Enforces RBAC `read` checks on every referenced collection.
+- **Keyset Cursor Pagination (`after_cursor` / `next_cursor`):** For ordered indexed queries, LunaDB emits an opaque `next_cursor` string in the response envelope. Passing it back as `after_cursor` seeks directly into Pebble in **O(log N)** without scanning or skipping `OFFSET` rows.
+- **External K-Way Merge Sort (`allow_disk_use`):** When an unindexed `ORDER BY` exceeds `LUNADB_MAX_QUERY_MEMORY_MB`, setting `allow_disk_use: true` spills sorted runs into `data/tmp/` and streams a K-way merge; with `allow_disk_use: false` (default), LunaDB rejects the query cleanly with `ERR_RESOURCE_EXHAUSTED` instead of crashing with OOM.
+- **`EXPLAIN` Output Fields:** Setting `"explain": true` returns the execution plan without modifying data, including `strategy` (`Index Scan`, `Covering Index Scan`, `Case-Insensitive Index Scan`, `Index Merge (OR)`, `Index-Only Distinct`, `Full Scan`, etc.), `index_used`, `case_insensitive_index`, `covering_index`, `order_by_index_scan`, `index_only_offset_skip`, `stats_available`, `estimated_doc_count`, `scanned_keys`, and `docs_fetched`.
 
-Set `"explain": true` on any `Query` to inspect the optimizer's chosen plan without returning document rows:
+---
 
-```json
-{
-  "filter": { "field": "code", "op": "like", "value": "ORD-004%" },
-  "explain": true
-}
-```
+### BSON Type Fidelity & Protocol Limits
 
-Example response inside `results[0]`:
+- **Strict Type Ordering (Zero Implicit Coercion):** `Null < Number < String < Bool < DateTime`. Numbers (`int32`, `int64`, `float64`) use an exact 18-byte index encoding that preserves full precision for **`int64 > 2^53`** (up to `±9,223,372,036,854,775,807`).
+- **Native Types Preserved:** `int64` (`> 2^53`), `float64`, UTF-8/Unicode strings, booleans, UTC `DateTime`, `null`, `Binary`, nested documents, and arrays.
 
-```json
-{
-  "collection": "orders",
-  "index_only_scan": false,
-  "index_only_offset_skip": false,
-  "case_insensitive_index": true,
-  "scan_type": "Case-Insensitive Index Prefix Scan",
-  "index_used": "code",
-  "estimated_filter_cost": 100,
-  "used_index_merge": false,
-  "execution_time": "31.2µs"
-}
-```
-
-| `EXPLAIN` Field | Type | Description |
+| Protocol Limit | Value | Scope |
 |---|---|---|
-| `collection` | `string` | Target collection name. |
-| `scan_type` | `string` | Selected plan: `"Index-Only Distinct Scan"`, `"Index-Only Group-By Scan"`, `"Streaming Aggregation Scan (Lock-Striped)"`, `"B-Tree Order Scan (Deep Pagination Fast Path)"`, `"Index Merge (OR) Scan"`, `"Case-Insensitive Index Prefix Scan"`, `"Index Lookup Scan"`, `"Full Table Scan (Filtered)"`, or `"Full Table Scan (Sequential)"`. |
-| `index_used` | `string` | Indexed field name(s) selected by the optimizer (comma-separated on `OR` Index Merge; empty on full scans). |
-| `index_only_scan` | `bool` | `true` when answered solely from secondary index buckets without reading document payloads. |
-| `index_only_offset_skip` | `bool` | `true` when `OFFSET` rows are skipped purely inside the indexed K-Way Merge without reading/decompressing skipped documents. |
-| `case_insensitive_index` | `bool` | `true` when a `LIKE 'prefix%'` predicate uses the auxiliary `_idx_ci_` case-folded B-Tree index. |
-| `used_index_merge` | `bool` | `true` when an `or` query merges multiple secondary indexes. |
-| `estimated_filter_cost` | `int` | Estimated index cardinality cost for the filter (`0` if not evaluated). |
-| `execution_time` | `string` | Duration taken to plan/estimate the query. |
+| Max key / auth field length | `1 KiB` (`1,024 B`) | `_id`, collection names, usernames |
+| Max `bcrypt` password length | `72 B` | UTF-8 byte length across Auth / UserCreate / ChangePassword |
+| Max pre-auth `CmdHello` payload | `64 KiB` | Pre-auth handshake protection |
+| Max pre-auth `CmdAuthToken` length | `4 KiB` | Signed HMAC token cap |
+| Max single BSON payload | `32 MiB` | Single document / query / response payload |
+| Max decompressed envelope | `64 MiB` | Anti-zip-bomb limit |
+| Max `DeleteMany` key count | `100,000` | Bulk delete cap per frame |
+| Max total wire frame size | `160 MiB` | Aggregate request/response frame limit |
 
 ---
 
-### BSON Data Types & Protocol Limits
+### MVCC Snapshot Isolation Transactions
 
-#### Supported BSON Types & Strict Comparison Rules
-
-- **Native BSON types:** `int32`, **`int64` (exact precision beyond `2^53`, e.g., Snowflake IDs up to `±9223372036854775807`)**, `float64`, UTF-8 `string`, `bool`, UTC `DateTime`, `null`, `Binary`, nested documents, and arrays.
-- **Zero type coercion:** `"42"` never equals `42`, and `true` never equals `1`. Within the numeric category, `int32`, `int64`, and `float64` are compared with exact mathematical precision (`compareInt64WithFloat64` avoids `float64` rounding loss above `2^53`).
-- **Canonical cross-category sort order** (matching on-disk index bytes 1:1): `Null < Number < String < Bool < DateTime < Other`.
-
-#### Anti-OOM & Security Protocol Limits
-
-| Limit | Constant | Value | Scope |
-|---|---|---:|---|
-| Auth field max length | `MaxAuthFieldLen` | `1 KB` (`1,024 B`) | `username` / `password` wire framing |
-| Password max length | `MaxBcryptPasswordBytes` | `72 B` | `bcrypt` UTF-8 byte ceiling (enforced on auth, create, rotate) |
-| Username max length | `MaxUsernameLen` | `128 B` | Validated on user creation/updates |
-| Collection name max length | `MaxCollectionNameLen` | `255 B` | User collection names (no leading `_`) |
-| Document key max length | `MaxBboltKeySize` | `32 KB` (`32,768 B`) | `_id` key size limit in `bbolt` |
-| String argument max length | `MaxStringLen` | `32 MB` | General protocol string arguments |
-| Binary/BSON argument max length | `MaxBytesLen` | `64 MB` | Single BSON payload frame argument |
-| Max decompressed record size | `DefaultMaxDecompressedSize` | `64 MB` | Anti-zip-bomb ceiling when reading `zlib`-compressed records |
-| Max keys in `DeleteMany` | `MaxDeleteKeysCount` | `100,000` | Key array count limit |
-| Max total payload per frame | `MaxTotalPayloadLen` | `160 MB` | Aggregate frame payload limit |
-
----
-
-### ACID Transactions (1PC / 2PC)
-
-1. **`CmdBegin` (`25`):** Opens a connection-scoped transaction and returns its TX ID. Only one active transaction may exist per connection at a time.
-2. **Transactional Operations & Read-Your-Own-Writes:** `Set`, `SetMany`, `Update`, `UpdateMany`, `Delete`, `DeleteMany`, `UpdateWhere`, and `DeleteWhere` buffer mutations in the transaction's write set. Calling `Get` (`CmdCollectionItemGet`) inside the transaction reads the uncommitted write buffer first (RYW), while other concurrent connections continue seeing only previously committed data.
-3. **`CmdCommit` (`26`):**
-   - **0 shards modified:** Completes in memory.
-   - **1 shard modified (1PC Fast-Path):** Commits all folded document writes and index updates in a single atomic `bbolt.Update` (`1 fsync`), skipping coordinator WAL writes.
-   - **2+ shards modified (Full 2PC):** Runs Phase 1 (`_2pc_prepared` + WAL `PREPARED`), commits WAL `COMMITTED` with a monotonic LSN, executes Phase 2 across shards in ascending lock order, and finalizes WAL `DONE`.
-4. **`CmdRollback` (`27`):** Discards buffered writes and closes the transaction.
-5. **Error Handling Contract:**
-   - **Logical server errors** (`StatusError`, `StatusNotFound`, `StatusBadRequest`, non-revocation `StatusUnauthorized`) keep the transaction **open** and the TCP connection **alive** so the client can explicitly invoke `Rollback`.
-   - **Transport/framing errors, `StatusBadCommand`, or revoked sessions** close the socket, causing the server to automatically roll back the abandoned transaction.
-
----
-
-### Backup & Restore
-
-- **Online Hot Backup (`CmdBackup`, `root` only):**
-  - Acquires an exclusive global barrier, snapshots all shards and metadata consistently into a single unified `bbolt` file in `backups/lunadb_backup_YYYYMMDD_HHMMSS_<usec>_<seq>.db`, and resumes normal traffic immediately.
-- **Online Restore (`CmdRestore <filename>`, `root` only):**
-  - Strictly validates `<filename>` to stay within `backups/` (rejecting path traversal, slashes, or symlinks outside the directory).
-  - Pre-validates the entire backup archive before modifying any live shard.
-  - Aborts active transactions, wipes and re-shards all data across the server's configured `LUNADB_NUM_SHARDS`, auto-migrates/rebuilds secondary and case-folded indexes, reloads the collection catalog, and increments `globalAuthGeneration` to invalidate stale sessions.
-- **Boot-Time Restore (`LUNADB_RESTORE_FILE`):**
-  - Set `LUNADB_RESTORE_FILE=backups/<filename>.db` in `.env` (useful when changing `LUNADB_NUM_SHARDS` on a fresh `data/` directory).
-  - Restores and re-shards before opening the TLS listener, then renames the source file to `<filename>.db.restored` so subsequent restarts do not overwrite newer data.
-
----
-
-## 7. Interactive CLI Client
-
-LunaDB ships with an interactive TLS CLI client (`./bin/lunadb-client`) featuring Tab autocompletion, quoted/inline JSON parsing, `.json` file loading, exact `int64 > 2^53` preservation, masked password prompts, transaction state indicators (`admin[TX]> `), and sensitive-command history filtering.
-
-**Local connection (prompts securely for password):**
-
-```bash
-./bin/lunadb-client -u admin
+```text
+Begin / BeginEx(TxOptions)
+  ├── CollectionItemGet       (Read-Your-Own-Writes overlaid on pebble.Snapshot)
+  ├── Set / Update / Delete   (buffered in transaction write-set, capped by max_write_bytes)
+  ├── SetMany / UpdateMany / DeleteMany / UpdateWhere / DeleteWhere
+  └── Commit (MVCC write-write check + atomic pebble.Sync)  OR  Rollback
 ```
 
-**Inside Docker (as `root` over `localhost`):**
+- **Logical Error vs. Transport Error:** A logical server error inside a transaction (e.g., `StatusNotFound`, `ERR_SCHEMA_VIOLATION`, `ERR_KEY_EXISTS`) keeps the transaction open and the socket alive so the caller can explicitly `Rollback()`. Only a transport/framing error, `StatusBadCommand`, or invalidated session closes the socket and aborts the server-side transaction automatically.
+- **First-Committer-Wins:** If two concurrent transactions modify the same key, the first to commit succeeds and the second fails deterministically with `ERR_MVCC_CONFLICT` (`retryable: true`). Official connectors provide `RunInTx` / `runInTx` with automatic exponential jittered retry.
 
-```bash
-docker exec -it <container-id> lunadb-client -u root
+---
+
+### High Availability (Primary-Replica), Hot Backups & PITR
+
+#### Online `.tar.zst` Hot Backups
+
+Running `CmdBackup` (`root` only) creates an ephemeral Pebble `Checkpoint()` (instantaneous hardlinks, zero read/write downtime), compresses it into `backups/backup_YYYYMMDD_HHMMSS.tar.zst` with an embedded SHA-256 `manifest.json`, syncs the parent directory, and removes the temporary checkpoint folder immediately. `CmdRestore` verifies every file's SHA-256 hash in an isolated staging directory before atomically swapping the live Pebble directory.
+
+#### Primary-Replica WAL Streaming
+
+1. **Primary node (`.env`):**
+   ```env
+   LUNADB_ROLE="primary"
+   LUNADB_REPL_ENABLED="true"
+   LUNADB_REPL_SYNC_MODE="async"        # or "semi_sync"
+   LUNADB_WAL_ARCHIVE_DIR="wal_archive" # optional PITR archiving
+   ```
+2. **Replica node (`.env`):**
+   ```env
+   LUNADB_ROLE="replica"
+   LUNADB_PRIMARY_ADDR="primary.internal:5876"
+   LUNADB_REPL_USER="root"
+   LUNADB_REPL_PASSWORD="CHANGE_ME_STRONG_ROOT_PASSWORD"
+   LUNADB_REPL_CERT_PATH="certificates/primary-ca.crt"
+   ```
+- On connect, a fresh replica automatically receives a SHA-256-verified `Checkpoint()` base snapshot followed by continuous CRC32C-checked WAL records (`ReplRecord`) and sends monotonic LSN ACKs.
+- Replicas serve full read/query traffic locally and reject all write/DDL commands with `StatusError` + `ERR_READ_ONLY_REPLICA`.
+
+#### Point-in-Time Recovery (PITR)
+
+With `LUNADB_WAL_ARCHIVE_DIR` enabled on the primary, committed WAL records are continuously archived into compressed `lsn_<start>_<end>.lwal.zst` segments. To recover to an exact moment before an accidental write or drop:
+
+```env
+LUNADB_RESTORE_FILE="backups/backup_20261210_120000.tar.zst"
+LUNADB_WAL_ARCHIVE_DIR="wal_archive"
+LUNADB_RESTORE_TARGET_TIME="2026-12-10T12:14:55Z"
+# Or target an exact LSN:
+# LUNADB_RESTORE_TARGET_LSN=48210
 ```
 
-For the complete step-by-step CLI manual covering all 30 commands, flags, quoting rules, queries, transactions, and RBAC administration, see **[`docs/client.md`](docs/client.md)**.
+On startup, LunaDB verifies and restores the base archive, replays archived WAL segments up to `TargetTime` / `TargetLSN`, atomically renames the backup file to `.restored`, and opens for traffic.
 
 ---
 
-## 8. Real Benchmarks (`LunaDB` vs `PostgreSQL 18.3`)
+### Day-2 Operations & Observability
 
-The benchmarks below come directly from the automated parity and performance suite ([`LunaDB-test`](../LunaDB-test/README.md), run `20261210_122252`, scale `medium`: **10,000** orders, **1,000** customers, **16** concurrent workers, **4** LunaDB shards).
-
-### Test Conditions & Fairness Disclosures
-
-- **Functional Parity Verified:** **26/26 PASS** in Go and **26/26 PASS** in Node.js (exact result equality against PostgreSQL across CRUD, all query operators, aggregations, 1-to-N chained lookups, `EXPLAIN`, BSON `int64 > 2^53`, ACID transactions, concurrency, RBAC, and backup/restore).
-- **Runtimes:** Go `1.26.1` (`LunaDB-client-go` vs `pgx/v5`), Node.js `v22.22.3` (`LunaDB-Client-NodeJS` vs `pg`), PostgreSQL `18.3` (`x86_64-pc-linux-gnu`).
-- **Transport:** **LunaDB uses mandatory TLS 1.2+** (`TCP_NODELAY`), whereas PostgreSQL ran over **unencrypted local TCP (`ssl=off`)**.
-- **Durability:** Both engines ran with **real ACID `fsync` durability** (`bbolt` `fsync` before ACK in LunaDB vs `synchronous_commit=on` WAL in PostgreSQL).
-- **Data Models:** Primary comparison contrasts LunaDB BSON documents + on-disk B-Tree secondary indexes against PostgreSQL `id TEXT PRIMARY KEY, doc JSONB NOT NULL` with equivalent typed B-Tree expression indexes (after `ANALYZE`). Four key read/analytics workloads also include native typed PostgreSQL relational tables (`PG Rel`) as a reference ceiling.
-
-### Throughput (`ops/sec`) & Latency (`p50 / p95 ms`)
-
-| Scenario | Category | LunaDB Go<br>ops/s (`p50 / p95 ms`) | PG JSONB Go<br>ops/s (`p50 / p95 ms`) | PG Rel Go<br>ops/s | LunaDB NodeJS<br>ops/s (`p50 / p95 ms`) | PG JSONB NodeJS<br>ops/s (`p50 / p95 ms`) | PG Rel NodeJS<br>ops/s |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **Get point lookup by `_id` (PK)** | Reads | **48,754** (`0.02 / 0.03`) | 19,738 (`0.05 / 0.06`) | 24,455 | **20,497** (`0.04 / 0.07`) | 8,395 (`0.11 / 0.17`) | 8,593 |
-| **Query equality indexed (`customer_id`)** | Queries | **19,961** (`0.04 / 0.09`) | 7,348 (`0.13 / 0.17`) | — | **9,401** (`0.09 / 0.14`) | 4,459 (`0.21 / 0.27`) | — |
-| **Query `LIKE` prefix (`_idx_ci_`)** | Queries | **13,781** (`0.06 / 0.14`) | 4,183 (`0.23 / 0.29`) | — | **6,559** (`0.13 / 0.25`) | 3,167 (`0.30 / 0.38`) | — |
-| **Query range + `ORDER BY` + `LIMIT/OFFSET`** | Queries | **5,610** (`0.14 / 0.38`) | 1,650 (`0.61 / 0.74`) | 13,167 | **2,925** (`0.26 / 0.60`) | 1,160 (`0.85 / 1.06`) | 6,420 |
-| **Query `LIKE` contains (full scan)** | Queries | **742** (`1.35 / 1.72`) | 165 (`6.07 / 6.52`) | — | **506** (`1.86 / 2.76`) | 102 (`8.87 / 14.88`) | — |
-| **Lookup 1-to-N (50 customers -> orders)** | Analytics | **169** (`5.69 / 7.23`) | 32 (`30.88 / 52.26`) | 75 | **102** (`9.66 / 12.25`) | 33 (`30.58 / 50.61`) | 78 |
-| **`GROUP BY` + `COUNT/SUM/AVG/MIN/MAX`** | Analytics | **133** (`7.51 / 8.17`) | 112 (`8.91 / 9.21`) | 551 | **142** (`7.02 / 7.62`) | 113 (`8.79 / 9.13`) | 522 |
-| **`SetMany` batch (500 docs/batch)** | Writes | 83 (`11.62 / 14.86`) | **97** (`9.57 / 12.19`) | — | **78** (`12.07 / 16.03`) | 74 (`12.59 / 17.91`) | — |
-| **`UpdateMany` batch (100 docs/batch)** | Writes | 159 (`5.37 / 11.29`) | **168** (`5.89 / 8.71`) | — | **195** (`5.40 / 5.63`) | 187 (`5.46 / 6.65`) | — |
-| **`Set` sequential (1-by-1 durable)** | Writes | 521 (`1.67 / 3.54`) | **1,171** (`0.81 / 1.10`) | — | 452 (`1.92 / 3.98`) | **1,097** (`0.82 / 1.13`) | — |
-| **`Update` partial patch (1-by-1)** | Writes | 669 (`1.33 / 2.84`) | **1,231** (`0.79 / 0.96`) | — | 579 (`1.37 / 2.98`) | **1,016** (`0.94 / 1.29`) | — |
-| **ACID Tx (`Begin + Set + Update + Commit`)** | Transactions | 522 (`1.66 / 3.16`) | **1,076** (`0.86 / 1.09`) | — | 518 (`1.57 / 3.17`) | **1,069** (`0.81 / 1.29`) | — |
-| **`Set` concurrent (16w / Group Commit)** | Writes | 2,424 (`6.55 / 10.49`) | **9,213** (`1.45 / 2.74`) | — | 2,112 (`6.80 / 11.60`) | **8,321** (`1.60 / 3.25`) | — |
-| **Mixed 70R/30W concurrent (16w)** | Concurrency | 7,215 (`0.08 / 9.22`) | **23,706** (`0.29 / 2.08`) | — | 6,812 (`0.15 / 9.60`) | **14,051** (`0.86 / 2.32`) | — |
-
-### Architectural Takeaways
-
-- **Reads, Indexes, `LIKE` & Joins:** Even while paying full TLS 1.2+ encryption overhead, LunaDB outperforms PostgreSQL JSONB by **2.4x–5.3x** across point lookups (`48,754 ops/s`), indexed equality (`19,961 ops/s`), case-insensitive prefix `LIKE` (`13,781 ops/s`), range + `ORDER BY` + `LIMIT/OFFSET` (`5,610 ops/s`), full-scan `LIKE` contains (`742 ops/s`), and 1-to-N lookups (`169 ops/s`, also **2.25x faster than PostgreSQL typed relational joins**).
-- **Durable Single-Row Writes (`bbolt` CoW vs PostgreSQL WAL):** Because `bbolt` rewrites copy-on-write B+Tree pages + meta pages on each physical `fsync`, individual durable commits (`Set`/`Update`/1PC Tx) take `~1.3–1.9 ms` compared to PostgreSQL's sequential append-only WAL (`~0.8–0.9 ms`), and concurrent write bursts serialize per shard. For write-intensive ingestion in LunaDB, prefer **`SetMany`** and **`UpdateMany`** (where LunaDB matches or slightly leads PostgreSQL JSONB at `78–83` and `159–195` batches/sec).
+- **Prometheus & Health Probes (`LUNADB_METRICS_ADDR="127.0.0.1:9100"`):**
+  - `GET /metrics` — exports connection gauges, command counters/latencies, MVCC commit/conflict counters, Pebble disk/cache/L0/compaction/free-disk gauges, `lunadb_storage_last_lsn`, and replication counters.
+  - `GET /healthz` — liveness probe (`200 OK`).
+  - `GET /readyz` — readiness probe (`503` if engine closed or disk-constrained).
+- **Zero-Downtime TLS Reload:** `tls.Config.GetCertificate` reloads `certificates/server.crt` + `server.key` on `SIGHUP` (Unix) or automatic 30s mtime detection (Linux & Windows).
+- **Rotating Structured Logs:** JSON logs rotate automatically at `LUNADB_LOG_MAX_SIZE_MB` keeping `LUNADB_LOG_MAX_BACKUPS` archives.
+- **Slow Query Log:** Queries exceeding `LUNADB_SLOW_QUERY_THRESHOLD` emit structured log entries with collection, strategy, duration, and scan counts.
 
 ---
 
-## 9. Official Connectors
+### Standalone HTTP/2 Edge / Serverless Gateway (`cmd/api`)
 
-- **Go SDK (`LunaDB-client-go`):** Thread-safe, context-aware, connection-pooled Go client (`github.com/adoboscan21/lunadb-client-go`) — see [`LunaDB-client-go/README.md`](../LunaDB-client-go/README.md).
-- **Node.js / TypeScript SDK (`LunaDB-Client-NodeJS`):** Async ESM/TypeScript client (`lunadb-client`, `Node >= 20.19.0`) with `AbortSignal`, per-call timeouts, and `int64 > 2^53` support (`Long` / opt-in `BigInt`) — see [`LunaDB-Client-NodeJS/README.md`](../LunaDB-Client-NodeJS/README.md).
-- **Parity & Benchmark Suite (`LunaDB-test`):** Automated end-to-end functional parity and performance harness comparing LunaDB vs PostgreSQL — see [`LunaDB-test/README.md`](../LunaDB-test/README.md).
+HTTP/2 and serverless traffic is served by the independent **`lunadb-api`** binary (`./cmd/api`), which connects to `lunadb-server` over a persistent TLS 1.2+ binary connection pool with zero coupling to the Pebble storage engine.
+
+| Endpoint | Method | Auth | Purpose |
+|---|---|---|---|
+| `/v1/health` | `GET` | None | Probes upstream `lunadb-server` via pre-auth `CmdHello`; returns `{ status, version, role, cluster_id }`. |
+| `/v1/auth/token` | `POST` | JSON `{ username, password, ttl_seconds }` or Basic Auth | Exchanges credentials for a fast HMAC-SHA256 `Bearer` session token. |
+| `/v1/query` | `POST` | `Bearer <token>` or Basic | Executes `CmdCollectionQuery` (`{ collection, query }`), returning `{ ok, results, next_cursor? }`. |
+| `/v1/rpc` | `POST` | `Bearer <token>` or Basic | Executes CRUD, bulk, index, schema, and analysis RPC actions over the persistent TLS pool. |
+
+See **[docs/api.md](docs/api.md)** and **[cmd/api/.example.env](cmd/api/.example.env)** for complete configuration, CLI flags, CORS, and deployment details.
 
 ---
 
-## 10. Support the Project
+## 6. Interactive CLI Client
 
-LunaDB is an open-source database engine built from scratch in Go. If LunaDB has helped you build, learn, or scale your applications, consider supporting its development:
+LunaDB ships with a full-featured interactive TLS CLI (`./cmd/client`) with tab autocompletion, command history (automatically excluding sensitive password/token commands), JSON file/inline payloads, `int64 > 2^53` fidelity, transactions, and all v2 commands (`hello`, `login token`, `token issue`, `begin ex`, `collection index create ex`, `collection schema set/get`, `collection analyze`, `collection compact`).
 
-- **Donate via PayPal:** [paypal.me/AdonayB](https://paypal.me/AdonayB)
-- **Star the repository** and share it with your engineering team.
-- **Report issues or submit pull requests** to help improve the engine and its official connectors.
+See the complete guide in **[docs/client.md](docs/client.md)**.
+
+---
+
+## 7. Benchmarks: LunaDB v2.0 vs PostgreSQL
+
+Measured end-to-end by the automated parity & benchmark suite (`LunaDB-test`, scale **`large`**: **50,000 orders, 5,000 customers, 32 concurrent workers**, deterministic seed `20261210`, Go `1.26.1` & Node.js `v22.22.3`, **36/36 functional parity PASS** in both Go and Node.js).
+
+### Fairness Conditions
+
+- **LunaDB v2.0:** Mandatory **TLS 1.2+**, real `pebble.Sync` (`fsync`) + `CRC32C` + MVCC Snapshot Isolation + live replication WAL logging & PITR archiving enabled.
+- **PostgreSQL 19.0:** Local **unencrypted TCP (`ssl=off`)**, `synchronous_commit=on`, primary comparison on `id TEXT PRIMARY KEY, doc JSONB NOT NULL` with equivalent typed B-Tree expression indexes (`ANALYZE`d), plus native typed relational tables (`PG Rel`) as reference.
+
+### Large-Scale Comparative Results (50,000 Docs, 32 Workers)
+
+| Scenario | LunaDB Go (ops/s) | LunaDB Go (p50 / p95 ms) | PG JSONB Go (ops/s) | LunaDB NodeJS (ops/s) | PG JSONB NodeJS (ops/s) |
+|---|---:|---|---:|---:|---:|
+| **Get point lookup by `_id` (PK)** | **47,280** | 0.02 / 0.03 | 18,318 | **18,447** | 7,796 |
+| **Mixed 70R/30W concurrent (32w)** | **49,824** | 0.17 / 1.72 | 23,766 | **19,545** | 8,279 |
+| **Set concurrent (32w Group Commit)** | **15,017** | 2.00 / 3.43 | 17,568 | **11,108** | 8,429 |
+| **SetMany batch (500 docs/batch)** | **147** | 6.36 / 8.71 | 106 | **142** | 80 |
+| **UpdateMany batch (100 docs/batch)** | **280** | 3.49 / 4.63 | 263 | **309** | 210 |
+| **Query equality indexed** | **16,249** | 0.06 / 0.07 | 6,858 | **6,872** | 4,187 |
+| **Query range + ORDER BY + LIMIT/OFFSET** | **9,389** | 0.10 / 0.15 | 1,666 | **4,517** | 1,218 |
+| **Query LIKE prefix (case-insensitive idx)** | **10,818** | 0.09 / 0.12 | 1,343 | **5,430** | 1,272 |
+| **Query LIKE contains (full scan)** | **624** | 1.60 / 1.79 | 887 | **470** | 32 |
+| **Lookup 1-to-N (50 customers -> orders)** | **171** | 5.75 / 6.50 | 23 *(Rel: 55)* | **92** | 22 *(Rel: 51)* |
+| **GROUP BY + COUNT/SUM/AVG/MIN/MAX** | **17** | 56.02 / 63.53 | 34 *(Rel: 118)* | **20** | 36 *(Rel: 113)* |
+| **Set sequential (1-by-1 durable)** | **828** | 1.03 / 1.73 | 1,778 | **959** | 1,517 |
+| **Update partial patch (1-by-1)** | **977** | 0.99 / 1.22 | 1,649 | **913** | 1,399 |
+| **ACID Tx (Begin + Set + Update + Commit)** | **901** | 1.07 / 1.35 | 1,398 | **882** | 1,152 |
+
+> **Key v2.0 engineering takeaways:** Under real `fsync` durability and mandatory TLS 1.2+, LunaDB v2.0 achieves **2.1x–2.4x higher mixed 70R/30W throughput** than PostgreSQL JSONB (`49,824/s` Go, `19,545/s` NodeJS), **2.6x faster PK point reads** (`47,280/s` at `0.02 ms`), **5.6x faster indexed range + `ORDER BY`**, **8.1x faster case-insensitive `LIKE` prefix scans**, **7.4x faster 1-to-N lookups** (and 3.1x faster than typed PostgreSQL relational joins), and **15,017 durable ops/s** on 32-worker concurrent writes (with `p99 = 3.61 ms` vs `31.77 ms` on PostgreSQL). Single-threaded sequential 1-by-1 writes remain bounded by per-operation disk `fsync` + mandatory TLS framing latency, whereas batching (`SetMany`/`UpdateMany`) and concurrent workloads amortize `fsync` cleanly through Pebble's WAL Group Commit.
+
+---
+
+## 8. Official Connectors
+
+- **Go (`LunaDB-client-go`):** Pooled TLS 1.2+ Go client with `context.Context` support, Protocol v2 auto-negotiation, typed structured sentinel errors (`errors.Is`), `RunInTx` MVCC retry helper, and full 37-opcode support.
+- **Node.js / TypeScript & Edge (`LunaDB-Client-NodeJS`):** Zero-CGO ESM/TypeScript client with connection pooling, `AbortSignal`, `runInTx`, `int64 > 2^53` fidelity (`Long` / `useBigInt64`), and the lightweight zero-`node:*` **`lunadb-client/http`** sub-export for Cloudflare Workers, Vercel Edge, Deno, and Bun.
+
+---
+
+## License
+
+See [LICENSE](LICENSE) for details.

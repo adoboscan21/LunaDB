@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,9 @@ import (
 	"lunadb/internal/config"
 	"lunadb/internal/globalconst"
 	"lunadb/internal/handler"
+	"lunadb/internal/obs"
+	"lunadb/internal/repl"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
@@ -37,9 +39,12 @@ func (activityTracker) UpdateActivity() {
 	lastActivity.Store(time.Now())
 }
 
-// BootstrapDefaultUsers garantiza la creación segura de los usuarios iniciales 'admin' (sin acceso a _system) y 'root'.
+// BootstrapDefaultUsers creates initial 'admin' (without _system access) and 'root' (localhost-only) users on primary nodes.
 func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error {
 	systemCollection := cm.GetCollection(globalconst.SystemCollectionName)
+	if systemCollection == nil {
+		return errors.New("system collection unavailable")
+	}
 
 	if _, found := systemCollection.Get(globalconst.UserPrefix + "admin"); !found {
 		slog.Info("Default admin user not found, creating...", "user", "admin")
@@ -86,21 +91,22 @@ func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error
 	return nil
 }
 
-// Server administra el listener TLS, el límite de concurrencia, los deadlines y el apagado ordenado.
+// Server manages the TLS listener, non-blocking concurrency admission, connection deadlines, and graceful draining.
 type Server struct {
-	cfg        config.Config
-	cm         *store.CollectionManager
-	tm         *store.TransactionManager
-	listener   net.Listener
-	sem        chan struct{}
-	connsMu    sync.Mutex
-	activeConn map[net.Conn]struct{}
-	connWG     sync.WaitGroup
-	closing    atomic.Bool
-	acceptDone chan struct{}
+	cfg          config.Config
+	cm           *store.CollectionManager
+	tm           *store.TransactionManager
+	replStreamer func(conn net.Conn, fromLSN uint64, replicaID string) error
+	listener     net.Listener
+	sem          chan struct{}
+	connsMu      sync.Mutex
+	activeConn   map[net.Conn]struct{}
+	connWG       sync.WaitGroup
+	closing      atomic.Bool
+	acceptDone   chan struct{}
 }
 
-// NewServer construye un servidor TCP/TLS con semáforo de concurrencia acotado y seguimiento de conexiones activas.
+// NewServer creates a bounded TCP/TLS server with active connection tracking and non-blocking admission.
 func NewServer(cfg config.Config, cm *store.CollectionManager, tm *store.TransactionManager, listener net.Listener) *Server {
 	maxConns := cfg.WorkerPoolSize
 	if maxConns <= 0 {
@@ -117,7 +123,12 @@ func NewServer(cfg config.Config, cm *store.CollectionManager, tm *store.Transac
 	}
 }
 
-// Start inicia el bucle de aceptación resiliente ante errores transitorios.
+// SetReplStreamer configures the optional Primary->Replica WAL streaming handler.
+func (s *Server) SetReplStreamer(fn func(conn net.Conn, fromLSN uint64, replicaID string) error) {
+	s.replStreamer = fn
+}
+
+// Start runs the resilient accept loop with zero head-of-line blocking under saturation.
 func (s *Server) Start() {
 	go func() {
 		defer close(s.acceptDone)
@@ -130,7 +141,6 @@ func (s *Server) Start() {
 					slog.Info("Network listener closed, stopping connection acceptance.")
 					return
 				}
-				// Error transitorio (ej. EMFILE): aplicar backoff exponencial sin matar el bucle de aceptación (P1-17).
 				if tempDelay == 0 {
 					tempDelay = 5 * time.Millisecond
 				} else {
@@ -145,12 +155,10 @@ func (s *Server) Start() {
 			}
 			tempDelay = 0
 
-			// Adquirir slot de concurrencia sin bloquear indefinidamente si el servidor se está apagando.
-			acquireTimer := time.NewTimer(5 * time.Second)
+			// Non-blocking concurrency admission: reject overflow immediately instead of stalling Accept()!
 			select {
 			case s.sem <- struct{}{}:
-				acquireTimer.Stop()
-			case <-acquireTimer.C:
+			default:
 				slog.Warn("Rejecting connection: max concurrent connections reached", "remote_addr", conn.RemoteAddr())
 				_ = conn.Close()
 				continue
@@ -181,7 +189,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		s.connWG.Done()
 	}()
 
-	// Desactivar algoritmo de Nagle (TCP_NODELAY) antes del handshake TLS para eliminar Delayed ACK en tramas pequeñas.
+	// Disable Nagle's algorithm (TCP_NODELAY) before TLS handshake to eliminate Delayed ACK stalls.
 	if tlsConn, ok := conn.(*tls.Conn); ok {
 		if tcpConn, okTCP := tlsConn.NetConn().(*net.TCPConn); okTCP {
 			_ = tcpConn.SetNoDelay(true)
@@ -212,12 +220,12 @@ func (s *Server) serveConn(conn net.Conn) {
 		WriteTimeout: s.cfg.WriteTimeout,
 		IdleTimeout:  s.cfg.IdleTimeout,
 	}
+	h.ReplStreamer = s.replStreamer
 	h.HandleConnection(conn)
 	handler.PutConnectionHandlerToPool(h)
 }
 
-// Shutdown cierra el listener, espera a que las conexiones activas drenen hasta ShutdownTimeout
-// y fuerza el cierre de sockets ociosos restantes antes de retornar.
+// Shutdown closes the listener, drains active connections up to ShutdownTimeout, and closes remaining sockets.
 func (s *Server) Shutdown() error {
 	s.closing.Store(true)
 	closeErr := s.listener.Close()
@@ -251,8 +259,9 @@ func (s *Server) Shutdown() error {
 }
 
 func main() {
-	// --- 1. Configuración e Inicialización de Logs ---
+	// --- 1. Configuration & Rotating Structured Logger ---
 	_ = godotenv.Load()
+	cfg := config.LoadConfig()
 
 	if err := os.MkdirAll("logs", 0750); err != nil {
 		slog.Error("Failed to create log directory", "error", err)
@@ -262,48 +271,84 @@ func main() {
 		slog.Error("Failed to create json directory", "error", err)
 		os.Exit(1)
 	}
-	logFile, err := os.OpenFile("logs/lunadb.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
+	logWriter, err := obs.NewRotatingFileWriter("logs/lunadb.log", cfg.LogMaxSizeMB<<20, cfg.LogMaxBackups)
 	if err != nil {
-		slog.Error("Failed to open log file", "error", err)
+		slog.Error("Failed to open rotating log file", "error", err)
 		os.Exit(1)
 	}
 	defer func() {
-		_ = logFile.Close()
+		_ = logWriter.Close()
 	}()
 
-	cfg := config.LoadConfig()
-
-	multiWriter := io.MultiWriter(os.Stdout, logFile)
+	multiWriter := io.MultiWriter(os.Stdout, logWriter)
 	slog.SetDefault(slog.New(slog.NewJSONHandler(multiWriter, &slog.HandlerOptions{
 		AddSource: true,
 		Level:     cfg.LogLevel,
 	})))
-	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String())
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "version", "2.0.0")
 
-	// --- 2. Inicialización del Motor de Disco (Disk-First) ---
-	if err := os.MkdirAll("data", 0750); err != nil {
-		slog.Error("Fatal: failed to create data directory", "error", err)
+	handler.ConfigureQueryRuntime(cfg.MaxQueryMemoryMB<<20, cfg.MaxQueryDuration, cfg.SlowQueryThreshold)
+	handler.ConfigureAuthRuntime(cfg.AuthCacheTTL, cfg.TokenSecret)
+
+	// --- 2. Initialize Pebble v2 LSM Storage Engine ---
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	if err := os.MkdirAll(dataDir, 0750); err != nil {
+		slog.Error("Fatal: failed to create data directory", "dir", dataDir, "error", err)
 		os.Exit(1)
 	}
 
-	dbPath := filepath.Join("data", "luna.db")
-	if err := store.InitDiskEngine(dbPath, cfg.NumShards); err != nil {
-		slog.Error("Fatal error starting Disk Engine", "error", err)
+	replMgr := repl.NewManager(cfg.ReplSyncMode, cfg.ReplSyncTimeout, cfg.WALArchiveDir)
+	defer replMgr.Close()
+
+	engOpts := store.EngineOptions{
+		DataDir:            dataDir,
+		CacheSizeBytes:     cfg.CacheSizeMB << 20,
+		MemTableSizeBytes:  uint64(cfg.MemTableSizeMB) << 20,
+		MaxOpenFiles:       cfg.MaxOpenFiles,
+		MinFreeDiskBytes:   cfg.MinFreeDiskMB << 20,
+		Role:               store.NodeRole(cfg.Role),
+		ReplicationEnabled: cfg.ReplEnabled || cfg.WALArchiveDir != "",
+		WALArchiveDir:      cfg.WALArchiveDir,
+		OnReplCommit:       replMgr.OnCommitHook,
+	}
+	if err := store.InitEngine(engOpts); err != nil {
+		slog.Error("Fatal error starting Pebble v2 Engine", "error", err)
 		os.Exit(1)
 	}
 	defer func() {
-		if err := store.CloseDiskEngine(); err != nil {
-			slog.Error("Error closing Disk Engine", "error", err)
+		if err := store.CloseEngine(); err != nil {
+			slog.Error("Error closing Pebble v2 Engine", "error", err)
 		}
 	}()
 
-	// --- Restauración en el Arranque (Boot-Time Restore) ---
+	// --- Boot-Time Restore (with optional PITR target) ---
 	if cfg.RestoreFile != "" {
-		slog.Warn("Boot-time restore requested. Re-sharding data before accepting connections...", "file", cfg.RestoreFile)
+		slog.Warn("Boot-time restore requested before accepting connections", "file", cfg.RestoreFile)
+		var restoreOpts store.RestoreOptions
+		if cfg.WALArchiveDir != "" && (cfg.RestoreTargetTime != "" || cfg.RestoreTargetLSN > 0) {
+			restoreOpts = store.RestoreOptions{
+				WALArchiveDir: cfg.WALArchiveDir,
+				TargetLSN:     cfg.RestoreTargetLSN,
+			}
+			if cfg.RestoreTargetTime != "" {
+				tParsed, parseErr := time.Parse(time.RFC3339Nano, cfg.RestoreTargetTime)
+				if parseErr != nil {
+					slog.Error("Invalid LUNADB_RESTORE_TARGET_TIME (expected RFC3339)", "value", cfg.RestoreTargetTime, "error", parseErr)
+					os.Exit(1)
+				}
+				restoreOpts.TargetTime = tParsed
+			}
+		}
 
-		if err := store.UnifiedRestore(cfg.RestoreFile); err != nil {
+		if err := store.RestoreBackup(cfg.RestoreFile, restoreOpts); err != nil {
 			slog.Error("Fatal error during boot-time restore", "error", err)
 			os.Exit(1)
+		}
+		if eng := store.GetEngine(); eng != nil {
+			eng.SetReplCommitHook(replMgr.OnCommitHook)
 		}
 
 		processedName := cfg.RestoreFile + ".restored"
@@ -315,6 +360,7 @@ func main() {
 			)
 			os.Exit(1)
 		}
+		_ = storage.SyncParentDir(processedName)
 		slog.Info("Boot-time restore completed and backup file renamed", "new_name", processedName)
 	}
 
@@ -323,37 +369,98 @@ func main() {
 		slog.Error("Fatal error initializing collections from disk", "error", err)
 		os.Exit(1)
 	}
+	collectionManager.StartTTLWorker(30 * time.Second)
+	defer collectionManager.StopTTLWorker()
 
 	transactionManager := store.NewTransactionManager(collectionManager)
 	transactionManager.StartGC(5*time.Minute, 1*time.Minute)
 
-	// --- 3. Creación de Usuarios por Defecto ---
-	if err := BootstrapDefaultUsers(collectionManager, cfg); err != nil {
-		slog.Error("Fatal error bootstrapping default users", "error", err)
-		os.Exit(1)
+	// --- 3. Default Users (Primary) or Streaming Pull Loop (Replica) ---
+	var replicaClient *repl.ReplicaClient
+	if store.NodeRole(cfg.Role) == store.RoleReplica {
+		if cfg.PrimaryAddr != "" {
+			replicaClient = repl.NewReplicaClient(repl.ReplicaClientConfig{
+				PrimaryAddr:        cfg.PrimaryAddr,
+				Username:           cfg.ReplUser,
+				Password:           cfg.ReplPassword,
+				CertPath:           cfg.ReplCertPath,
+				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
+				OnAuthInvalidated:  handler.BumpAuthGeneration,
+			}, collectionManager)
+			replicaClient.Start()
+			defer replicaClient.Close()
+		} else {
+			slog.Warn("Node started in replica role without LUNADB_PRIMARY_ADDR configured")
+		}
+	} else {
+		if err := BootstrapDefaultUsers(collectionManager, cfg); err != nil {
+			slog.Error("Fatal error bootstrapping default users", "error", err)
+			os.Exit(1)
+		}
+		if cfg.WALArchiveDir != "" {
+			replMgr.StartPITRArchiver(2 * time.Second)
+		}
 	}
 
-	// --- 4. Inicialización del Servidor TLS ---
-	cert, err := tls.LoadX509KeyPair("certificates/server.crt", "certificates/server.key")
+	// --- 4. Hot-Reloadable TLS Server ---
+	tlsReloader, err := obs.NewTLSReloader("certificates/server.crt", "certificates/server.key", 5*time.Second)
 	if err != nil {
-		slog.Error("Failed to load server certificate or key", "error", err)
+		slog.Error("Failed to initialize TLS certificate reloader", "error", err)
 		os.Exit(1)
 	}
+	defer tlsReloader.Close()
+
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		GetCertificate: tlsReloader.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
 	}
 	listener, err := tls.Listen("tcp", cfg.Port, tlsConfig)
 	if err != nil {
 		slog.Error("Fatal error starting TLS TCP server", "port", cfg.Port, "error", err)
 		os.Exit(1)
 	}
-	slog.Info("TLS TCP server listening securely", "port", cfg.Port)
+	slog.Info("TLS TCP server listening securely", "port", cfg.Port, "role", cfg.Role)
 
 	srv := NewServer(cfg, collectionManager, transactionManager, listener)
+	if store.NodeRole(cfg.Role) == store.RolePrimary {
+		srv.SetReplStreamer(replMgr.ServeReplStream)
+	}
 	srv.Start()
 
-	// --- 5. Tareas en Segundo Plano ---
+	// --- 5. Optional Prometheus /healthz /readyz Observability Server ---
+	var adminSrv *obs.AdminServer
+	if cfg.MetricsAddr != "" {
+		adminSrv, err = obs.StartAdminServer(cfg.MetricsAddr, func() obs.EngineMetricsSnapshot {
+			eng := store.GetEngine()
+			if eng == nil {
+				return obs.EngineMetricsSnapshot{Ready: false}
+			}
+			st := eng.Stats()
+			var repApplied uint64
+			if replicaClient != nil {
+				repApplied = replicaClient.AppliedLSN()
+			}
+			return obs.EngineMetricsSnapshot{
+				Ready:              true,
+				Role:               string(eng.Role()),
+				ClusterID:          eng.ClusterID(),
+				LastLSN:            eng.LastLSN(),
+				ActiveTransactions: int64(transactionManager.ActiveCount()),
+				CommitLogEntries:   int(eng.CommitLogSize()),
+				DiskReadOnly:       st.DiskSpaceConstrained,
+				FreeDiskBytes:      st.FreeDiskBytes,
+				ReplicaAppliedLSN:  repApplied,
+				ConnectedReplicas:  replMgr.ConnectedReplicaCount(),
+			}
+		})
+		if err != nil {
+			slog.Error("Failed to start observability server", "error", err)
+			os.Exit(1)
+		}
+		defer func() { _ = adminSrv.Close() }()
+	}
+
+	// --- 6. Background Idle Memory Cleaner ---
 	shutdownChan := make(chan struct{})
 	var bgWG sync.WaitGroup
 	bgWG.Add(1)
@@ -363,31 +470,36 @@ func main() {
 		idleThreshold := 2 * time.Minute
 		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
-		slog.Info("Starting idle memory cleaner", "check_interval", checkInterval.String(), "idle_threshold", idleThreshold.String())
 		for {
 			select {
 			case <-ticker.C:
 				lastActive := lastActivity.Load().(time.Time)
 				if time.Since(lastActive) >= idleThreshold {
-					slog.Info("Inactivity detected, requesting Go runtime to release OS memory...")
 					debug.FreeOSMemory()
 				}
 			case <-shutdownChan:
-				slog.Info("Idle memory cleaner stopped.")
 				return
 			}
 		}
 	}()
 
-	// --- 6. Graceful Shutdown ---
+	// --- 7. Graceful Shutdown ---
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	fmt.Println("LunaDB Disk-First Engine initialized. ACID-compliant and ready to accept connections!")
+	fmt.Printf("LunaDB v2.0.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
 	<-sigChan
 
 	slog.Info("Termination signal received. Starting graceful shutdown...")
 	close(shutdownChan)
 	bgWG.Wait()
+
+	if adminSrv != nil {
+		_ = adminSrv.Close()
+	}
+	if replicaClient != nil {
+		replicaClient.Close()
+	}
+	replMgr.Close()
 
 	if err := srv.Shutdown(); err != nil && !errors.Is(err, net.ErrClosed) {
 		slog.Error("Error shutting down TCP listener", "error", err)

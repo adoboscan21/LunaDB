@@ -1,8 +1,8 @@
 package handler
 
 import (
-	"container/heap"
 	"container/list"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -400,7 +400,9 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		}
 	}
 
-	results, err := h.processCollectionQuery(collectionName, query)
+	queryStart := time.Now()
+	results, nextCursor, err := h.processCollectionQueryEx(collectionName, query)
+	logSlowQuery(collectionName, time.Since(queryStart), query)
 	if err != nil {
 		if errors.Is(err, errQueryUnauthorized) {
 			h.writeResponse(conn, protocol.StatusUnauthorized, err.Error(), nil)
@@ -408,6 +410,10 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		}
 		if errors.Is(err, errQueryBadRequest) {
 			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		if errors.Is(err, store.ErrTimeout) || errors.Is(err, store.ErrResourceExhausted) {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", err), err)
 			return
 		}
 		slog.Error("Error processing collection query",
@@ -421,10 +427,14 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 
 	var responseBytes []byte
 	if rawDocs, isRaw := results.([]bson.Raw); isRaw {
-		responseBytes = marshalRawResultsEnvelope(rawDocs)
+		responseBytes = marshalRawResultsEnvelopeWithCursor(rawDocs, nextCursor)
 	} else {
 		var mErr error
-		responseBytes, mErr = bson.Marshal(bson.M{"results": results})
+		env := bson.M{"results": results}
+		if nextCursor != "" {
+			env["next_cursor"] = nextCursor
+		}
+		responseBytes, mErr = bson.Marshal(env)
 		if mErr != nil {
 			slog.Error("Error marshalling query results",
 				"user", h.AuthenticatedUser,
@@ -622,20 +632,33 @@ func applyAggregatedPostProcessing(rows []bson.M, query *Query) []bson.M {
 }
 
 func (h *ConnectionHandler) processCollectionQuery(collectionName string, query *Query) (any, error) {
+	res, _, err := h.processCollectionQueryEx(collectionName, query)
+	return res, err
+}
+
+func (h *ConnectionHandler) processCollectionQueryEx(collectionName string, query *Query) (any, string, error) {
 	colStore := h.CollectionManager.GetCollection(collectionName)
-	return h.processCollectionQueryWithStore(collectionName, colStore, query)
+	return h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
 }
 
 func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName string, colStore store.DataStore, query *Query) (any, error) {
+	res, _, err := h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
+	return res, err
+}
+
+func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName string, colStore store.DataStore, query *Query) (any, string, error) {
+	budget := newQueryBudget(context.Background(), query)
+	defer budget.Close()
 
 	if query.Explain {
-		return h.explainQuery(collectionName, colStore, query)
+		res, err := h.explainQuery(collectionName, colStore, query)
+		return res, "", err
 	}
 
 	// 1. INDEX-ONLY SCAN: DISTINCT sin filtro
 	if query.Distinct != "" && len(query.Filter) == 0 {
 		if distinctVals, ok := colStore.GetDistinctValues(query.Distinct); ok {
-			return applyDistinctPostProcessing(distinctVals, query), nil
+			return applyDistinctPostProcessing(distinctVals, query), "", nil
 		}
 	}
 
@@ -658,20 +681,20 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 					}
 					results = append(results, row)
 				}
-				return applyAggregatedPostProcessing(results, query), nil
+				return applyAggregatedPostProcessing(results, query), "", nil
 			}
 		}
 	}
 
-	// 3. STREAMING AGGREGATION (Lock-Striped, sin filtro)
+	// 3. LOCK-FREE PARALLEL STREAMING AGGREGATION (zero mutexes during Pebble scan!)
 	isPureAggregation := len(query.Filter) == 0 && len(query.Lookups) == 0 && len(query.Projection) == 0 &&
 		(len(query.Aggregations) > 0 || len(query.GroupBy) > 0) && query.Distinct == "" && !query.Count
 	if isPureAggregation {
-		rows, err := h.streamAggregations(colStore, query)
+		rows, err := h.streamAggregationsLockFree(budget, colStore, query)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return applyAggregatedPostProcessing(rows, query), nil
+		return applyAggregatedPostProcessing(rows, query), "", nil
 	}
 
 	// Memoizador de cardinalidad por consulta usando la identidad real del mapa (uintptr) para evitar escaneos redundantes (P2-03).
@@ -692,7 +715,39 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 	}
 
 	var paginatedRaw []bson.Raw
+	var nextCursor string
 	usedFastPath := false
+
+	// 3.5. COMPOSITE, COVERING & KEYSET CURSOR INDEX FAST PATH (O(log N) seek + zero NSData reads when covering!)
+	if !isAggregationOrCount {
+		var cursorIdxName string
+		var afterKey []byte
+		if query.AfterCursor != "" {
+			var cErr error
+			cursorIdxName, afterKey, cErr = decodeKeysetCursor(query.AfterCursor)
+			if cErr != nil {
+				return nil, "", cErr
+			}
+		}
+		plan, planErr := planCompositeIndexScan(colStore, query, cursorIdxName)
+		if planErr != nil {
+			return nil, "", planErr
+		}
+		if plan != nil {
+			res, nc, handled, execErr := h.executeCompositeIndexPlan(budget, colStore, query, plan, afterKey)
+			if execErr != nil {
+				return nil, "", execErr
+			}
+			if handled {
+				if plan.IsCovering {
+					return res, nc, nil
+				}
+				paginatedRaw = res.([]bson.Raw)
+				nextCursor = nc
+				usedFastPath = true
+			}
+		}
+	}
 
 	// Permite reutilizar llaves ya obtenidas en el sondeo rápido (1 solo escaneo de índice en igualdad / LIKE prefijo).
 	var precomputedKeys []string
@@ -700,7 +755,7 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 	var precomputedRemaining map[string]any
 
 	// 4. OPTIMIZACIÓN DE PAGINACIÓN PROFUNDA: B-TREE ORDER SCAN FAST PATH + INDEX-ONLY OFFSET SKIPPING (P2-02)
-	if len(query.OrderBy) == 1 && !isAggregationOrCount {
+	if !usedFastPath && len(query.OrderBy) == 1 && !isAggregationOrCount {
 		orderField := query.OrderBy[0].Field
 		isDesc := strings.EqualFold(query.OrderBy[0].Direction, globalconst.SortDesc)
 
@@ -928,12 +983,14 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 			if numKeys == 0 {
 				finalRawResults = []bson.Raw{}
 			} else if !canShortCircuit {
-				// Lectura agrupada por shard vía GetMany (máx. 1 bbolt.View por shard en vez de N transacciones).
 				const batchChunk = 512
 				initCap := safePreallocCap(numKeys)
 				finalRawResults = make([]bson.Raw, 0, initCap)
 
 				for start := 0; start < numKeys; start += batchChunk {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, "", err
+					}
 					end := min(start+batchChunk, numKeys)
 					chunk := candidateKeys[start:end]
 					fetched := colStore.GetMany(chunk)
@@ -941,6 +998,11 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 						if vBytes, found := fetched[k]; found {
 							rawDoc := bson.Raw(vBytes)
 							if !needFilter || compiledEvaluator(rawDoc) {
+								if !query.AllowDiskUse && !query.Count {
+									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+										return nil, "", err
+									}
+								}
 								finalRawResults = append(finalRawResults, rawDoc)
 							}
 						}
@@ -952,6 +1014,9 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 				const batchChunk = 128
 
 				for start := 0; start < numKeys && len(finalRawResults) < limitTarget; start += batchChunk {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, "", err
+					}
 					end := min(start+batchChunk, numKeys)
 					chunk := candidateKeys[start:end]
 					fetched := colStore.GetMany(chunk)
@@ -969,131 +1034,178 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 				}
 			}
 		} else {
-			initCap := 256
-			if canShortCircuit {
-				initCap = safePreallocCap(limitTarget)
-			}
-			finalRawResults = make([]bson.Raw, 0, initCap)
-
-			var mu sync.Mutex
-			colStore.StreamAll(func(_ string, vBytes []byte) bool {
-				rawDoc := bson.Raw(vBytes)
-				if compiledEvaluator(rawDoc) {
-					safeCopy := make([]byte, len(vBytes))
-					copy(safeCopy, vBytes)
-					mu.Lock()
-					if canShortCircuit && len(finalRawResults) >= limitTarget {
-						mu.Unlock()
-						return false
+			// O(1) RAM streaming COUNT(*) when unindexed filter has no GROUP BY / aggregations
+			if query.Count && len(query.Aggregations) == 0 && len(query.GroupBy) == 0 {
+				matchedCount := 0
+				scanErr := colStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
+					if compiledEvaluator(bson.Raw(vBytes)) {
+						matchedCount++
 					}
-					finalRawResults = append(finalRawResults, bson.Raw(safeCopy))
-					stopNow := canShortCircuit && len(finalRawResults) >= limitTarget
-					mu.Unlock()
-					if stopNow {
-						return false
+					return true
+				})
+				if scanErr != nil {
+					if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
 					}
+					return nil, "", scanErr
 				}
-				return true
-			})
-		}
-
-		// DISTINCT filtrado
-		if query.Distinct != "" {
-			distinctKeys := make(map[string]struct{})
-			var resultList []any
-			parsedPath := strings.Split(query.Distinct, ".")
-			var keyBuf []byte
-
-			for _, raw := range finalRawResults {
-				rv, err := raw.LookupErr(parsedPath...)
-				if err != nil || rv.Type == bsontype.Null || rv.Type == bsontype.Undefined {
-					continue
-				}
-				keyBuf, val := appendCanonicalGroupValue(keyBuf[:0], rv)
-				if val == nil {
-					continue
-				}
-				token := string(keyBuf)
-				if _, seen := distinctKeys[token]; !seen {
-					distinctKeys[token] = struct{}{}
-					resultList = append(resultList, val)
-				}
-			}
-			return applyDistinctPostProcessing(resultList, query), nil
-		}
-
-		// COUNT(*)
-		if query.Count && len(query.Aggregations) == 0 && len(query.GroupBy) == 0 {
-			return bson.M{globalconst.AggCount: len(finalRawResults)}, nil
-		}
-
-		// Agregaciones / GROUP BY filtrados
-		if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
-			rows, err := h.performRawAggregations(finalRawResults, query)
-			if err != nil {
-				return nil, err
-			}
-			return applyAggregatedPostProcessing(rows, query), nil
-		}
-
-		// Ordenamiento y paginación en RAM
-		if len(query.OrderBy) > 0 {
-			sortItems := make([]SortItem, 0, len(finalRawResults))
-			for _, raw := range finalRawResults {
-				vals := make([]any, len(query.OrderBy))
-				for i, ob := range query.OrderBy {
-					if val, ok := getRawValue(raw, ob.Field); ok {
-						vals[i] = val
-					}
-				}
-				sortItems = append(sortItems, SortItem{Raw: raw, Values: vals})
+				return bson.M{globalconst.AggCount: matchedCount}, "", nil
 			}
 
-			if query.Limit != nil && *query.Limit == 0 {
-				paginatedRaw = []bson.Raw{}
-			} else if query.Limit != nil && *query.Limit > 0 && query.Offset < len(sortItems) && *query.Limit < len(sortItems)-query.Offset {
-				needed := query.Offset + *query.Limit
-				pq := &RawResultHeap{
-					items:   make([]SortItem, 0, safePreallocCap(needed)),
-					orderBy: query.OrderBy,
+			// Streaming External K-Way Merge Sort directly during unindexed scan when ORDER BY is present!
+			if !isAggregationOrCount && len(query.OrderBy) > 0 {
+				sorter, sErr := newExternalSorter(budget, query.OrderBy)
+				if sErr != nil {
+					return nil, "", sErr
 				}
-				heap.Init(pq)
-				for _, item := range sortItems {
-					if pq.Len() < needed {
-						heap.Push(pq, item)
-					} else if pq.LessItem(item, pq.items[0]) {
-						heap.Pop(pq)
-						heap.Push(pq, item)
+				defer sorter.Cleanup()
+
+				var sortAddErr error
+				scanErr := colStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
+					rawDoc := bson.Raw(vBytes)
+					if compiledEvaluator(rawDoc) {
+						safeCopy := make([]byte, len(vBytes))
+						copy(safeCopy, vBytes)
+						if err := sorter.Add(bson.Raw(safeCopy)); err != nil {
+							sortAddErr = err
+							return false
+						}
 					}
+					return true
+				})
+				if sortAddErr != nil {
+					return nil, "", sortAddErr
 				}
-				paginatedRaw = make([]bson.Raw, pq.Len())
-				for i := pq.Len() - 1; i >= 0; i-- {
-					paginatedRaw[i] = heap.Pop(pq).(SortItem).Raw
+				if scanErr != nil {
+					if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+					}
+					return nil, "", scanErr
 				}
+				sortedPage, finErr := sorter.Finalize(query.Offset, query.Limit)
+				if finErr != nil {
+					return nil, "", finErr
+				}
+				paginatedRaw = sortedPage
+				usedFastPath = true
 			} else {
-				sortRawResults(sortItems, query.OrderBy)
-				paginatedRaw = make([]bson.Raw, len(sortItems))
-				for i, item := range sortItems {
-					paginatedRaw[i] = item.Raw
+				initCap := 256
+				if canShortCircuit {
+					initCap = safePreallocCap(limitTarget)
+				}
+				finalRawResults = make([]bson.Raw, 0, initCap)
+
+				var memErr error
+				scanErr := colStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
+					rawDoc := bson.Raw(vBytes)
+					if compiledEvaluator(rawDoc) {
+						if canShortCircuit && len(finalRawResults) >= limitTarget {
+							return false
+						}
+						if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+							memErr = err
+							return false
+						}
+						safeCopy := make([]byte, len(vBytes))
+						copy(safeCopy, vBytes)
+						finalRawResults = append(finalRawResults, bson.Raw(safeCopy))
+						if canShortCircuit && len(finalRawResults) >= limitTarget {
+							return false
+						}
+					}
+					return true
+				})
+				if memErr != nil {
+					return nil, "", memErr
+				}
+				if scanErr != nil {
+					if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+					}
+					return nil, "", scanErr
 				}
 			}
-		} else {
-			paginatedRaw = finalRawResults
 		}
 
-		offset := min(max(query.Offset, 0), len(paginatedRaw))
-		paginatedRaw = paginatedRaw[offset:]
-		if query.Limit != nil && *query.Limit >= 0 && *query.Limit < len(paginatedRaw) {
-			paginatedRaw = paginatedRaw[:*query.Limit]
+		if !usedFastPath {
+			// DISTINCT filtrado
+			if query.Distinct != "" {
+				distinctKeys := make(map[string]struct{})
+				var resultList []any
+				parsedPath := strings.Split(query.Distinct, ".")
+				var keyBuf []byte
+
+				for _, raw := range finalRawResults {
+					rv, err := raw.LookupErr(parsedPath...)
+					if err != nil || rv.Type == bsontype.Null || rv.Type == bsontype.Undefined {
+						continue
+					}
+					keyBuf, val := appendCanonicalGroupValue(keyBuf[:0], rv)
+					if val == nil {
+						continue
+					}
+					token := string(keyBuf)
+					if _, seen := distinctKeys[token]; !seen {
+						distinctKeys[token] = struct{}{}
+						resultList = append(resultList, val)
+					}
+				}
+				return applyDistinctPostProcessing(resultList, query), "", nil
+			}
+
+			// COUNT(*)
+			if query.Count && len(query.Aggregations) == 0 && len(query.GroupBy) == 0 {
+				return bson.M{globalconst.AggCount: len(finalRawResults)}, "", nil
+			}
+
+			// Agregaciones / GROUP BY filtrados
+			if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
+				rows, err := h.performRawAggregations(finalRawResults, query)
+				if err != nil {
+					return nil, "", err
+				}
+				return applyAggregatedPostProcessing(rows, query), "", nil
+			}
+
+			// Ordenamiento (en RAM o External K-Way Merge Sort si allow_disk_use=true) y paginación
+			if len(query.OrderBy) > 0 {
+				sorter, sErr := newExternalSorter(budget, query.OrderBy)
+				if sErr != nil {
+					return nil, "", sErr
+				}
+				defer sorter.Cleanup()
+				for i, raw := range finalRawResults {
+					if i&255 == 0 {
+						if err := budget.CheckCtx(); err != nil {
+							return nil, "", err
+						}
+					}
+					if err := sorter.Add(raw); err != nil {
+						return nil, "", err
+					}
+				}
+				sortedPage, finErr := sorter.Finalize(query.Offset, query.Limit)
+				if finErr != nil {
+					return nil, "", finErr
+				}
+				paginatedRaw = sortedPage
+			} else {
+				paginatedRaw = finalRawResults
+				offset := min(max(query.Offset, 0), len(paginatedRaw))
+				paginatedRaw = paginatedRaw[offset:]
+				if query.Limit != nil && *query.Limit >= 0 && *query.Limit < len(paginatedRaw) {
+					paginatedRaw = paginatedRaw[:*query.Limit]
+				}
+			}
 		}
 	}
 
 	// --- ZERO-COPY RAW BSON FAST PATH (sin Lookups ni Projection) ---
 	if len(query.Lookups) == 0 && len(query.Projection) == 0 {
 		if paginatedRaw == nil {
-			return []bson.Raw{}, nil
+			return []bson.Raw{}, nextCursor, nil
 		}
-		return paginatedRaw, nil
+		return paginatedRaw, nextCursor, nil
 	}
 
 	// --- LATE UNMARSHAL ---
@@ -1107,8 +1219,8 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 
 	// --- SAFE RBAC-VALIDATED 1-TO-N JOINS (LOOKUPS) ---
 	if len(query.Lookups) > 0 {
-		if err := h.executeLookups(finalDocs, query.Lookups); err != nil {
-			return nil, err
+		if err := h.executeLookups(budget, finalDocs, query.Lookups); err != nil {
+			return nil, "", err
 		}
 	}
 
@@ -1124,10 +1236,10 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 			}
 			projectedResults = append(projectedResults, projectedDoc)
 		}
-		return projectedResults, nil
+		return projectedResults, nextCursor, nil
 	}
 
-	return finalDocs, nil
+	return finalDocs, nextCursor, nil
 }
 
 // =========================================================
@@ -1220,8 +1332,12 @@ func extractScalarJoinTargets(doc bson.M, fieldPath string) []any {
 	}
 }
 
-func (h *ConnectionHandler) executeLookups(finalDocs []bson.M, lookups []LookupClause) error {
+func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson.M, lookups []LookupClause) error {
+	totalFanout := 0
 	for _, lookupSpec := range lookups {
+		if err := budget.CheckCtx(); err != nil {
+			return err
+		}
 		if err := ValidateUserCollectionName(lookupSpec.FromCollection); err != nil {
 			return fmt.Errorf("%w: invalid lookup collection '%s': %v", errQueryUnauthorized, lookupSpec.FromCollection, err)
 		}
@@ -1327,7 +1443,7 @@ func (h *ConnectionHandler) executeLookups(finalDocs []bson.M, lookups []LookupC
 			}
 		} else {
 			// Hash Join seguro en memoria cuando el campo foráneo no tiene índice secundario.
-			foreignColStore.StreamAll(func(_ string, vBytes []byte) bool {
+			scanErr := foreignColStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
 				fVal, ok := getRawValue(bson.Raw(vBytes), lookupSpec.ForeignField)
 				if !ok || fVal == nil {
 					return true
@@ -1345,6 +1461,12 @@ func (h *ConnectionHandler) executeLookups(finalDocs []bson.M, lookups []LookupC
 				}
 				return true
 			})
+			if scanErr != nil {
+				if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+					return fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+				}
+				return scanErr
+			}
 		}
 
 		// Ensamblar resultado 1-a-N como []bson.M (coherente con models.go y encadenable con getNestedValue).
@@ -1358,6 +1480,10 @@ func (h *ConnectionHandler) executeLookups(finalDocs []bson.M, lookups []LookupC
 							continue
 						}
 						seenDocIDs[idStr] = struct{}{}
+					}
+					totalFanout++
+					if budget != nil && budget.maxFanout > 0 && totalFanout > budget.maxFanout {
+						return fmt.Errorf("%w: lookup fanout exceeded limit (%d joined documents)", store.ErrResourceExhausted, budget.maxFanout)
 					}
 					joined = append(joined, fDoc)
 				}
@@ -2755,113 +2881,6 @@ func (h *ConnectionHandler) performRawAggregations(items []bson.Raw, query *Quer
 	return aggregatedResults, nil
 }
 
-// streamAggregations procesa agregaciones directamente sobre StreamAllParallel con Lock Striping de 64 fragmentos.
-func (h *ConnectionHandler) streamAggregations(colStore store.DataStore, query *Query) ([]bson.M, error) {
-	ops, parsedGroupPaths, err := buildAggOps(query)
-	if err != nil {
-		return nil, err
-	}
-
-	const numStripes = 64
-	type stripe struct {
-		mu     sync.Mutex
-		groups map[string]*aggAccumulator
-	}
-	stripes := make([]stripe, numStripes)
-	for i := 0; i < numStripes; i++ {
-		stripes[i].groups = make(map[string]*aggAccumulator)
-	}
-
-	bufPool := sync.Pool{
-		New: func() any {
-			b := make([]byte, 0, 128)
-			return &b
-		},
-	}
-
-	colStore.StreamAllParallel(func(_ string, vBytes []byte) bool {
-		item := bson.Raw(vBytes)
-
-		bp := bufPool.Get().(*[]byte)
-		keyBuffer := (*bp)[:0]
-		var tempVals []any
-		if len(parsedGroupPaths) > 0 {
-			tempVals = make([]any, len(parsedGroupPaths))
-		}
-
-		if len(parsedGroupPaths) == 0 {
-			keyBuffer = append(keyBuffer, "_no_group_"...)
-		} else {
-			for i := range parsedGroupPaths {
-				gv, lookErr := item.LookupErr(parsedGroupPaths[i]...)
-				if lookErr != nil {
-					keyBuffer = append(keyBuffer, byte(catNil))
-					tempVals[i] = nil
-				} else {
-					var extracted any
-					keyBuffer, extracted = appendCanonicalGroupValue(keyBuffer, gv)
-					tempVals[i] = extracted
-				}
-			}
-		}
-
-		groupStrKey := string(keyBuffer)
-		*bp = keyBuffer
-		bufPool.Put(bp)
-
-		var hash uint64 = 14695981039346656037
-		for i := 0; i < len(groupStrKey); i++ {
-			hash ^= uint64(groupStrKey[i])
-			hash *= 1099511628211
-		}
-		stripeIdx := int(hash & (numStripes - 1))
-
-		myStripe := &stripes[stripeIdx]
-		myStripe.mu.Lock()
-
-		acc, exists := myStripe.groups[groupStrKey]
-		if !exists {
-			acc = &aggAccumulator{
-				GroupValues:  tempVals,
-				NonNullCount: make([]int, len(ops)),
-				NumericCount: make([]int, len(ops)),
-				Sums:         make([]float64, len(ops)),
-				Mins:         make([]float64, len(ops)),
-				Maxs:         make([]float64, len(ops)),
-			}
-			myStripe.groups[groupStrKey] = acc
-		}
-
-		accumulateDocIntoGroup(acc, item, ops)
-		myStripe.mu.Unlock()
-		return true
-	})
-
-	var havingEvaluator func(bson.Raw) bool
-	if len(query.Having) > 0 {
-		havingEvaluator = h.compileFilter(query.Having)
-	}
-
-	var aggregatedResults []bson.M
-	for s := 0; s < numStripes; s++ {
-		for _, acc := range stripes[s].groups {
-			resultRow := finalizeAccumulatorRow(acc, query.GroupBy, ops)
-			if havingEvaluator != nil {
-				rowBytes, mErr := bson.Marshal(resultRow)
-				if mErr != nil {
-					return nil, mErr
-				}
-				if !havingEvaluator(bson.Raw(rowBytes)) {
-					continue
-				}
-			}
-			aggregatedResults = append(aggregatedResults, resultRow)
-		}
-	}
-
-	return aggregatedResults, nil
-}
-
 // =========================================================
 // CARDINALITY ESTIMATOR, STREAMING KEY EXECUTION & EXPLAIN
 // =========================================================
@@ -3278,20 +3297,56 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 		}
 	}
 
-	// 3. Streaming Aggregation Scan (Lock-Striped)
+	// 3. Streaming Aggregation Scan (Lock-Free Parallel)
 	isPureAggregation := len(query.Filter) == 0 && len(query.Lookups) == 0 && len(query.Projection) == 0 &&
 		(len(query.Aggregations) > 0 || len(query.GroupBy) > 0) && query.Distinct == "" && !query.Count
 	if !indexOnlyScan && isPureAggregation {
-		scanType = "Streaming Aggregation Scan (Lock-Striped)"
+		scanType = "Streaming Aggregation Scan (Lock-Free Parallel)"
 	}
 
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
 	cardCache := make(map[uintptr]int)
 
-	// 4. B-Tree Order Scan Fast Path (acotado y con Index-Only Offset Skipping)
+	// 3.5. Composite / Covering / Keyset Cursor Index Plan
 	indexOnlyOffsetSkip := false
 	caseInsensitiveIndex := false
-	if !indexOnlyScan && !isPureAggregation && len(query.OrderBy) == 1 && !isAggregationOrCount {
+	coveringIndex := false
+	statsAvailable := false
+	if !indexOnlyScan && !isPureAggregation && !isAggregationOrCount {
+		var cursorIdx string
+		if query.AfterCursor != "" {
+			if idx, _, cErr := decodeKeysetCursor(query.AfterCursor); cErr == nil {
+				cursorIdx = idx
+			}
+		}
+		if plan, pErr := planCompositeIndexScan(colStore, query, cursorIdx); pErr == nil && plan != nil {
+			indexUsed = plan.Spec.Name
+			if _, okSt := colStore.GetStats(plan.Spec.ID); okSt {
+				statsAvailable = true
+			}
+			if plan.IsCovering {
+				coveringIndex = true
+				indexOnlyScan = true
+				indexOnlyOffsetSkip = true
+				scanType = "Covering Index-Only Scan"
+			} else if len(plan.Spec.Fields) > 1 {
+				indexOnlyOffsetSkip = len(plan.ResidualFilter) == 0
+				scanType = "Composite Index Scan"
+			} else if len(plan.ResidualFilter) == 0 {
+				indexOnlyOffsetSkip = true
+				if len(plan.EqPrefix) > 0 && !plan.HasRange {
+					scanType = "Index Lookup Scan"
+				} else {
+					scanType = "B-Tree Order Scan (Deep Pagination Fast Path)"
+				}
+			} else {
+				scanType = "B-Tree Order Scan (Deep Pagination Fast Path)"
+			}
+		}
+	}
+
+	// 4. B-Tree Order Scan Fast Path (acotado y con Index-Only Offset Skipping)
+	if !indexOnlyScan && !isPureAggregation && scanType == "Full Table Scan (Sequential)" && len(query.OrderBy) == 1 && !isAggregationOrCount {
 		orderField := query.OrderBy[0].Field
 		if colStore.HasIndex(orderField) {
 			_, residualFilter := extractOrderFieldBounds(query.Filter, orderField)
@@ -3340,11 +3395,14 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	explainResult := bson.M{
 		"collection":             collectionName,
 		"index_only_scan":        indexOnlyScan,
+		"covering_index":         coveringIndex,
 		"index_only_offset_skip": indexOnlyOffsetSkip,
 		"case_insensitive_index": caseInsensitiveIndex,
 		"scan_type":              scanType,
 		"index_used":             indexUsed,
 		"estimated_filter_cost":  filterCost,
+		"estimated_doc_count":    int64(colStore.EstimatedDocCount()),
+		"stats_available":        statsAvailable,
 		"used_index_merge":       usedIndexMerge,
 		"execution_time":         time.Since(startTime).String(),
 	}

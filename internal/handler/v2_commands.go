@@ -1,0 +1,820 @@
+package handler
+
+import (
+	"container/list"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"golang.org/x/crypto/bcrypt"
+
+	"lunadb/internal/globalconst"
+	"lunadb/internal/obs"
+	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
+	"lunadb/internal/store"
+)
+
+// =========================================================================
+// FAST-AUTH: HMAC-SHA256 SESSION TOKENS + GENERATION-BOUND BCRYPT LRU CACHE
+// =========================================================================
+
+const (
+	defaultAuthCacheCap = 2048
+	defaultTokenTTLSec  = 300
+	maxTokenTTLSec      = 86400
+)
+
+type authCacheEntry struct {
+	key       string
+	gen       uint64
+	expiresAt time.Time
+}
+
+type bcryptLRUCache struct {
+	mu    sync.Mutex
+	ll    *list.List
+	items map[string]*list.Element
+	cap   int
+	ttl   time.Duration
+}
+
+var (
+	authTokenSecretMu sync.RWMutex
+	authTokenSecret   []byte
+
+	authVerifyCache = &bcryptLRUCache{
+		ll:    list.New(),
+		items: make(map[string]*list.Element, defaultAuthCacheCap),
+		cap:   defaultAuthCacheCap,
+		ttl:   5 * time.Minute,
+	}
+)
+
+func init() {
+	// Generate an ephemeral cryptographically random 32-byte HMAC secret on startup.
+	sec := make([]byte, 32)
+	if _, err := rand.Read(sec); err != nil {
+		panic(fmt.Sprintf("failed to initialize ephemeral HMAC secret: %v", err))
+	}
+	authTokenSecret = sec
+}
+
+// ConfigureAuthRuntime configures the bcrypt verification cache TTL and optional persistent HMAC token secret.
+func ConfigureAuthRuntime(cacheTTL time.Duration, tokenSecret string) {
+	authVerifyCache.mu.Lock()
+	if cacheTTL >= 0 {
+		authVerifyCache.ttl = cacheTTL
+	}
+	authVerifyCache.ll.Init()
+	clear(authVerifyCache.items)
+	authVerifyCache.mu.Unlock()
+
+	if strings.TrimSpace(tokenSecret) != "" {
+		sum := sha256.Sum256([]byte(tokenSecret))
+		authTokenSecretMu.Lock()
+		authTokenSecret = append([]byte(nil), sum[:]...)
+		authTokenSecretMu.Unlock()
+	}
+}
+
+func getTokenSecret() []byte {
+	authTokenSecretMu.RLock()
+	defer authTokenSecretMu.RUnlock()
+	return authTokenSecret
+}
+
+func computeAuthCacheKey(username, password, storedHash string) string {
+	mac := hmac.New(sha256.New, getTokenSecret())
+	mac.Write([]byte(username))
+	mac.Write([]byte{0x00})
+	mac.Write([]byte(password))
+	mac.Write([]byte{0x00})
+	mac.Write([]byte(storedHash))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (c *bcryptLRUCache) Get(key string, currGen uint64, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ttl <= 0 {
+		return false
+	}
+	elem, ok := c.items[key]
+	if !ok {
+		return false
+	}
+	ent := elem.Value.(*authCacheEntry)
+	if ent.gen != currGen || now.After(ent.expiresAt) {
+		c.ll.Remove(elem)
+		delete(c.items, key)
+		return false
+	}
+	c.ll.MoveToFront(elem)
+	return true
+}
+
+func (c *bcryptLRUCache) Put(key string, currGen uint64, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ttl <= 0 {
+		return
+	}
+	if elem, ok := c.items[key]; ok {
+		ent := elem.Value.(*authCacheEntry)
+		ent.gen = currGen
+		ent.expiresAt = now.Add(c.ttl)
+		c.ll.MoveToFront(elem)
+		return
+	}
+	if c.ll.Len() >= c.cap {
+		if oldest := c.ll.Back(); oldest != nil {
+			c.ll.Remove(oldest)
+			delete(c.items, oldest.Value.(*authCacheEntry).key)
+		}
+	}
+	ent := &authCacheEntry{key: key, gen: currGen, expiresAt: now.Add(c.ttl)}
+	c.items[key] = c.ll.PushFront(ent)
+}
+
+func clearAuthVerifyCache() {
+	authVerifyCache.mu.Lock()
+	authVerifyCache.ll.Init()
+	clear(authVerifyCache.items)
+	authVerifyCache.mu.Unlock()
+}
+
+type sessionTokenPayload struct {
+	Username string `bson:"u"`
+	Gen      uint64 `bson:"g"`
+	Exp      int64  `bson:"exp"`
+	Iat      int64  `bson:"iat"`
+}
+
+// IssueSessionToken creates a signed HMAC-SHA256 session token bound to globalAuthGeneration.
+func IssueSessionToken(username string, ttlSeconds uint32) (string, time.Time, error) {
+	if username == "" {
+		return "", time.Time{}, errors.New("username required")
+	}
+	if ttlSeconds == 0 {
+		ttlSeconds = defaultTokenTTLSec
+	}
+	if ttlSeconds > maxTokenTTLSec {
+		ttlSeconds = maxTokenTTLSec
+	}
+	now := time.Now().UTC()
+	exp := now.Add(time.Duration(ttlSeconds) * time.Second)
+	payloadBytes, err := bson.Marshal(sessionTokenPayload{
+		Username: username,
+		Gen:      atomic.LoadUint64(&globalAuthGeneration),
+		Exp:      exp.Unix(),
+		Iat:      now.Unix(),
+	})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	mac := hmac.New(sha256.New, getTokenSecret())
+	mac.Write(payloadBytes)
+	sig := mac.Sum(nil)
+
+	tok := "v2." + base64.RawURLEncoding.EncodeToString(payloadBytes) + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return tok, exp, nil
+}
+
+// VerifySessionToken validates a signed HMAC-SHA256 token, auth generation, expiry, and RBAC/root constraints.
+func VerifySessionToken(cm *store.CollectionManager, token string, isLocal bool) (*UserInfo, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] != "v2" {
+		return nil, errors.New("invalid token format")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid token payload encoding")
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, errors.New("invalid token signature encoding")
+	}
+	mac := hmac.New(sha256.New, getTokenSecret())
+	mac.Write(payloadBytes)
+	expectedSig := mac.Sum(nil)
+	if !hmac.Equal(sigBytes, expectedSig) {
+		return nil, errors.New("invalid token signature")
+	}
+
+	var payload sessionTokenPayload
+	if err := bson.Unmarshal(payloadBytes, &payload); err != nil {
+		return nil, errors.New("malformed token payload")
+	}
+	if time.Now().UTC().Unix() > payload.Exp {
+		return nil, errors.New("token expired")
+	}
+	currGen := atomic.LoadUint64(&globalAuthGeneration)
+	if payload.Gen != currGen {
+		return nil, errors.New("token revoked by auth generation change")
+	}
+
+	sysCol := cm.GetCollection(globalconst.SystemCollectionName)
+	if sysCol == nil {
+		return nil, errors.New("system catalog unavailable")
+	}
+	userDataBytes, found := sysCol.Get(globalconst.UserPrefix + payload.Username)
+	if !found {
+		return nil, errors.New("user no longer exists")
+	}
+	var info UserInfo
+	if err := bson.Unmarshal(userDataBytes, &info); err != nil {
+		return nil, errors.New("corrupted user record")
+	}
+	if info.IsRoot && !isLocal {
+		return nil, errors.New("root token restricted to localhost")
+	}
+	if info.Username == "" {
+		info.Username = payload.Username
+	}
+	return &info, nil
+}
+
+// VerifyPasswordCredentials validates username/password with per-IP rate limiting, LRU bcrypt cache, and anti-timing fallback.
+func VerifyPasswordCredentials(cm *store.CollectionManager, username, password string, isLocal bool, clientHost string) (*UserInfo, error) {
+	now := time.Now()
+	if isAuthRateLimited(clientHost, now) {
+		return nil, errors.New("too many failed attempts")
+	}
+	if username == "" || password == "" || len([]byte(password)) > MaxBcryptPasswordBytes {
+		recordAuthFailure(clientHost, now)
+		return nil, errors.New("invalid username or password")
+	}
+
+	sysCol := cm.GetCollection(globalconst.SystemCollectionName)
+	if sysCol == nil {
+		return nil, errors.New("system catalog unavailable")
+	}
+
+	hashToCompare := dummyBcryptHash
+	var storedUserInfo UserInfo
+	userValid := false
+	if userDataBytes, found := sysCol.Get(globalconst.UserPrefix + username); found {
+		if err := bson.Unmarshal(userDataBytes, &storedUserInfo); err == nil && storedUserInfo.PasswordHash != "" {
+			hashToCompare = []byte(storedUserInfo.PasswordHash)
+			userValid = true
+		}
+	}
+
+	currGen := atomic.LoadUint64(&globalAuthGeneration)
+	rootRemoteBlocked := userValid && storedUserInfo.IsRoot && !isLocal
+
+	// Fast path: generation-bound HMAC-keyed LRU cache (skips ~60ms bcrypt for valid repeated Edge/serverless logins!)
+	if userValid && !rootRemoteBlocked {
+		cacheKey := computeAuthCacheKey(username, password, storedUserInfo.PasswordHash)
+		if authVerifyCache.Get(cacheKey, currGen, now) {
+			clearAuthFailures(clientHost)
+			obs.Global.AuthCacheHits.Add(1)
+			obs.Global.AuthSuccesses.Add(1)
+			if storedUserInfo.Username == "" {
+				storedUserInfo.Username = username
+			}
+			return &storedUserInfo, nil
+		}
+
+		bcryptErr := bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
+		if bcryptErr == nil {
+			authVerifyCache.Put(cacheKey, currGen, now)
+			clearAuthFailures(clientHost)
+			obs.Global.AuthSuccesses.Add(1)
+			if storedUserInfo.Username == "" {
+				storedUserInfo.Username = username
+			}
+			return &storedUserInfo, nil
+		}
+		recordAuthFailure(clientHost, now)
+		obs.Global.AuthFailures.Add(1)
+		return nil, errors.New("invalid username or password")
+	}
+
+	// Anti-timing dummy bcrypt check on unknown user or remote root attempt
+	_ = bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
+	recordAuthFailure(clientHost, now)
+	obs.Global.AuthFailures.Add(1)
+	return nil, errors.New("invalid username or password")
+}
+
+// =========================================================================
+// STRUCTURED ERROR MAPPING (v2 NEGOTIATED CAPABILITY, 100% v1 COMPATIBLE)
+// =========================================================================
+
+// HasCapability reports whether the client negotiated the given protocol v2 capability via CmdHello.
+func (h *ConnectionHandler) HasCapability(capName string) bool {
+	if h == nil || h.Capabilities == nil {
+		return false
+	}
+	return h.Capabilities[capName]
+}
+
+func (h *ConnectionHandler) writeStructuredError(
+	conn net.Conn,
+	status protocol.ResponseStatus,
+	code string,
+	msg string,
+	retryable bool,
+	details map[string]any,
+) {
+	obs.Global.TotalErrors.Add(1)
+	var data []byte
+	if code != "" && h.HasCapability("structured_errors") {
+		data = protocol.EncodeStructuredError(protocol.StructuredError{
+			Code:      code,
+			Message:   msg,
+			Retryable: retryable,
+			Details:   details,
+		})
+	}
+	h.writeResponse(conn, status, msg, data)
+}
+
+// writeMappedStoreError translates internal store/storage sentinel errors into exact wire Status + v2 StructuredError.
+func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus protocol.ResponseStatus, fallbackMsg string, err error) {
+	if err == nil {
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrMVCCConflict):
+		obs.Global.MVCCConflicts.Add(1)
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeMVCCConflict,
+			fmt.Sprintf("ERROR: %v", err), true, nil)
+	case errors.Is(err, store.ErrUniqueViolation):
+		obs.Global.UniqueViolations.Add(1)
+		var details map[string]any
+		var uErr *store.UniqueViolationError
+		if errors.As(err, &uErr) {
+			details = map[string]any{"index": uErr.Index, "fields": uErr.Fields}
+		}
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeUniqueViolation,
+			fmt.Sprintf("ERROR: %v", err), false, details)
+	case errors.Is(err, store.ErrSchemaViolation):
+		obs.Global.SchemaViolations.Add(1)
+		var details map[string]any
+		var sErr *store.SchemaViolationError
+		if errors.As(err, &sErr) {
+			details = map[string]any{"field": sErr.Field, "reason": sErr.Reason}
+		}
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeSchemaViolation,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, details)
+	case errors.Is(err, store.ErrReadOnlyReplica):
+		obs.Global.ReplicaWritesBlocked.Add(1)
+		// Strictly StatusError + ERR_READ_ONLY_REPLICA per v2 blueprint!
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeReadOnlyReplica,
+			fmt.Sprintf("ERROR: %v", err), false, map[string]any{"role": "replica"})
+	case errors.Is(err, store.ErrDiskFull) || errors.Is(err, storage.ErrDiskFull):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeDiskFull,
+			fmt.Sprintf("ERROR: %v", err), false, nil)
+	case errors.Is(err, store.ErrResourceExhausted):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeResourceExhausted,
+			fmt.Sprintf("ERROR: %v", err), false, nil)
+	case errors.Is(err, store.ErrTimeout):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeTimeout,
+			fmt.Sprintf("ERROR: %v", err), true, nil)
+	case errors.Is(err, store.ErrKeyExists):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeKeyExists,
+			fallbackMsg, false, nil)
+	case errors.Is(err, store.ErrReadOnlyTx):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeReadOnlyTx,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	default:
+		obs.Global.TotalErrors.Add(1)
+		h.writeResponse(conn, fallbackStatus, fallbackMsg, nil)
+	}
+}
+
+// checkWritableOrRespond rejects mutations cleanly on read-only replicas or ENOSPC before touching collections.
+func (h *ConnectionHandler) checkWritableOrRespond(conn net.Conn) bool {
+	eng := store.GetEngine()
+	if eng == nil {
+		h.writeResponse(conn, protocol.StatusError, "ERROR: Storage engine unavailable.", nil)
+		return false
+	}
+	if err := eng.CheckWritable(); err != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", err), err)
+		return false
+	}
+	return true
+}
+
+// =========================================================================
+// PROTOCOL V2 COMMAND HANDLERS (OPCODES 28..37)
+// =========================================================================
+
+// handleHello (CmdHello = 28) negotiates protocol v2 and capabilities (allowed pre-authentication).
+func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
+	payload, err := protocol.ReadHelloCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid HELLO command format", nil)
+		return
+	}
+	var ch protocol.ClientHello
+	if len(payload) > 0 {
+		if uErr := bson.Unmarshal(payload, &ch); uErr != nil {
+			h.writeResponse(conn, protocol.StatusBadRequest, "Invalid HELLO BSON payload", nil)
+			return
+		}
+	}
+
+	supported := make(map[string]bool, len(protocol.ServerCapabilitiesV2))
+	for _, c := range protocol.ServerCapabilitiesV2 {
+		supported[c] = true
+	}
+	if h.Capabilities == nil {
+		h.Capabilities = make(map[string]bool, len(protocol.ServerCapabilitiesV2))
+	} else {
+		clear(h.Capabilities)
+	}
+	var negotiated []string
+	if len(ch.Capabilities) == 0 {
+		for _, c := range protocol.ServerCapabilitiesV2 {
+			h.Capabilities[c] = true
+			negotiated = append(negotiated, c)
+		}
+	} else {
+		for _, req := range ch.Capabilities {
+			if supported[req] && !h.Capabilities[req] {
+				h.Capabilities[req] = true
+				negotiated = append(negotiated, req)
+			}
+		}
+	}
+	h.ProtocolVersion = 2
+
+	role := string(store.RolePrimary)
+	clusterID := ""
+	if eng := store.GetEngine(); eng != nil {
+		role = string(eng.Role())
+		clusterID = eng.ClusterID()
+	}
+
+	sh := protocol.ServerHello{
+		ProtocolVersion: 2,
+		ServerVersion:   "2.0.0",
+		Role:            role,
+		ClusterID:       clusterID,
+		Capabilities:    negotiated,
+	}
+	respBytes, err := bson.Marshal(sh)
+	if err != nil {
+		h.writeResponse(conn, protocol.StatusError, "Failed to marshal ServerHello", nil)
+		return
+	}
+	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v2.0.0 ready", respBytes)
+}
+
+// HandleIndexCreateEx (CmdIndexCreateEx = 29) creates a v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL).
+func (h *ConnectionHandler) HandleIndexCreateEx(r io.Reader, conn net.Conn) {
+	colName, specBytes, err := protocol.ReadIndexCreateExCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid INDEX_CREATE_EX command format", nil)
+		return
+	}
+	if err := ValidateUserCollectionName(colName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.hasPermission(colName, globalconst.PermissionWrite) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No write permission for '%s'", colName), nil)
+		return
+	}
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	var spec store.IndexSpec
+	if err := bson.Unmarshal(specBytes, &spec); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid IndexSpec BSON format", nil)
+		return
+	}
+	colStore := h.CollectionManager.GetCollection(colName)
+	if colStore == nil {
+		h.writeResponse(conn, protocol.StatusError, "Failed to open collection", nil)
+		return
+	}
+	created, cErr := colStore.CreateIndexEx(context.Background(), spec)
+	if cErr != nil {
+		if errors.Is(cErr, store.ErrInvalidIndexField) {
+			h.writeResponse(conn, protocol.StatusBadRequest, cErr.Error(), nil)
+			return
+		}
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to create index: %v", cErr), cErr)
+		return
+	}
+	outBytes, _ := bson.Marshal(created)
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index '%s' created on '%s'.", created.Name, colName), outBytes)
+}
+
+// HandleCollectionSchemaSet (CmdCollectionSchemaSet = 30) sets or clears optional BSON schema validation on a collection.
+func (h *ConnectionHandler) HandleCollectionSchemaSet(r io.Reader, conn net.Conn) {
+	colName, schemaBytes, err := protocol.ReadCollectionSchemaSetCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid SCHEMA_SET command format", nil)
+		return
+	}
+	if err := ValidateUserCollectionName(colName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.hasPermission(colName, globalconst.PermissionWrite) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No write permission for '%s'", colName), nil)
+		return
+	}
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	var schema *store.CollectionSchema
+	if len(schemaBytes) > 0 {
+		var s store.CollectionSchema
+		if err := bson.Unmarshal(schemaBytes, &s); err != nil {
+			h.writeResponse(conn, protocol.StatusBadRequest, "Invalid CollectionSchema BSON format", nil)
+			return
+		}
+		schema = &s
+	}
+	colStore := h.CollectionManager.GetCollection(colName)
+	if colStore == nil {
+		h.writeResponse(conn, protocol.StatusError, "Failed to open collection", nil)
+		return
+	}
+	if err := colStore.SetSchema(schema); err != nil {
+		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("ERROR: %v", err), err)
+		return
+	}
+	if schema == nil {
+		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Schema cleared on collection '%s'.", colName), nil)
+		return
+	}
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Schema set on collection '%s'.", colName), nil)
+}
+
+// handleCollectionSchemaGet (CmdCollectionSchemaGet = 31) returns the configured BSON schema for a collection.
+func (h *ConnectionHandler) handleCollectionSchemaGet(r io.Reader, conn net.Conn) {
+	colName, err := protocol.ReadCollectionSchemaGetCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid SCHEMA_GET command format", nil)
+		return
+	}
+	if err := ValidateUserCollectionName(colName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.hasPermission(colName, globalconst.PermissionRead) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No read permission for '%s'", colName), nil)
+		return
+	}
+	if !h.CollectionManager.CollectionExists(colName) {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
+		return
+	}
+	colStore := h.CollectionManager.GetCollection(colName)
+	schema := colStore.GetSchema()
+	if schema == nil {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: No schema configured on '%s'.", colName), nil)
+		return
+	}
+	outBytes, err := bson.Marshal(schema)
+	if err != nil {
+		h.writeResponse(conn, protocol.StatusError, "Failed to marshal schema", nil)
+		return
+	}
+	h.writeResponse(conn, protocol.StatusOk, "OK: Collection schema retrieved.", outBytes)
+}
+
+// handleBeginEx (CmdBeginEx = 32) begins a Snapshot Isolation transaction with explicit TxOptions.
+func (h *ConnectionHandler) handleBeginEx(r io.Reader, conn net.Conn) {
+	optsBytes, err := protocol.ReadBeginExCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid BEGIN_EX command format", nil)
+		return
+	}
+	if h.CurrentTransactionID != "" {
+		h.writeResponse(conn, protocol.StatusError, "ERROR: A transaction is already in progress.", nil)
+		return
+	}
+	var wireOpts struct {
+		ReadOnly      bool  `bson:"read_only,omitempty"`
+		TimeoutMs     int64 `bson:"timeout_ms,omitempty"`
+		MaxWriteBytes int64 `bson:"max_write_bytes,omitempty"`
+	}
+	if len(optsBytes) > 0 {
+		if err := bson.Unmarshal(optsBytes, &wireOpts); err != nil {
+			h.writeResponse(conn, protocol.StatusBadRequest, "Invalid TxOptions BSON format", nil)
+			return
+		}
+	}
+	txOpts := store.TxOptions{
+		ReadOnly:        wireOpts.ReadOnly,
+		TimeoutMs:       wireOpts.TimeoutMs,
+		MaxWriteSetSize: int(wireOpts.MaxWriteBytes),
+	}
+	txID, err := h.TransactionManager.BeginEx(txOpts)
+	if err != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Could not start transaction: %v", err), err)
+		return
+	}
+	h.CurrentTransactionID = txID
+	h.writeResponse(conn, protocol.StatusOk, "OK: Transaction started.", []byte(txID))
+}
+
+// handleAuthToken (CmdAuthToken = 33) authenticates a connection in O(1) using an HMAC-SHA256 session token (allowed pre-auth).
+func (h *ConnectionHandler) handleAuthToken(r io.Reader, conn net.Conn) {
+	remoteAddr := remoteAddrString(conn)
+	clientHost := extractClientHost(conn)
+
+	token, err := protocol.ReadAuthTokenCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid AUTH_TOKEN command format", nil)
+		return
+	}
+	now := time.Now()
+	if isAuthRateLimited(clientHost, now) {
+		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
+			"Authentication failed: Too many failed attempts.", false, nil)
+		return
+	}
+	info, vErr := VerifySessionToken(h.CollectionManager, token, h.IsLocalhostConn)
+	if vErr != nil {
+		recordAuthFailure(clientHost, now)
+		obs.Global.AuthFailures.Add(1)
+		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
+			"Authentication failed: Invalid or expired session token.", false, nil)
+		return
+	}
+
+	clearAuthFailures(clientHost)
+	h.IsAuthenticated = true
+	h.AuthenticatedUser = info.Username
+	h.IsRoot = info.IsRoot
+	h.Permissions = copyPermissionsMap(h.Permissions, info.Permissions)
+	h.AuthGeneration = atomic.LoadUint64(&globalAuthGeneration)
+	obs.Global.AuthTokenSuccesses.Add(1)
+	slog.Info("User authenticated via Fast-Auth token", "username", info.Username, "remote_addr", remoteAddr)
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Authenticated as '%s' via token.", info.Username), nil)
+}
+
+// handleTokenIssue (CmdTokenIssue = 34) issues a signed HMAC-SHA256 session token for the authenticated user.
+func (h *ConnectionHandler) handleTokenIssue(r io.Reader, conn net.Conn) {
+	ttlSeconds, err := protocol.ReadTokenIssueCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid TOKEN_ISSUE command format", nil)
+		return
+	}
+	token, exp, tErr := IssueSessionToken(h.AuthenticatedUser, ttlSeconds)
+	if tErr != nil {
+		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to issue token: %v", tErr), nil)
+		return
+	}
+	outBytes, _ := bson.Marshal(bson.M{
+		"token":      token,
+		"username":   h.AuthenticatedUser,
+		"expires_at": exp.UTC(),
+	})
+	h.writeResponse(conn, protocol.StatusOk, "OK: Session token issued.", outBytes)
+}
+
+// HandleAnalyze (CmdAnalyze = 35) computes and persists _stats optimizer statistics for a collection.
+func (h *ConnectionHandler) HandleAnalyze(r io.Reader, conn net.Conn) {
+	colName, err := protocol.ReadAnalyzeCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid ANALYZE command format", nil)
+		return
+	}
+	if err := ValidateUserCollectionName(colName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.hasPermission(colName, globalconst.PermissionWrite) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No write permission for '%s'", colName), nil)
+		return
+	}
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	if !h.CollectionManager.CollectionExists(colName) {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
+		return
+	}
+	colStore := h.CollectionManager.GetCollection(colName)
+	analyzed, aErr := colStore.Analyze(context.Background())
+	if aErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: ANALYZE failed: %v", aErr), aErr)
+		return
+	}
+	outBytes, _ := bson.Marshal(bson.M{
+		"collection":          colName,
+		"analyzed_indexes":    analyzed,
+		"estimated_doc_count": int64(colStore.EstimatedDocCount()),
+	})
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Analyzed %d indexes on '%s'.", analyzed, colName), outBytes)
+}
+
+// HandleCompact (CmdCompact = 36) triggers manual Pebble LSM compaction on a collection or the full DB (root only).
+func (h *ConnectionHandler) HandleCompact(r io.Reader, conn net.Conn) {
+	colName, err := protocol.ReadCompactCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid COMPACT command format", nil)
+		return
+	}
+	if !h.IsRoot {
+		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can trigger compaction.", nil)
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		h.writeResponse(conn, protocol.StatusError, "ERROR: Storage engine unavailable.", nil)
+		return
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", err), nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	if colName == "" {
+		if err := st.CompactRange(ctx, []byte{0x00}, []byte{0xFF}); err != nil {
+			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Full compaction failed: %v", err), nil)
+			return
+		}
+		h.writeResponse(conn, protocol.StatusOk, "OK: Full database compaction completed.", nil)
+		return
+	}
+	if err := ValidateUserCollectionName(colName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.CollectionManager.CollectionExists(colName) {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
+		return
+	}
+	colStore := h.CollectionManager.GetCollection(colName)
+	colID := colStore.CollectionID()
+	dStart, dEnd := storage.CollectionDataRange(colID)
+	if err := st.CompactRange(ctx, dStart, dEnd); err != nil {
+		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Compaction failed: %v", err), nil)
+		return
+	}
+	iStart, iEnd := storage.CollectionIndexRange(storage.NSIndex, colID)
+	_ = st.CompactRange(ctx, iStart, iEnd)
+	ciStart, ciEnd := storage.CollectionIndexRange(storage.NSIndexCI, colID)
+	_ = st.CompactRange(ctx, ciStart, ciEnd)
+
+	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Compaction completed for collection '%s'.", colName), nil)
+}
+
+// handleReplStream (CmdReplStream = 37) transitions an authorized replica connection into WAL streaming mode.
+// Returns true if the connection was taken over by replication streaming (so HandleConnection exits cleanly).
+func (h *ConnectionHandler) handleReplStream(r io.Reader, conn net.Conn) bool {
+	fromLSN, replicaID, err := protocol.ReadReplStreamCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid REPL_STREAM command format", nil)
+		return false
+	}
+	if !h.IsRoot && !h.hasPermission(globalconst.SystemCollectionName, globalconst.PermissionWrite) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Replication streaming requires root or _system write permission.", nil)
+		return false
+	}
+	if h.ReplStreamer == nil {
+		h.writeResponse(conn, protocol.StatusError, "ERROR: Replication streaming is not enabled on this server.", nil)
+		return false
+	}
+	eng := store.GetEngine()
+	if eng != nil && eng.IsReplica() {
+		h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Cannot stream WAL from a replica node.", store.ErrReadOnlyReplica)
+		return false
+	}
+
+	h.writeResponse(conn, protocol.StatusOk, "OK: Replication stream started.", nil)
+	if sErr := h.ReplStreamer(conn, fromLSN, replicaID); sErr != nil {
+		slog.Warn("Replication stream ended with error", "replica_id", replicaID, "error", sErr)
+	}
+	return true
+}
+
