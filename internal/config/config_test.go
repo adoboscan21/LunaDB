@@ -51,3 +51,26 @@ func TestLoadConfigAndEnvOverrides(t *testing.T) {
 		t.Fatalf("expected MetricsAddr=127.0.0.1:9100, got %q", cfg.MetricsAddr)
 	}
 }
+
+func TestMemoryProfileAndPreHashedBootstrapPasswords(t *testing.T) {
+	validHash := "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	t.Setenv("LUNADB_ROOT_PASSWORD_HASH", validHash)
+	t.Setenv("LUNADB_ADMIN_PASSWORD_HASH", "invalid-prefix")
+	t.Setenv("LUNADB_MEMORY_PROFILE", "low")
+	t.Setenv("LUNADB_CACHE_SIZE_MB", "24") // Explicit override must win over low profile default (16)
+
+	cfg := LoadConfig()
+	if cfg.DefaultRootPasswordHash != validHash {
+		t.Fatalf("expected valid root password hash to load, got %q", cfg.DefaultRootPasswordHash)
+	}
+	if cfg.DefaultAdminPasswordHash != "" {
+		t.Fatalf("expected invalid admin password hash to be rejected, got %q", cfg.DefaultAdminPasswordHash)
+	}
+	if cfg.MemoryProfile != "low" {
+		t.Fatalf("expected MemoryProfile=low, got %q", cfg.MemoryProfile)
+	}
+	if cfg.CacheSizeMB != 24 || cfg.MemTableSizeMB != 8 || cfg.MaxOpenFiles != 256 || cfg.MaxQueryMemoryMB != 16 {
+		t.Fatalf("unexpected low profile settings: cache=%d mem=%d files=%d qmem=%d",
+			cfg.CacheSizeMB, cfg.MemTableSizeMB, cfg.MaxOpenFiles, cfg.MaxQueryMemoryMB)
+	}
+}

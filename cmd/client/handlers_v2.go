@@ -14,11 +14,52 @@ import (
 	"lunadb/internal/protocol"
 )
 
+func (c *cli) negotiateHelloQuiet(database string) error {
+	payload, err := bson.Marshal(protocol.ClientHello{
+		ProtocolVersion: 2,
+		ClientName:      "lunadb-cli",
+		ClientVersion:   "2.1.0",
+		Database:        database,
+		Capabilities:    protocol.ServerCapabilitiesV2,
+	})
+	if err != nil {
+		return err
+	}
+	st, msg, _, err := c.sendAndReadRaw(func(w io.Writer) error {
+		return protocol.WriteHelloCommand(w, payload)
+	})
+	if err != nil {
+		return err
+	}
+	if st != protocol.StatusOk {
+		return fmt.Errorf("server rejected HELLO: %s", msg)
+	}
+	return nil
+}
+
+func (c *cli) authenticateTokenDirect(tok string) error {
+	st, msg, _, err := c.sendAndReadRaw(func(w io.Writer) error {
+		return protocol.WriteAuthTokenCommand(w, tok)
+	})
+	if err != nil {
+		return err
+	}
+	if st != protocol.StatusOk {
+		return errors.New(msg)
+	}
+	c.isAuthenticated = true
+	c.currentUser = "token-session"
+	c.invalidateCollectionCache()
+	c.refreshAutocomplete()
+	fmt.Println(colorOK("√ " + msg))
+	return nil
+}
+
 func (c *cli) handleHello(_ string) error {
 	payload, err := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 2,
 		ClientName:      "lunadb-cli",
-		ClientVersion:   "2.0.0",
+		ClientVersion:   "2.1.0",
 		Capabilities:    protocol.ServerCapabilitiesV2,
 	})
 	if err != nil {

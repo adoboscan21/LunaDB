@@ -1,10 +1,10 @@
-# LunaDB v2.0
+# LunaDB v2.1.0
 
-LunaDB is a high-performance, crash-safe, **ACID-compliant document database** written in pure Go (`CGO_ENABLED=0`) with native BSON storage, **MVCC Snapshot Isolation**, industrial secondary indexing, **Primary-Replica WAL streaming**, **Point-in-Time Recovery (PITR)**, mandatory **TLS 1.2+**, and a clean three-binary architecture:
+LunaDB is a high-performance, crash-safe, **ACID-compliant Open Core document database** written in pure Go (`CGO_ENABLED=0`) with native BSON storage, **MVCC Snapshot Isolation**, industrial secondary indexing, **sub-10 ms Scale-to-Zero cold starts**, **Primary-Replica WAL streaming with monotonic HA timelines (`Term`)**, **zero-dependency AWS SigV4 S3/Cloudflare R2 streaming backups & Point-in-Time Recovery (PITR)**, mandatory **TLS 1.2+**, and a clean three-binary architecture:
 
-- **`lunadb-server`** (`.`): Core TCP/TLS 1.2+ binary protocol database server (Pebble v2 LSM + MVCC SI + WAL streaming/PITR + optional Prometheus `/metrics`).
-- **`lunadb-client`** (`./cmd/client`): Interactive TLS 1.2+ CLI client ([docs/client.md](docs/client.md)).
-- **`lunadb-api`** (`./cmd/api`): Standalone, decoupled HTTP/2 + HTTP/1.1 Edge/Serverless gateway backed by a persistent TCP/TLS upstream connection pool to `lunadb-server` ([docs/api.md](docs/api.md)).
+- **`lunadb-server`** (`.`): Core TCP/TLS 1.2+ binary protocol database server (Pebble v2 LSM + MVCC SI + HA timelines/PITR + optional `0600` Unix Domain Socket `/admin/*` control plane + Prometheus `/metrics`).
+- **`lunadb-client`** (`./cmd/client`): Interactive TLS 1.2+ CLI client supporting `lunadb://` URIs and OS Root CAs ([docs/client.md](docs/client.md)).
+- **`lunadb-api`** (`./cmd/api`): Standalone, decoupled HTTP/2 + HTTP/1.1 Edge/Serverless gateway supporting both static single-tenant mode and dynamic multi-tenant resolution with `singleflight` Scale-to-Zero wake-up coalescing ([docs/api.md](docs/api.md)).
 
 ---
 
@@ -20,27 +20,29 @@ LunaDB is a high-performance, crash-safe, **ACID-compliant document database** w
    - [Query Engine, External Sort, Keyset Cursors & EXPLAIN](#query-engine-external-sort-keyset-cursors--explain)
    - [BSON Type Fidelity & Protocol Limits](#bson-type-fidelity--protocol-limits)
    - [MVCC Snapshot Isolation Transactions](#mvcc-snapshot-isolation-transactions)
-   - [High Availability (Primary-Replica), Hot Backups & PITR](#high-availability-primary-replica-hot-backups--pitr)
+   - [High Availability (Timelines & Lease Fencing), S3/R2 Streaming Backups & PITR](#high-availability-timelines--lease-fencing-s3r2-streaming-backups--pitr)
+   - [Local Open Core Control Plane (`/admin/*` UDS), Quotas & Branching](#local-open-core-control-plane-admin-uds-quotas--branching)
    - [Day-2 Operations & Observability](#day-2-operations--observability)
    - [Standalone HTTP/2 Edge / Serverless Gateway (`cmd/api`)](#standalone-http2-edge--serverless-gateway-cmdapi)
 6. [Interactive CLI Client](#6-interactive-cli-client)
-7. [Benchmarks: LunaDB v2.0 vs PostgreSQL](#7-benchmarks-lunadb-v20-vs-postgresql)
+7. [Benchmarks: LunaDB v2.1.0 vs PostgreSQL](#7-benchmarks-lunadb-v210-vs-postgresql)
 8. [Official Connectors](#8-official-connectors)
 
 ---
 
 ## 1. Overview & Internal Architecture
 
-LunaDB v2.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
+LunaDB v2.1.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
 
 - **Unified Ordered Keyspace (`NewLunaDBComparer` / `"lunadb.v2"`):** Documents (`0x01`), ordered secondary/composite/unique/covering indexes (`0x02`), case-folded prefix indexes (`0x03`), catalog/schemas/statistics/auth metadata (`0x04`), and monotonic LSN replication records (`0x05`) share a single globally ordered LSM keyspace with custom prefix splitting (`Comparer.Split`) for 10-bit Prefix Bloom filters.
 - **100% Real Durability & Crash Safety:** Every durable commit executes `pebble.Sync` (`fsync`) with Pebble's native lock-free WAL Group Commit coalescing concurrent writers into sequential disk appends. Every document envelope carries a 22-byte header with a **CRC32C (`crc32.Castagnoli`)** checksum, metadata and backup renames call portable `SyncParentDir()` (`fsync` on parent directories), and an anti-`ENOSPC` safety watermark (`LUNADB_MIN_FREE_DISK_MB`) cleanly switches the node to read-only (`ERR_DISK_FULL`) before exhausting disk space.
 - **Explicit Out-of-Core Caching & Compression:** A configurable Clock-Pro block cache (`LUNADB_CACHE_SIZE_MB`) insulates hot keys from sequential scans, paired with per-level Snappy (L0–L4) and Zstd (L5–L6) SSTable block compression, aggressive tombstone compaction, and `DeleteRange` O(1) collection/index removal.
 - **MVCC Snapshot Isolation (SI):** Transactions read from a point-in-time `pebble.Snapshot` tracked by an in-flight commit watermark (`inFlight`), guaranteeing zero dirty reads, zero non-repeatable reads, and zero read tearing. Concurrent write-write conflicts are blocked atomically under ascending striped key locks (`4,096` stripes) using a bounded sharded `commitLog` + live `CommitSeq` check, returning `ERR_MVCC_CONFLICT` (First-Committer-Wins).
 - **Industrial Indexes v2 & Online DDL:** Supports `UNIQUE` (simple and composite, with configurable `unique_nulls_distinct`), composite multi-field indexes with mixed `ASC`/`DESC` bit-inverted ordering, **Covering Indexes (`include`)** that satisfy projections with zero document reads, **Multikey** (scalar array elements), **Partial** (`partial_filter`), **TTL** (`ttl_seconds` with incremental background expiry), and an automatic case-folded auxiliary index (`_idx_ci_`) for O(1) `LIKE 'prefix%'` range scans. Index creation runs online in 3 phases (`BUILDING` -> paginated `Snapshot` backfill -> `READY`) without Stop-The-World freezes.
-- **Scalable Query Execution Beyond RAM:** Cooperative `context.Context` cancellation and per-query memory budgets (`QueryBudget`, `LUNADB_MAX_QUERY_MEMORY_MB`, `LUNADB_MAX_QUERY_DURATION`), **External K-Way Merge Sort** spilling temporary `.run` files to `data/tmp/` when `allow_disk_use: true`, persistent optimizer statistics (`CmdAnalyze` -> `_stats`), **O(log N) Keyset Cursor Pagination** (`after_cursor` / `next_cursor`), O(1)-RAM streaming `COUNT(*)`, and lock-free parallel `GROUP BY` over sub-key ranges.
-- **Zero-Downtime Hot Backups, HA Replication & PITR:** `CmdBackup` creates an ephemeral Pebble `Checkpoint()` hardlink snapshot (sub-millisecond, non-blocking), packages a standalone `.tar.zst` archive with a SHA-256 manifest, syncs the parent directory, and immediately deletes the temporary checkpoint directory. Primary nodes stream sequential CRC32C-protected `ReplRecord`s by monotonic LSN to read-only replicas (`async` or `semi_sync`), and optionally archive compressed `.lwal.zst` WAL segments for **Point-in-Time Recovery (PITR)** up to an exact UTC timestamp or LSN.
-- **Defense-in-Depth Security:** Mandatory TLS 1.2+ with zero-downtime certificate hot-reload (`SIGHUP` + portable mtime watcher), `TCP_NODELAY` on both client and server sockets, strict pre-auth barrier disconnecting immediately on wire/framing errors, per-IP exponential rate limiting, `bcrypt` with anti-timing dummy hashing, Fast-Auth HMAC-SHA256 session tokens (`CmdAuthToken` / `CmdTokenIssue`) bound to `globalAuthGeneration`, and complete process isolation between `lunadb-server` and the standalone `cmd/api` HTTP/2 gateway.
+- **Scalable Query Execution & Adaptive LCP Parallel `GROUP BY`:** Cooperative `context.Context` cancellation and per-query memory budgets (`QueryBudget`, `LUNADB_MAX_QUERY_MEMORY_MB`, `LUNADB_MAX_QUERY_DURATION`), **External K-Way Merge Sort** spilling temporary `.run` files to `data/tmp/` when `allow_disk_use: true`, persistent optimizer statistics (`CmdAnalyze` -> `_stats`), **O(log N) Keyset Cursor Pagination** (`after_cursor` / `next_cursor`), O(1)-RAM streaming `COUNT(*)`, and zero-copy **Adaptive BFS LCP + `SeekGE`/`Prev` parallel `GROUP BY`** (`StreamAllValuesParallelContext` + `DecodeRecordEnvelopeView`) that evenly partitions arbitrary key prefixes across CPU cores without per-row heap allocations.
+- **Sub-10 ms Cold Starts & Serverless Profiles:** Static precomputed anti-timing `bcrypt` hash, single-iterator `_stats` loading, optional pre-hashed bootstrap credentials (`LUNADB_ROOT_PASSWORD_HASH` / `LUNADB_ADMIN_PASSWORD_HASH`), and `LUNADB_MEMORY_PROFILE=serverless` (`16 MiB` cache / `8 MiB` MemTable) enable populated Pebble databases to reach `/readyz` in **`~7.3 ms` p50**.
+- **Zero-Downtime Hot Backups, HA Timelines (`Term`) & Pure-Go S3/R2 PITR:** `CmdBackup` creates an ephemeral Pebble `Checkpoint()` hardlink snapshot (sub-millisecond, non-blocking) and streams it either to a local `.tar.zst[.enc]` archive or **directly over `io.Pipe()` into S3 / Cloudflare R2 / MinIO** via a zero-dependency pure-Go SigV4 5 MiB multipart uploader (`internal/objstore`) with optional chunked 64 KiB **AES-256-GCM (`"LENC"`)** encryption and zero local temporary archive disk usage. Replication WAL records (`ReplRecord v0x02`) carry a monotonic **`Term`** and chained **`PrevCRC32C`** inside Castagnoli `CRC32C`, preventing split-brain after dynamic failover (`/admin/promote` + `/admin/lease`).
+- **Defense-in-Depth & Proxy-Aware Security:** Mandatory TLS 1.2+ with zero-downtime certificate hot-reload (`SIGHUP` + portable mtime watcher), binary **`PROXY protocol v2`** pre-TLS client IP decoding (`LUNADB_TRUSTED_PROXY_CIDRS`), optional remote `root` lockdown (`LUNADB_DISABLE_REMOTE_ROOT`), bounded `(realClientIP, username)` auth rate limiting (preventing single-user typos from locking out shared NAT gateways), Fast-Auth HMAC-SHA256 session tokens (`CmdAuthToken` / `CmdTokenIssue`) bound to `globalAuthGeneration`, and complete process isolation between `lunadb-server` and `lunadb-api`.
 
 ---
 
@@ -90,23 +92,25 @@ cp .example.env .env
 ./lunadb-server
 ```
 
-### Docker & Docker Compose
+### Turnkey Docker & Docker Compose (`< 1 s` Startup)
 
-`Dockerfile` supports independent multi-stage targets for the database server (`--target server`, default) and the standalone HTTP/2 Edge API (`--target api`):
+`Dockerfile` uses fast **ECDSA P-256** self-signed SAN certificate generation (never overwriting user-mounted certs), built-in sub-5 ms `lunadb-server healthcheck` and `lunadb-api healthcheck` probes, and independent multi-stage targets (`--target server` and `--target api`):
 
 ```bash
-# Build separate hardened non-root images (CGO_ENABLED=0)
-docker build --target server -t lunadb-server:2.0.0 .
-docker build --target api -t lunadb-api:2.0.0 .
-
-# Start the full stack (lunadb on :5876 + lunadb-api on :8443 over internal Docker TLS network)
+# Start the default turnkey stack (lunadb on :5876 + lunadb-api on :8443 over verified Docker TLS)
 docker compose up -d
 
-# Or start only the core TCP/TLS database server
-docker compose up -d lunadb
+# Optional Compose profiles for local HA, S3 PITR (MinIO), and Prometheus observability:
+docker compose --profile replica up -d
+docker compose --profile s3 up -d
+docker compose --profile observability up -d
+
+# Build standalone non-root images manually (CGO_ENABLED=0)
+docker build --target server -t lunadb-server:2.1.0 .
+docker build --target api -t lunadb-api:2.1.0 .
 ```
 
-> **Storage format compatibility:** LunaDB v2.0 uses the unified Pebble v2 storage format (`system_metadata.json` with `"format_version": 2, "engine": "pebble"`). If pointed at an incompatible legacy v1 data directory (`format_version < 2`), the server refuses to start with `ErrIncompatibleFormat` without modifying existing files.
+> **Storage format compatibility:** LunaDB v2.1.0 opens existing `v2.0` Pebble directories seamlessly (`term` defaults to `1`). If pointed at an incompatible legacy v1 `bbolt` data directory (`format_version < 2`), the server refuses to start with `ErrIncompatibleFormat` without modifying existing files.
 
 ---
 
@@ -122,8 +126,11 @@ LunaDB loads `.env` from the current working directory if present; already-expor
 | `LUNADB_LOG_LEVEL` | `info` | Structured JSON log level: `debug`, `info`, `warn`, or `error`. |
 | `LUNADB_LOG_MAX_SIZE_MB` | `100` | Maximum size in MiB of `logs/lunadb.log` before automatic log rotation. |
 | `LUNADB_LOG_MAX_BACKUPS` | `5` | Number of rotated log archives retained in `logs/`. |
-| `LUNADB_ROOT_PASSWORD` | `root` | Initial password for `root` on first primary bootstrap (strictly `<= 72` UTF-8 bytes; **must be changed in production**). |
-| `LUNADB_ADMIN_PASSWORD` | `admin` | Initial password for `admin` on first primary bootstrap (`<= 72` UTF-8 bytes; **must be changed in production**). |
+| `LUNADB_ROOT_PASSWORD` | `rootpass` | Initial password for `root` on first primary bootstrap (strictly `<= 72` UTF-8 bytes; **must be changed in production**). |
+| `LUNADB_ADMIN_PASSWORD` | `adminpass` | Initial password for `admin` on first primary bootstrap (`<= 72` UTF-8 bytes; **must be changed in production**). |
+| `LUNADB_ROOT_PASSWORD_HASH` | `""` | Optional precomputed `$2a$`/`$2b$` `bcrypt` hash for `root` (eliminates first-boot `bcrypt` CPU hashing when provisioning at scale). |
+| `LUNADB_ADMIN_PASSWORD_HASH` | `""` | Optional precomputed `$2a$`/`$2b$` `bcrypt` hash for `admin`. |
+| `LUNADB_MEMORY_PROFILE` | `default` | Memory preset applied before explicit MiB overrides: `default` (`256 MiB` cache / `64 MiB` MemTable) or `serverless` / `low` (`16 MiB` cache / `8 MiB` MemTable / `256` max open files). |
 | `LUNADB_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown draining deadline for in-flight requests and background workers. |
 | `LUNADB_TLS_HANDSHAKE_TIMEOUT` | `10s` | Maximum time allowed for a client TLS handshake. |
 | `LUNADB_READ_TIMEOUT` | `30s` | Per-command socket read deadline. |
@@ -139,8 +146,13 @@ LunaDB loads `.env` from the current working directory if present; already-expor
 | `LUNADB_METRICS_ADDR` | `""` *(disabled)* | Optional bind address (e.g., `127.0.0.1:9100`) serving Prometheus `/metrics`, `/healthz`, and `/readyz`. |
 | `LUNADB_AUTH_CACHE_TTL` | `5m` | TTL for the generation-bound LRU cache of verified `bcrypt` credentials (cleared instantly on any auth/password mutation). |
 | `LUNADB_TOKEN_SECRET` | `""` *(random)* | Persistent HMAC-SHA256 signing secret for `CmdAuthToken` and `CmdTokenIssue` session tokens (random 32-byte key per boot if empty). |
+| `LUNADB_TRUSTED_PROXY_CIDRS` | `""` *(disabled)* | Comma-separated CIDR allowlist of L4 proxies authorized to prepend binary `PROXY protocol v2` headers before TLS handshake. |
+| `LUNADB_DISABLE_REMOTE_ROOT` | `false` | Strictly blocks `root` logins unless the real client IP (after `PROXY protocol v2` unwrap) is loopback (`127.0.0.1` / `::1`). |
+| `LUNADB_ADMIN_SOCKET` | `""` *(disabled)* | Optional local `0600` Unix Domain Socket path (e.g. `/run/lunadb/admin.sock`) serving the local `/admin/*` control plane. |
+| `LUNADB_CHECKPOINT_BASE_DIR` | `<DataDir>/tmp` | Base directory on the same filesystem used by `POST /admin/checkpoint` for instant hardlink snapshots. |
+| `LUNADB_LEASE_REQUIRED` | `false` | Requires an active primary lease (`POST /admin/lease`); self-fences writes with `ERR_FENCED_PRIMARY` if the lease expires. |
 | `LUNADB_ROLE` | `primary` | Node replication role: `primary` (read/write) or `replica` (read-only WAL stream consumer). |
-| `LUNADB_REPL_ENABLED` | `false` | Persists committed batches to `NSRepl (0x05)` (auto-enabled whenever a replica connects or `LUNADB_WAL_ARCHIVE_DIR` is set). |
+| `LUNADB_REPL_ENABLED` | `false` | Persists committed batches to `NSRepl (0x05)` (auto-enabled whenever a replica connects, `LUNADB_WAL_ARCHIVE_DIR` is set, or S3 is configured). |
 | `LUNADB_PRIMARY_ADDR` | `""` | Primary server `host:port` dialed by a `replica` node. |
 | `LUNADB_REPL_USER` | `""` | Username used by a replica to authenticate to the primary (`root` or `_system:write`). |
 | `LUNADB_REPL_PASSWORD` | `""` | Password for `LUNADB_REPL_USER`. |
@@ -148,10 +160,20 @@ LunaDB loads `.env` from the current working directory if present; already-expor
 | `LUNADB_REPL_SYNC_TIMEOUT` | `5s` | Maximum wait before `semi_sync` falls back to local commit confirmation with a warning log. |
 | `LUNADB_REPL_CERT_PATH` | `certificates/server.crt` | CA/server PEM certificate path used by a replica to verify the primary's TLS identity. |
 | `LUNADB_REPL_INSECURE_SKIP_VERIFY` | `false` | Disables TLS certificate verification on replica-to-primary connections (testing only). |
-| `LUNADB_WAL_ARCHIVE_DIR` | `""` *(disabled)* | Directory where the background PITR archiver writes compressed `.lwal.zst` WAL segments. |
-| `LUNADB_RESTORE_FILE` | `""` *(disabled)* | Optional `.tar.zst` backup path restored automatically on startup and atomically renamed to `<file>.restored`. |
-| `LUNADB_RESTORE_TARGET_TIME` | `""` | Optional RFC3339 UTC timestamp ceiling for boot-time PITR WAL replay (requires `LUNADB_WAL_ARCHIVE_DIR`). |
-| `LUNADB_RESTORE_TARGET_LSN` | `0` | Optional monotonic LSN ceiling for boot-time PITR WAL replay (`0` disables LSN ceiling). |
+| `LUNADB_WAL_ARCHIVE_DIR` | `""` *(disabled)* | Directory where the background PITR archiver writes compressed `.lwal.zst[.enc]` WAL segments. |
+| `LUNADB_WAL_RETENTION_HOURS` | `168` *(7 days)* | Prunes archived local/S3 WAL segments older than this threshold **only** when `endLSN <= latestVerifiedBackupBaseLSN` (`0` disables pruning). |
+| `LUNADB_S3_ENDPOINT` | `""` *(disabled)* | S3 / Cloudflare R2 / MinIO HTTPS endpoint URL for zero-temp-disk streaming backups and WAL archiving. |
+| `LUNADB_S3_REGION` | `auto` | AWS SigV4 signing region (`auto` works seamlessly with Cloudflare R2). |
+| `LUNADB_S3_BUCKET` | `""` | Target S3/R2 bucket name. |
+| `LUNADB_S3_PREFIX` | `""` | Optional key prefix inside the bucket (e.g. `prod/tenant-a`). |
+| `LUNADB_S3_ACCESS_KEY` | `""` | SigV4 Access Key ID (also accepts `LUNADB_S3_ACCESS_KEY_ID`). |
+| `LUNADB_S3_SECRET_KEY` | `""` | SigV4 Secret Access Key (also accepts `LUNADB_S3_SECRET_ACCESS_KEY`). |
+| `LUNADB_S3_FORCE_PATH_STYLE` | `false` | Uses path-style S3 addressing (`true` for MinIO; `false` for AWS S3 / Cloudflare R2). |
+| `LUNADB_BACKUP_ENCRYPTION_KEY` | `""` *(disabled)* | Optional 64-hex-char (or base64) 32-byte key enabling chunked 64 KiB **AES-256-GCM (`"LENC"`)** encryption on backups and WAL segments. |
+| `LUNADB_RESTORE_FILE` | `""` *(disabled)* | Optional local `.tar.zst[.enc]` backup path restored automatically on startup and atomically renamed to `<file>.restored`. |
+| `LUNADB_RESTORE_S3_KEY` | `""` *(disabled)* | Optional S3 key (`s3://bucket/key` or object key) restored on startup (guarded by `.s3_restore_completed` to prevent reboot loops). |
+| `LUNADB_RESTORE_TARGET_TIME` | `""` | Optional RFC3339 UTC timestamp ceiling for boot-time PITR WAL replay (local and/or S3). |
+| `LUNADB_RESTORE_TARGET_LSN` | `0` | Optional monotonic LSN ceiling for boot-time PITR WAL replay (`0` replays all available WAL segments). |
 
 ---
 
@@ -243,6 +265,11 @@ Every command returns a 1-byte `ResponseStatus` (`1 = OK`, `2 = NOT_FOUND`, `3 =
 | `ERR_TIMEOUT` | `StatusError` | `true` | Query exceeded `max_time_ms` / `LUNADB_MAX_QUERY_DURATION` or transaction timed out. |
 | `ERR_DISK_FULL` | `StatusError` | `false` | Free disk space fell below `LUNADB_MIN_FREE_DISK_MB`. |
 | `ERR_AUTH_INVALID` | `StatusUnauthorized` | `false` | Invalid credentials, expired token, or session invalidated by `globalAuthGeneration`. |
+| `ERR_QUOTA_EXCEEDED` | `StatusError` | `false` | Runtime `max_disk_bytes` quota exceeded or admin `read_only` enforced (reads, `Delete*`, and `Compact` remain allowed!). |
+| `ERR_RATE_LIMITED` | `StatusError` | `true` | Runtime `max_ops_per_sec` token-bucket rate limit exceeded (framing-safe; pooled sockets remain aligned). |
+| `ERR_TENANT_SUSPENDED` | `StatusError` | `false` / `true` | Instance suspended via `/admin/suspend` (`retryable: true` for `scale_to_zero`, `false` for `billing`). |
+| `ERR_ENDPOINT_WAKING` | `StatusError` | `true` | Scale-to-Zero endpoint wake-up in progress; official SDKs perform automatic bounded backoff retries. |
+| `ERR_FENCED_PRIMARY` | `StatusError` | `true` | Primary HA lease expired (`LUNADB_LEASE_REQUIRED=true`); caller should reconnect to promoted primary. |
 
 ---
 
@@ -378,45 +405,33 @@ Begin / BeginEx(TxOptions)
 
 ---
 
-### High Availability (Primary-Replica), Hot Backups & PITR
+### High Availability (Timelines & Lease Fencing), S3/R2 Streaming Backups & PITR
 
-#### Online `.tar.zst` Hot Backups
+#### Online `.tar.zst` & Zero-Temp-Disk S3/R2 Streaming Backups
 
-Running `CmdBackup` (`root` only) creates an ephemeral Pebble `Checkpoint()` (instantaneous hardlinks, zero read/write downtime), compresses it into `backups/backup_YYYYMMDD_HHMMSS.tar.zst` with an embedded SHA-256 `manifest.json`, syncs the parent directory, and removes the temporary checkpoint folder immediately. `CmdRestore` verifies every file's SHA-256 hash in an isolated staging directory before atomically swapping the live Pebble directory.
+Running `CmdBackup` (`root` only) creates an ephemeral Pebble `Checkpoint()` (instantaneous hardlinks, zero read/write downtime):
+- **Local mode (default):** Writes `backups/lunadb_backup_*.tar.zst[.enc]` with an embedded SHA-256 `manifest.json` (`term`, `base_lsn`, `cluster_id`), syncs the parent directory, and deletes the temporary checkpoint immediately.
+- **S3 / Cloudflare R2 / MinIO mode (`LUNADB_S3_BUCKET` set):** Streams `Checkpoint() -> io.Pipe() -> tar.zst -> optional 64 KiB chunked AES-256-GCM ("LENC") -> SigV4 5 MiB Multipart Upload` directly to object storage with **zero temporary archive disk overhead**, and supports online restore via `CmdRestore("s3://bucket/key")` as well as boot-time PITR via `LUNADB_RESTORE_S3_KEY`.
 
-#### Primary-Replica WAL Streaming
+#### Primary-Replica WAL Streaming, Timelines (`Term`) & Dynamic Promotion
 
-1. **Primary node (`.env`):**
-   ```env
-   LUNADB_ROLE="primary"
-   LUNADB_REPL_ENABLED="true"
-   LUNADB_REPL_SYNC_MODE="async"        # or "semi_sync"
-   LUNADB_WAL_ARCHIVE_DIR="wal_archive" # optional PITR archiving
-   ```
-2. **Replica node (`.env`):**
-   ```env
-   LUNADB_ROLE="replica"
-   LUNADB_PRIMARY_ADDR="primary.internal:5876"
-   LUNADB_REPL_USER="root"
-   LUNADB_REPL_PASSWORD="CHANGE_ME_STRONG_ROOT_PASSWORD"
-   LUNADB_REPL_CERT_PATH="certificates/primary-ca.crt"
-   ```
-- On connect, a fresh replica automatically receives a SHA-256-verified `Checkpoint()` base snapshot followed by continuous CRC32C-checked WAL records (`ReplRecord`) and sends monotonic LSN ACKs.
-- Replicas serve full read/query traffic locally and reject all write/DDL commands with `StatusError` + `ERR_READ_ONLY_REPLICA`.
+- Every `ReplRecord v0x02` carries `(Term, LSN, TimestampNano, PrevCRC32C, Ops)` protected by Castagnoli `CRC32C`.
+- On connect, replicas inspect the primary's `Term` via `CmdHello`. If a timeline divergence is detected after failover, the replica automatically requests a fresh `ReplForceSnapshotLSN` base snapshot instead of applying divergent LSNs.
+- Replicas can be promoted online without process restart via `POST /admin/promote` (`new_term > current_term`), while old primaries running with `LUNADB_LEASE_REQUIRED=true` self-fence immediately (`ERR_FENCED_PRIMARY`) once their lease TTL expires.
 
-#### Point-in-Time Recovery (PITR)
+---
 
-With `LUNADB_WAL_ARCHIVE_DIR` enabled on the primary, committed WAL records are continuously archived into compressed `lsn_<start>_<end>.lwal.zst` segments. To recover to an exact moment before an accidental write or drop:
+### Local Open Core Control Plane (`/admin/*` UDS), Quotas & Branching
 
-```env
-LUNADB_RESTORE_FILE="backups/backup_20261210_120000.tar.zst"
-LUNADB_WAL_ARCHIVE_DIR="wal_archive"
-LUNADB_RESTORE_TARGET_TIME="2026-12-10T12:14:55Z"
-# Or target an exact LSN:
-# LUNADB_RESTORE_TARGET_LSN=48210
-```
+When `LUNADB_ADMIN_SOCKET` is set (Unix `0600` socket, disabled by default in self-hosted mode and never exposed over TCP), `lunadb-server` exposes vendor-neutral control endpoints for external orchestrators:
 
-On startup, LunaDB verifies and restores the base archive, replays archived WAL segments up to `TargetTime` / `TargetLSN`, atomically renames the backup file to `.restored`, and opens for traffic.
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/admin/usage` | `GET` | Live `disk_bytes` (SSTables + MemTable), `read_ops`, `write_ops`, `docs_read`, `docs_written`, `bytes_in`, `bytes_out`, `active_conns`, `active_txs`, `term`, `last_lsn`. |
+| `/admin/quota` | `POST` | Hot-reloads `{ max_disk_bytes, max_conns, max_ops_per_sec, max_query_memory_mb, read_only }` in memory (`max_disk_bytes` blocks growth writes while preserving reads, `Delete*`, and `Compact`). |
+| `/admin/suspend` / `/admin/resume` | `POST` | Drains active client sockets, rolls back open transactions, and gates traffic with `ERR_TENANT_SUSPENDED` (`reason: "scale_to_zero" \| "billing"`). |
+| `/admin/flush` / `/admin/checkpoint` | `POST` | Flushes MemTables and creates an instant Pebble hardlink checkpoint for filesystem (ZFS/Btrfs) branching. Dropping a `.reinit_branch` marker file in a cloned data directory automatically rotates `cluster_id`, resets `term=1`, and scrubs inherited replication logs on first boot. |
+| `/admin/promote` / `/admin/lease` | `POST` | Online replica-to-primary promotion (`new_term`) and primary fencing lease renewal (`term`, `lease_id`, `ttl_ms`). |
 
 ---
 
@@ -455,42 +470,48 @@ See the complete guide in **[docs/client.md](docs/client.md)**.
 
 ---
 
-## 7. Benchmarks: LunaDB v2.0 vs PostgreSQL
+## 7. Benchmarks: LunaDB v2.1.0 vs PostgreSQL
 
-Measured end-to-end by the automated parity & benchmark suite (`LunaDB-test`, scale **`large`**: **50,000 orders, 5,000 customers, 32 concurrent workers**, deterministic seed `20261210`, Go `1.26.1` & Node.js `v22.22.3`, **36/36 functional parity PASS** in both Go and Node.js).
+Measured end-to-end by the automated parity & benchmark suite (`LunaDB-test`, scale **`large`**: **50,000 orders, 5,000 customers, 32 concurrent workers**, deterministic seed `20261210`, Go `1.26.1` & Node.js `v22.22.3`, **40/40 functional parity PASS** in both Go and Node.js).
+
+### Cold Start & Turnkey Boot Latency (`v2.1.0`)
+
+- **Engine Scale-to-Zero Cold Start (`1,000` docs + secondary indexes + `_stats` -> `/readyz 200 OK`):** **`7.31 ms` p50** (`min 5.98 ms`, `mean 7.54 ms`, `p95 12.66 ms`).
+- **Cold Start + Full TLS 1.2+ Handshake + `CmdHello` + Cost-10 `bcrypt` Auth + First Document `Get`:** **`65.03 ms` p50** (`p95 71.99 ms`).
+- **Turnkey `docker compose up -d` (`lunadb` container healthy with fresh ECDSA P-256 SAN cert generation):** **`0.7 s`** (`1.45 s` for full `lunadb` + `lunadb-api` stack healthy).
 
 ### Fairness Conditions
 
-- **LunaDB v2.0:** Mandatory **TLS 1.2+**, real `pebble.Sync` (`fsync`) + `CRC32C` + MVCC Snapshot Isolation + live replication WAL logging & PITR archiving enabled.
+- **LunaDB v2.1.0:** Mandatory **TLS 1.2+**, real `pebble.Sync` (`fsync`) + `CRC32C` + MVCC Snapshot Isolation + live replication WAL logging (`ReplRecord v0x02`) & PITR archiving enabled.
 - **PostgreSQL 19.0:** Local **unencrypted TCP (`ssl=off`)**, `synchronous_commit=on`, primary comparison on `id TEXT PRIMARY KEY, doc JSONB NOT NULL` with equivalent typed B-Tree expression indexes (`ANALYZE`d), plus native typed relational tables (`PG Rel`) as reference.
 
 ### Large-Scale Comparative Results (50,000 Docs, 32 Workers)
 
-| Scenario | LunaDB Go (ops/s) | LunaDB Go (p50 / p95 ms) | PG JSONB Go (ops/s) | LunaDB NodeJS (ops/s) | PG JSONB NodeJS (ops/s) |
+| Scenario | LunaDB v2.1 Go (ops/s) | LunaDB v2.1 Go (p50 / p95 ms) | PG JSONB Go (ops/s) | LunaDB v2.1 NodeJS (ops/s) | PG JSONB NodeJS (ops/s) |
 |---|---:|---|---:|---:|---:|
-| **Get point lookup by `_id` (PK)** | **47,280** | 0.02 / 0.03 | 18,318 | **18,447** | 7,796 |
-| **Mixed 70R/30W concurrent (32w)** | **49,824** | 0.17 / 1.72 | 23,766 | **19,545** | 8,279 |
-| **Set concurrent (32w Group Commit)** | **15,017** | 2.00 / 3.43 | 17,568 | **11,108** | 8,429 |
-| **SetMany batch (500 docs/batch)** | **147** | 6.36 / 8.71 | 106 | **142** | 80 |
-| **UpdateMany batch (100 docs/batch)** | **280** | 3.49 / 4.63 | 263 | **309** | 210 |
-| **Query equality indexed** | **16,249** | 0.06 / 0.07 | 6,858 | **6,872** | 4,187 |
-| **Query range + ORDER BY + LIMIT/OFFSET** | **9,389** | 0.10 / 0.15 | 1,666 | **4,517** | 1,218 |
-| **Query LIKE prefix (case-insensitive idx)** | **10,818** | 0.09 / 0.12 | 1,343 | **5,430** | 1,272 |
-| **Query LIKE contains (full scan)** | **624** | 1.60 / 1.79 | 887 | **470** | 32 |
-| **Lookup 1-to-N (50 customers -> orders)** | **171** | 5.75 / 6.50 | 23 *(Rel: 55)* | **92** | 22 *(Rel: 51)* |
-| **GROUP BY + COUNT/SUM/AVG/MIN/MAX** | **17** | 56.02 / 63.53 | 34 *(Rel: 118)* | **20** | 36 *(Rel: 113)* |
-| **Set sequential (1-by-1 durable)** | **828** | 1.03 / 1.73 | 1,778 | **959** | 1,517 |
-| **Update partial patch (1-by-1)** | **977** | 0.99 / 1.22 | 1,649 | **913** | 1,399 |
-| **ACID Tx (Begin + Set + Update + Commit)** | **901** | 1.07 / 1.35 | 1,398 | **882** | 1,152 |
+| **Mixed 70R/30W concurrent (32w)** | **38,202** | 0.15 / 2.55 | 22,017 | **16,692** | 7,201 |
+| **Get point lookup by `_id` (PK)** | **35,305** | 0.02 / 0.04 | 18,108 *(Rel: 18,804)* | **13,824** | 4,200 *(Rel: 5,685)* |
+| **Query equality indexed** | **15,523** | 0.06 / 0.08 | 6,578 | **5,886** | 3,187 |
+| **Set concurrent (32w Group Commit)** | **9,524** | 3.05 / 5.34 | 11,346 | **4,594** | 4,718 |
+| **Query LIKE prefix (case-insensitive idx)** | **9,394** | 0.10 / 0.15 | 1,426 | **5,087** | 1,190 |
+| **Query range + ORDER BY + LIMIT/OFFSET** | **9,114** | 0.10 / 0.20 | 1,596 *(Rel: 11,523)* | **4,379** | 1,087 *(Rel: 5,560)* |
+| **Query LIKE contains (full scan)** | **627** | 1.56 / 1.84 | 810 | **545** | 30 |
+| **ACID Tx (Begin + Set + Update + Commit)** | **668** | 1.40 / 2.72 | 1,095 | **593** | 914 |
+| **Update partial patch (1-by-1)** | **671** | 1.37 / 2.74 | 1,200 | **312** | 583 |
+| **Set sequential (1-by-1 durable)** | **628** | 1.33 / 3.17 | 1,256 | **386** | 536 |
+| **UpdateMany batch (100 docs/batch)** | **186** | 4.74 / 8.36 | 216 | **154** | 138 |
+| **Lookup 1-to-N (50 customers -> orders)** | **165** | 5.87 / 6.97 | 21 *(Rel: 55)* | **67** | 25 *(Rel: 52)* |
+| **SetMany batch (500 docs/batch)** | **151** | 6.24 / 9.38 | 102 | **100** | 48 |
+| **GROUP BY + COUNT/SUM/AVG/MIN/MAX** | **54** | 17.46 / 24.05 | 33 *(Rel: 113)* | **32** | 21 *(Rel: 77)* |
 
-> **Key v2.0 engineering takeaways:** Under real `fsync` durability and mandatory TLS 1.2+, LunaDB v2.0 achieves **2.1x–2.4x higher mixed 70R/30W throughput** than PostgreSQL JSONB (`49,824/s` Go, `19,545/s` NodeJS), **2.6x faster PK point reads** (`47,280/s` at `0.02 ms`), **5.6x faster indexed range + `ORDER BY`**, **8.1x faster case-insensitive `LIKE` prefix scans**, **7.4x faster 1-to-N lookups** (and 3.1x faster than typed PostgreSQL relational joins), and **15,017 durable ops/s** on 32-worker concurrent writes (with `p99 = 3.61 ms` vs `31.77 ms` on PostgreSQL). Single-threaded sequential 1-by-1 writes remain bounded by per-operation disk `fsync` + mandatory TLS framing latency, whereas batching (`SetMany`/`UpdateMany`) and concurrent workloads amortize `fsync` cleanly through Pebble's WAL Group Commit.
+> **Key v2.1.0 engineering takeaways:** The new zero-copy Adaptive BFS LCP parallel scanner (`StreamAllValuesParallelContext` + `DecodeRecordEnvelopeView` + zero-alloc group key lookup) boosted **`GROUP BY` by 3.18x over `v2.0`** (`17 -> 54 ops/s`, `p50` cut from `56.02 ms` to **`17.46 ms`**), outperforming PostgreSQL 19.0 JSONB (`33 ops/s`, `28.97 ms` p50) by **1.64x** in Go and **1.52x** in Node.js (`32` vs `21 ops/s`). Across all read, indexed query, 1-to-N lookup, and mixed 70R/30W workloads—even with mandatory TLS 1.2+ and `pebble.Sync` durability vs unencrypted local TCP on PostgreSQL—LunaDB v2.1.0 leads PostgreSQL JSONB by **1.7x–7.9x**, while achieving **`7.31 ms` p50** Scale-to-Zero cold starts.
 
 ---
 
 ## 8. Official Connectors
 
-- **Go (`LunaDB-client-go`):** Pooled TLS 1.2+ Go client with `context.Context` support, Protocol v2 auto-negotiation, typed structured sentinel errors (`errors.Is`), `RunInTx` MVCC retry helper, and full 37-opcode support.
-- **Node.js / TypeScript & Edge (`LunaDB-Client-NodeJS`):** Zero-CGO ESM/TypeScript client with connection pooling, `AbortSignal`, `runInTx`, `int64 > 2^53` fidelity (`Long` / `useBigInt64`), and the lightweight zero-`node:*` **`lunadb-client/http`** sub-export for Cloudflare Workers, Vercel Edge, Deno, and Bun.
+- **Go (`github.com/adoboscan21/lunadb-client-go/v2`, `v2.1.0`):** Pooled TLS 1.2+ Go client with `lunadb://` URI support (`NewClientFromURI`), Serverless `LazyConnect` & `MaxIdleTime`, safe dead-socket read recovery, `context.Context` support, Protocol v2.1 negotiation, typed structured sentinel errors (`errors.Is`), and `RunInTx` MVCC retry helper.
+- **Node.js / TypeScript & Edge (`lunadb-client@2.1.0`):** Zero-CGO ESM/TypeScript client with `lunadb://` URI support (`LunaDBClient.fromURI`), `maxIdleTimeMs` eviction, safe dead-socket read recovery, `AbortSignal`, `runInTx`, `int64 > 2^53` fidelity (`Long` / `useBigInt64`), and the zero-`node:*` **`lunadb-client/http`** sub-export with Scale-to-Zero `maxWakeRetries` for Cloudflare Workers, Vercel Edge, Deno, and Bun.
 
 ---
 

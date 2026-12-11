@@ -9,12 +9,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +30,7 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/handler"
+	"lunadb/internal/objstore"
 	"lunadb/internal/protocol"
 	"lunadb/internal/store"
 )
@@ -493,4 +501,402 @@ func readFull(r net.Conn, buf []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+func startInMemoryS3ForReplTest(t *testing.T) (*httptest.Server, *objstore.Client, map[string]*time.Time, *sync.Mutex) {
+	t.Helper()
+	var mu sync.Mutex
+	objs := make(map[string][]byte)
+	modTimes := make(map[string]*time.Time)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if objstore.Sha256Hex(body) != r.Header.Get("X-Amz-Content-Sha256") {
+			http.Error(w, "sha256 mismatch", http.StatusBadRequest)
+			return
+		}
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		slash := strings.IndexByte(trimmed, '/')
+		key := ""
+		if slash >= 0 {
+			key = trimmed[slash+1:]
+		}
+		q := r.URL.Query()
+
+		if r.Method == http.MethodGet && key == "" && q.Get("list-type") == "2" {
+			prefix := q.Get("prefix")
+			mu.Lock()
+			var keys []string
+			for k := range objs {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			var sb strings.Builder
+			sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>`)
+			for _, k := range keys {
+				mt := time.Now().UTC()
+				if modTimes[k] != nil {
+					mt = *modTimes[k]
+				}
+				fmt.Fprintf(&sb, "<Contents><Key>%s</Key><LastModified>%s</LastModified><ETag>\"e\"</ETag><Size>%d</Size></Contents>",
+					k, mt.Format(time.RFC3339), len(objs[k]))
+			}
+			sb.WriteString(`</ListBucketResult>`)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(sb.String()))
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			mu.Lock()
+			objs[key] = append([]byte(nil), body...)
+			now := time.Now().UTC()
+			modTimes[key] = &now
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			data, ok := objs[key]
+			mu.Unlock()
+			if !ok {
+				http.Error(w, "NoSuchKey", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			mu.Lock()
+			delete(objs, key)
+			delete(modTimes, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			var _ xml.Name
+			http.Error(w, "unsupported", http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := objstore.NewClient(objstore.Config{
+		Endpoint:       srv.URL,
+		Region:         "auto",
+		Bucket:         "pitr-bucket",
+		Prefix:         "cluster-a",
+		AccessKey:      "ak",
+		SecretKey:      "sk",
+		ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("objstore.NewClient: %v", err)
+	}
+	return srv, client, modTimes, &mu
+}
+
+func TestReplRecordV2ChainedCRCAndS3EncryptedStreamingBackupPITRRetention(t *testing.T) {
+	// 1. Verify ReplRecord v0x02 encodes Term + PrevCRC32C inside CRC32C and detects header tampering.
+	raw, crc1 := store.EncodeReplRecordWithCRC(store.ReplRecord{
+		Term:          3,
+		LSN:           42,
+		TimestampNano: 123456789,
+		PrevCRC32C:    0xCAFEBABE,
+		Ops:           []store.ReplOp{{Kind: store.ReplOpSet, Key: []byte("k"), Value: []byte("v")}},
+	})
+	dec, err := store.DecodeReplRecord(raw)
+	if err != nil || dec.Term != 3 || dec.LSN != 42 || dec.PrevCRC32C != 0xCAFEBABE || dec.CRC32C != crc1 {
+		t.Fatalf("ReplRecord v2 round-trip failed: dec=%+v err=%v", dec, err)
+	}
+	// Flipping 1 bit in Term (byte 5) MUST fail CRC32C!
+	tampered := append([]byte(nil), raw...)
+	tampered[5] ^= 0x01
+	if _, err := store.DecodeReplRecord(tampered); err == nil {
+		t.Fatalf("expected tampered Term byte in ReplRecord v2 header to fail CRC32C!")
+	}
+
+	// 2. End-to-End Encrypted S3 Hot Streaming Backup + S3 WAL Archiver + Retention Guard + S3 PITR Restore!
+	_, s3Client, modTimes, s3Mu := startInMemoryS3ForReplTest(t)
+	encKey, err := objstore.ParseEncryptionKey("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	if err != nil {
+		t.Fatalf("ParseEncryptionKey: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	engOpts := store.DefaultEngineOptions(tmpDir)
+	engOpts.MinFreeDiskBytes = 0
+	engOpts.ObjectStore = s3Client
+	engOpts.BackupEncryptionKey = encKey
+	if err := store.InitEngine(engOpts); err != nil {
+		t.Fatalf("InitEngine: %v", err)
+	}
+	defer func() { _ = store.CloseEngine() }()
+
+	cm := store.NewCollectionManager()
+	if err := cm.InitializeFromDisk(); err != nil {
+		t.Fatalf("InitializeFromDisk: %v", err)
+	}
+	mgr := NewManager("async", 2*time.Second, "")
+	mgr.ConfigureObjectStore(s3Client, encKey, 24) // 24h retention
+	defer mgr.Close()
+	store.GetEngine().SetReplCommitHook(mgr.OnCommitHook)
+
+	col := cm.GetCollection("accounts")
+	mustIns := func(id string, bal int64) {
+		b, _ := bson.Marshal(bson.M{"_id": id, "balance": bal})
+		if err := col.Insert(id, b); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	mustIns("acc1", 100)
+	// Stream encrypted base backup directly to S3 (0 local backup archive!)
+	s3Backup1, manifest1, err := store.CreateBackupToS3(context.Background(), s3Client, encKey)
+	if err != nil || !strings.HasSuffix(s3Backup1, ".tar.zst.enc") {
+		t.Fatalf("CreateBackupToS3 failed: key=%q err=%v", s3Backup1, err)
+	}
+
+	// Write acc2 and acc3 AFTER backup1, then archive encrypted WAL segment to S3
+	mustIns("acc2", 200)
+	lsnAfterAcc2 := store.GetEngine().LastLSN()
+	mustIns("acc3", 300)
+	mgr.ArchiveOnce()
+
+	walPrefix := s3Client.JoinKey("wal/" + manifest1.ClusterID)
+	walObjs, err := s3Client.ListObjectsV2(context.Background(), walPrefix)
+	if err != nil || len(walObjs) == 0 {
+		t.Fatalf("expected S3 WAL segment uploaded, got %d err=%v", len(walObjs), err)
+	}
+
+	// Backdate the WAL segment by 72 hours (> 24h retention):
+	// Because its endLSN > latestVerifiedBackupLSN (backup1), PruneRetentionNow MUST NOT delete it!
+	oldTime := time.Now().UTC().Add(-72 * time.Hour)
+	s3Mu.Lock()
+	for k := range modTimes {
+		if strings.Contains(k, "/wal/") {
+			tCopy := oldTime
+			modTimes[k] = &tCopy
+		}
+	}
+	s3Mu.Unlock()
+	if pruned, err := mgr.PruneRetentionNow(context.Background(), time.Now().UTC()); err != nil || pruned != 0 {
+		t.Fatalf("retention sweeper must NEVER prune WAL segments newer than latest backup! pruned=%d err=%v", pruned, err)
+	}
+
+	// Restore from S3 backup1 + S3 WAL PITR stopping right at lsnAfterAcc2:
+	// acc1 & acc2 MUST exist; acc3 MUST NOT exist!
+	if err := store.RestoreBackupFromS3(context.Background(), s3Client, s3Backup1, store.RestoreOptions{
+		TargetLSN: lsnAfterAcc2,
+	}); err != nil {
+		t.Fatalf("RestoreBackupFromS3 PITR failed: %v", err)
+	}
+	colRestored := cm.GetCollection("accounts")
+	if _, ok := colRestored.Get("acc1"); !ok {
+		t.Fatalf("expected acc1 after S3 PITR restore")
+	}
+	if _, ok := colRestored.Get("acc2"); !ok {
+		t.Fatalf("expected acc2 after S3 PITR restore to lsnAfterAcc2")
+	}
+	if _, ok := colRestored.Get("acc3"); ok {
+		t.Fatalf("expected acc3 to be excluded by TargetLSN=%d", lsnAfterAcc2)
+	}
+
+	// Take a new backup2 at current LSN, advance backup anchor above the old WAL segment, and verify retention prunes old segment!
+	store.GetEngine().SetLatestVerifiedBackupLSN(lsnAfterAcc2 + 100)
+	if pruned, err := mgr.PruneRetentionNow(context.Background(), time.Now().UTC()); err != nil || pruned == 0 {
+		t.Fatalf("expected expired WAL segment <= latestVerifiedBackupLSN to be pruned, got pruned=%d err=%v", pruned, err)
+	}
+}
+
+func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.T) {
+	// Node B (new promoted Primary at Term 2) starts up, has authoritative Term-2 data.
+	// Node A (former Primary isolated at Term 1 with divergent un-replicated split-brain data) rejoins as Replica:
+	// ReplicaClient MUST detect localTerm(1) < primaryTerm(2), trigger ReplForceSnapshotLSN snapshot resync,
+	// wipe divergent Term-1 records, adopt Term=2, and replicate Term-2 writes cleanly!
+	certDir := t.TempDir()
+	certPath := filepath.Join(certDir, "server.crt")
+	keyPath := filepath.Join(certDir, "server.key")
+	tlsCert := generateReplTestCert(t, certPath, keyPath)
+
+	// 1. Prepare a snapshot of divergent Old-Primary directory (Term=1, containing "split_brain_ghost")
+	oldPrimaryDir := t.TempDir()
+	optsOld := store.DefaultEngineOptions(oldPrimaryDir)
+	optsOld.MinFreeDiskBytes = 0
+	optsOld.ReplicationEnabled = true
+	optsOld.LeaseRequired = true
+	if err := store.InitEngine(optsOld); err != nil {
+		t.Fatalf("InitEngine oldPrimary: %v", err)
+	}
+	oldEng := store.GetEngine()
+	// Verify lease fencing blocks writes once lease expires
+	if err := oldEng.RenewLease(1, "lease-1", 300*time.Millisecond); err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	cmOld := store.NewCollectionManager()
+	_ = cmOld.InitializeFromDisk()
+	colOld := cmOld.GetCollection("orders")
+	ghostDoc, _ := bson.Marshal(bson.M{"_id": "split_brain_ghost", "term": 1})
+	if err := colOld.Insert("split_brain_ghost", ghostDoc); err != nil {
+		t.Fatalf("insert before lease expiry failed: %v", err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	if !oldEng.IsFenced() || !errors.Is(oldEng.CheckWritable(), store.ErrFencedPrimary) {
+		t.Fatalf("expected old primary to self-fence with ErrFencedPrimary upon lease expiry!")
+	}
+	_ = store.CloseEngine()
+
+	// 2. Boot promoted Primary at Term=2 in primaryDir
+	primaryDir := t.TempDir()
+	optsNew := store.DefaultEngineOptions(primaryDir)
+	optsNew.MinFreeDiskBytes = 0
+	optsNew.ReplicationEnabled = true
+	if err := store.InitEngine(optsNew); err != nil {
+		t.Fatalf("InitEngine newPrimary: %v", err)
+	}
+	defer func() { _ = store.CloseEngine() }()
+
+	if err := store.GetEngine().Promote(2, "lease-2", 30*time.Second); err != nil {
+		t.Fatalf("Promote to Term 2 failed: %v", err)
+	}
+
+	cmPrimary := store.NewCollectionManager()
+	_ = cmPrimary.InitializeFromDisk()
+	sysCol := cmPrimary.GetCollection(globalconst.SystemCollectionName)
+	pwHash, _ := handler.HashPassword("replpass")
+	uBytes, _ := bson.Marshal(handler.UserInfo{
+		Username:     "repluser",
+		PasswordHash: pwHash,
+		Permissions:  map[string]string{globalconst.SystemCollectionName: globalconst.PermissionWrite, "*": globalconst.PermissionRead},
+	})
+	_ = sysCol.Insert(globalconst.UserPrefix+"repluser", uBytes)
+
+	colPrimary := cmPrimary.GetCollection("orders")
+	authDoc, _ := bson.Marshal(bson.M{"_id": "authoritative_term2", "term": 2})
+	if err := colPrimary.Insert("authoritative_term2", authDoc); err != nil {
+		t.Fatalf("Insert authoritative_term2: %v", err)
+	}
+
+	mgr := NewManager("async", 2*time.Second, "")
+	defer mgr.Close()
+	store.GetEngine().SetReplCommitHook(mgr.OnCommitHook)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(conn net.Conn) {
+				defer srvWG.Done()
+				h := handler.GetConnectionHandlerFromPool(cmPrimary, nil, nil, conn)
+				h.ReplStreamer = mgr.ServeReplStream
+				h.HandleConnection(conn)
+				handler.PutConnectionHandlerToPool(h)
+			}(c)
+		}
+	}()
+
+	// Since store.Engine is a process-wide singleton in unit tests, test the exact server-side
+	// ReplForceSnapshotLSN + Term=2 snapshot stream over the real wire protocol!
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	pool := x509.NewCertPool()
+	pemBytes, _ := os.ReadFile(certPath)
+	pool.AppendCertsFromPEM(pemBytes)
+	cConn, err := tls.DialWithDialer(dialer, "tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Dial primary: %v", err)
+	}
+	defer cConn.Close()
+
+	// Verify CmdHello advertises Term = 2 and ServerVersion = 2.1.0
+	helloReq, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2, Capabilities: protocol.ServerCapabilitiesV2})
+	_ = protocol.WriteHelloCommand(cConn, helloReq)
+	st, _, hData, err := protocol.ReadResponse(cConn)
+	if err != nil || st != protocol.StatusOk {
+		t.Fatalf("HELLO failed: %v %v", st, err)
+	}
+	var sh protocol.ServerHello
+	_ = bson.Unmarshal(hData, &sh)
+	if sh.Term != 2 || sh.ServerVersion != "2.1.0" {
+		t.Fatalf("expected ServerHello Term=2 ServerVersion=2.1.0, got %+v", sh)
+	}
+
+	// Authenticate and send ReplForceSnapshotLSN (triggered whenever localTerm=1 < primaryTerm=2)
+	_ = protocol.WriteAuthenticateCommand(cConn, "repluser", "replpass")
+	if st, msg, _, err := protocol.ReadResponse(cConn); err != nil || st != protocol.StatusOk {
+		t.Fatalf("AUTH failed: %v %s %v", st, msg, err)
+	}
+	_ = protocol.WriteReplStreamCommand(cConn, protocol.ReplForceSnapshotLSN, "rejoining-old-primary")
+	if st, msg, _, err := protocol.ReadResponse(cConn); err != nil || st != protocol.StatusOk {
+		t.Fatalf("REPL_STREAM failed: %v %s %v", st, msg, err)
+	}
+
+	// Read snapshot frame streamed by Term-2 Primary
+	var ft [1]byte
+	if _, err := readFull(cConn, ft[:]); err != nil || ft[0] != protocol.ReplFrameSnapshot {
+		t.Fatalf("expected ReplFrameSnapshot on ReplForceSnapshotLSN, got 0x%x err=%v", ft[0], err)
+	}
+	var snapHdr [16]byte
+	if _, err := readFull(cConn, snapHdr[:]); err != nil {
+		t.Fatalf("read snapHdr: %v", err)
+	}
+	archLen := int64(uint64(snapHdr[8]) | uint64(snapHdr[9])<<8 | uint64(snapHdr[10])<<16 | uint64(snapHdr[11])<<24 |
+		uint64(snapHdr[12])<<32 | uint64(snapHdr[13])<<40 | uint64(snapHdr[14])<<48 | uint64(snapHdr[15])<<56)
+	snapBytes := make([]byte, archLen)
+	if _, err := readFull(cConn, snapBytes); err != nil {
+		t.Fatalf("read snapBytes: %v", err)
+	}
+	_ = cConn.Close()
+	_ = ln.Close()
+	srvWG.Wait()
+
+	// Now reopen the divergent Old-Primary directory (Term=1 with split_brain_ghost) and apply the received snapshot:
+	// MUST wipe split_brain_ghost, converge Term=2, and contain authoritative_term2!
+	_ = store.CloseEngine()
+	optsRejoin := store.DefaultEngineOptions(oldPrimaryDir)
+	optsRejoin.MinFreeDiskBytes = 0
+	optsRejoin.Role = store.RoleReplica
+	if err := store.InitEngine(optsRejoin); err != nil {
+		t.Fatalf("reopen oldPrimaryDir: %v", err)
+	}
+	cmRejoin := store.NewCollectionManager()
+	_ = cmRejoin.InitializeFromDisk()
+	if _, hasGhost := cmRejoin.GetCollection("orders").Get("split_brain_ghost"); !hasGhost {
+		t.Fatalf("precondition failed: expected split_brain_ghost before resync")
+	}
+
+	snapFile := filepath.Join(t.TempDir(), "resync.tar.zst")
+	_ = os.WriteFile(snapFile, snapBytes, 0600)
+	if err := store.RestoreBackup(snapFile, store.RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreBackup resync failed: %v", err)
+	}
+	if store.GetEngine().Term() != 2 {
+		t.Fatalf("expected rejoined replica Term to converge to 2, got %d", store.GetEngine().Term())
+	}
+	colConverged := cmRejoin.GetCollection("orders")
+	if _, hasGhost := colConverged.Get("split_brain_ghost"); hasGhost {
+		t.Fatalf("split-brain ghost record survived timeline resync!")
+	}
+	if _, hasAuth := colConverged.Get("authoritative_term2"); !hasAuth {
+		t.Fatalf("expected authoritative_term2 record after timeline resync!")
+	}
 }

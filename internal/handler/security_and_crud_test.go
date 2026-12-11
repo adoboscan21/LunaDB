@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -452,7 +453,7 @@ func TestSetManyMalformedBSONNoPanicAndIDCoherence(t *testing.T) {
 		t.Fatalf("unexpected SetMany summary counters: %s", msg)
 	}
 
-	// Verificar que cada documento almacenado tiene _id string idéntico a su clave física en bbolt.
+	// Verify that every stored document has a string _id identical to its physical Pebble key.
 	col := env.cm.GetCollection("items")
 	docCount := 0
 	col.StreamAll(func(key string, val []byte) bool {
@@ -553,5 +554,66 @@ func TestBackupUniquenessAndRestorePathTraversalBlocked(t *testing.T) {
 		if st, _, _ := readClientResponse(t, conn); st != protocol.StatusBadRequest {
 			t.Fatalf("expected StatusBadRequest for unsafe restore filename %q, got %v", badName, st)
 		}
+	}
+}
+
+func TestPerIPUserRateLimiterIsolationBoundedMapAndDisableRemoteRoot(t *testing.T) {
+	env := setupHandlerTestEnv(t)
+	ResetAuthRateLimiter()
+	defer func() {
+		SetDisableRemoteRoot(false)
+		ResetAuthRateLimiter()
+	}()
+
+	sharedNATIP := "203.0.113.88"
+	now := time.Now()
+	// Exhaust 10 failures for (sharedNATIP, "alice")
+	for i := 0; i < authMaxFailuresPerPair; i++ {
+		recordAuthFailure(sharedNATIP, "alice", now)
+	}
+	if !isAuthRateLimited(sharedNATIP, "alice", now) {
+		t.Fatalf("expected (sharedNATIP, alice) to be rate-limited after %d failures", authMaxFailuresPerPair)
+	}
+	// Legitimate user "admin" behind the exact same NAT/proxy IP MUST NOT be rate-limited!
+	if isAuthRateLimited(sharedNATIP, "admin", now) {
+		t.Fatalf("expected (sharedNATIP, admin) NOT to be blocked by alice's failures")
+	}
+	if _, err := VerifyPasswordCredentials(env.cm, "admin", "adminpass", false, sharedNATIP); err != nil {
+		t.Fatalf("expected admin login from sharedNATIP to succeed, got %v", err)
+	}
+
+	// Verify bounded 16,384 map deterministic eviction never grows past maxAuthRateMapEntries
+	ResetAuthRateLimiter()
+	for i := 0; i < maxAuthRateMapEntries+250; i++ {
+		recordAuthFailure(fmt.Sprintf("10.0.%d.%d", (i>>8)&0xFF, i&0xFF), "probe", now)
+	}
+	authRateMu.Lock()
+	pairLen := len(authPairFailuresMap)
+	ipLen := len(authIPFailuresMap)
+	authRateMu.Unlock()
+	if pairLen > maxAuthRateMapEntries || ipLen > maxAuthRateMapEntries {
+		t.Fatalf("rate-limiter maps exceeded bounded capacity %d: pair=%d ip=%d", maxAuthRateMapEntries, pairLen, ipLen)
+	}
+	ResetAuthRateLimiter()
+
+	// Verify LUNADB_DISABLE_REMOTE_ROOT blocks root password AND root session token even when isLocal=true
+	rootToken, _, err := IssueSessionToken("root", 300)
+	if err != nil {
+		t.Fatalf("IssueSessionToken root: %v", err)
+	}
+	if _, err := VerifySessionToken(env.cm, rootToken, true); err != nil {
+		t.Fatalf("expected root token to succeed when disableRemoteRoot=false, got %v", err)
+	}
+
+	SetDisableRemoteRoot(true)
+	if _, err := VerifyPasswordCredentials(env.cm, "root", "rootpass", true, "127.0.0.1"); err == nil {
+		t.Fatalf("expected root password login over TCP to be rejected when LUNADB_DISABLE_REMOTE_ROOT=true")
+	}
+	if _, err := VerifySessionToken(env.cm, rootToken, true); err == nil {
+		t.Fatalf("expected root token over TCP to be rejected when LUNADB_DISABLE_REMOTE_ROOT=true")
+	}
+	// Non-root admin login still succeeds cleanly!
+	if _, err := VerifyPasswordCredentials(env.cm, "admin", "adminpass", true, "127.0.0.1"); err != nil {
+		t.Fatalf("expected admin login to remain allowed when LUNADB_DISABLE_REMOTE_ROOT=true, got %v", err)
 	}
 }

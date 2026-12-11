@@ -17,10 +17,13 @@ type Config struct {
 	WriteTimeout         time.Duration
 	IdleTimeout          time.Duration
 	TLSHandshakeTimeout  time.Duration
-	WorkerPoolSize       int
-	DefaultRootPassword  string
-	DefaultAdminPassword string
-	RestoreFile          string
+	WorkerPoolSize           int
+	DefaultRootPassword      string
+	DefaultAdminPassword     string
+	DefaultRootPasswordHash  string
+	DefaultAdminPasswordHash string
+	MemoryProfile            string
+	RestoreFile              string
 	RestoreTargetTime    string
 	RestoreTargetLSN     uint64
 	LogLevel             slog.Level
@@ -39,11 +42,18 @@ type Config struct {
 	LogMaxSizeMB       int64
 	LogMaxBackups      int
 
-	// Fast-Auth / Token settings
-	AuthCacheTTL time.Duration
-	TokenSecret  string
+	// Fast-Auth / Token & Proxy Security settings
+	AuthCacheTTL      time.Duration
+	TokenSecret       string
+	TrustedProxyCIDRs string
+	DisableRemoteRoot bool
 
-	// Replication & PITR
+	// Local Open Core Admin Socket & HA Lease Fencing
+	AdminSocket       string
+	CheckpointBaseDir string
+	LeaseRequired     bool
+
+	// Replication & PITR (Local + S3/R2 Object Storage)
 	Role                   string
 	ReplEnabled            bool
 	PrimaryAddr            string
@@ -54,6 +64,16 @@ type Config struct {
 	ReplCertPath           string
 	ReplInsecureSkipVerify bool
 	WALArchiveDir          string
+	WALRetentionHours      int
+	S3Endpoint             string
+	S3Region               string
+	S3Bucket               string
+	S3Prefix               string
+	S3AccessKey            string
+	S3SecretKey            string
+	S3ForcePathStyle       bool
+	BackupEncryptionKey    string
+	RestoreS3Key           string
 }
 
 // NewDefaultConfig creates a Config struct with production-sensible default values.
@@ -69,6 +89,7 @@ func NewDefaultConfig() Config {
 		WorkerPoolSize:       100,
 		DefaultRootPassword:  "rootpass",
 		DefaultAdminPassword: "adminpass",
+		MemoryProfile:        "default",
 		LogLevel:             slog.LevelInfo,
 
 		CacheSizeMB:    256,
@@ -86,11 +107,12 @@ func NewDefaultConfig() Config {
 		AuthCacheTTL: 5 * time.Minute,
 		TokenSecret:  "",
 
-		Role:            "primary",
-		ReplEnabled:     false,
-		ReplSyncMode:    "async",
-		ReplSyncTimeout: 5 * time.Second,
-		ReplCertPath:    "certificates/server.crt",
+		Role:              "primary",
+		ReplEnabled:       false,
+		ReplSyncMode:      "async",
+		ReplSyncTimeout:   5 * time.Second,
+		ReplCertPath:      "certificates/server.crt",
+		WALRetentionHours: 168, // 7 days default (0 disables automatic pruning)
 	}
 }
 
@@ -135,16 +157,47 @@ func applyEnvConfig(cfg *Config) {
 		cfg.DataDir = dataDirEnv
 	}
 
+	if rootHashEnv := strings.TrimSpace(os.Getenv("LUNADB_ROOT_PASSWORD_HASH")); rootHashEnv != "" {
+		if strings.HasPrefix(rootHashEnv, "$2a$") || strings.HasPrefix(rootHashEnv, "$2b$") {
+			cfg.DefaultRootPasswordHash = rootHashEnv
+		} else {
+			slog.Warn("Invalid LUNADB_ROOT_PASSWORD_HASH prefix (must start with $2a$ or $2b$); falling back to password")
+		}
+	}
 	if rootPassEnv := os.Getenv("LUNADB_ROOT_PASSWORD"); rootPassEnv != "" {
 		cfg.DefaultRootPassword = rootPassEnv
-	} else {
+	} else if cfg.DefaultRootPasswordHash == "" {
 		slog.Warn("LUNADB_ROOT_PASSWORD not set; using default bootstrap password for initial setup")
 	}
 
+	if adminHashEnv := strings.TrimSpace(os.Getenv("LUNADB_ADMIN_PASSWORD_HASH")); adminHashEnv != "" {
+		if strings.HasPrefix(adminHashEnv, "$2a$") || strings.HasPrefix(adminHashEnv, "$2b$") {
+			cfg.DefaultAdminPasswordHash = adminHashEnv
+		} else {
+			slog.Warn("Invalid LUNADB_ADMIN_PASSWORD_HASH prefix (must start with $2a$ or $2b$); falling back to password")
+		}
+	}
 	if adminPassEnv := os.Getenv("LUNADB_ADMIN_PASSWORD"); adminPassEnv != "" {
 		cfg.DefaultAdminPassword = adminPassEnv
-	} else {
+	} else if cfg.DefaultAdminPasswordHash == "" {
 		slog.Warn("LUNADB_ADMIN_PASSWORD not set; using default bootstrap password for initial setup")
+	}
+
+	// Optional memory profile preset ("low" / "serverless" / "default") applied BEFORE explicit MiB overrides.
+	if profEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LUNADB_MEMORY_PROFILE"))); profEnv != "" {
+		switch profEnv {
+		case "low", "serverless":
+			cfg.MemoryProfile = profEnv
+			cfg.CacheSizeMB = 16
+			cfg.MemTableSizeMB = 8
+			cfg.MaxOpenFiles = 256
+			cfg.MaxQueryMemoryMB = 16
+			cfg.MinFreeDiskMB = 64
+		case "default", "standard":
+			cfg.MemoryProfile = "default"
+		default:
+			slog.Warn("Invalid LUNADB_MEMORY_PROFILE value, keeping default", "value", profEnv)
+		}
 	}
 
 	overridePositiveInt("LUNADB_WORKER_POOL_SIZE", &cfg.WorkerPoolSize)
@@ -171,6 +224,17 @@ func applyEnvConfig(cfg *Config) {
 	if v := os.Getenv("LUNADB_TOKEN_SECRET"); v != "" {
 		cfg.TokenSecret = v
 	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_TRUSTED_PROXY_CIDRS")); v != "" {
+		cfg.TrustedProxyCIDRs = v
+	}
+	overrideBool("LUNADB_DISABLE_REMOTE_ROOT", &cfg.DisableRemoteRoot)
+	if v := strings.TrimSpace(os.Getenv("LUNADB_ADMIN_SOCKET")); v != "" {
+		cfg.AdminSocket = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_CHECKPOINT_BASE_DIR")); v != "" {
+		cfg.CheckpointBaseDir = v
+	}
+	overrideBool("LUNADB_LEASE_REQUIRED", &cfg.LeaseRequired)
 
 	if roleEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LUNADB_ROLE"))); roleEnv != "" {
 		if roleEnv == "primary" || roleEnv == "replica" {
@@ -202,6 +266,42 @@ func applyEnvConfig(cfg *Config) {
 	overrideBool("LUNADB_REPL_INSECURE_SKIP_VERIFY", &cfg.ReplInsecureSkipVerify)
 	if v := os.Getenv("LUNADB_WAL_ARCHIVE_DIR"); v != "" {
 		cfg.WALArchiveDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_WAL_RETENTION_HOURS")); v != "" {
+		if hrs, err := strconv.Atoi(v); err == nil && hrs >= 0 {
+			cfg.WALRetentionHours = hrs
+		} else {
+			slog.Warn("Invalid non-negative integer in LUNADB_WAL_RETENTION_HOURS, keeping default", "value", v, "default", cfg.WALRetentionHours)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_ENDPOINT")); v != "" {
+		cfg.S3Endpoint = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_REGION")); v != "" {
+		cfg.S3Region = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_BUCKET")); v != "" {
+		cfg.S3Bucket = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_PREFIX")); v != "" {
+		cfg.S3Prefix = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_ACCESS_KEY")); v != "" {
+		cfg.S3AccessKey = v
+	} else if v := strings.TrimSpace(os.Getenv("LUNADB_S3_ACCESS_KEY_ID")); v != "" {
+		cfg.S3AccessKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_SECRET_KEY")); v != "" {
+		cfg.S3SecretKey = v
+	} else if v := strings.TrimSpace(os.Getenv("LUNADB_S3_SECRET_ACCESS_KEY")); v != "" {
+		cfg.S3SecretKey = v
+	}
+	overrideBool("LUNADB_S3_FORCE_PATH_STYLE", &cfg.S3ForcePathStyle)
+	if v := strings.TrimSpace(os.Getenv("LUNADB_BACKUP_ENCRYPTION_KEY")); v != "" {
+		cfg.BackupEncryptionKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_RESTORE_S3_KEY")); v != "" {
+		cfg.RestoreS3Key = v
 	}
 
 	overrideDuration("LUNADB_SHUTDOWN_TIMEOUT", &cfg.ShutdownTimeout)

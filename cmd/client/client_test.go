@@ -358,3 +358,40 @@ func TestCLISession_EndToEndCommandsCacheAndConcurrency(t *testing.T) {
 	_ = clientConn.Close()
 	serverWG.Wait()
 }
+
+func TestParseCLIURIAndOptionalSystemRootCAFallback(t *testing.T) {
+	// 1. Standard URI + IPv6 URI + Fast-Auth token + ServerName
+	parsed, err := parseCLIURI("lunadb://alice:s3cr3t@ep-123.us-east-1.lunadb.cloud/default?token=tok_abc&servername=ep-123.lunadb.cloud")
+	if err != nil {
+		t.Fatalf("parseCLIURI failed: %v", err)
+	}
+	if parsed.Addr != "ep-123.us-east-1.lunadb.cloud:5876" || parsed.Username != "alice" || parsed.Password != "s3cr3t" || parsed.Token != "tok_abc" || parsed.Database != "default" || parsed.ServerName != "ep-123.lunadb.cloud" {
+		t.Fatalf("unexpected parsed URI: %+v", parsed)
+	}
+
+	parsedV6, err := parseCLIURI("lunadbs://admin@[::1]:15876?insecureSkipVerify=true")
+	if err != nil || parsedV6.Addr != "[::1]:15876" || !parsedV6.InsecureSkipVerify {
+		t.Fatalf("IPv6 URI parse failed: %+v err=%v", parsedV6, err)
+	}
+
+	// 2. Credential redaction on invalid URI error
+	if _, err := parseCLIURI("lunadb://root:TopSecretPass123@:badport"); err == nil || strings.Contains(err.Error(), "TopSecretPass123") {
+		t.Fatalf("expected invalid URI error without leaking password, got %v", err)
+	}
+
+	// 3. Optional -cert behavior: when no local cert file exists and -cert was NOT explicit,
+	//    loadOptionalRootCAs returns (nil, false, nil) so OS Root CAs are used; when -cert IS explicit, it fails closed!
+	origWD, _ := os.Getwd()
+	defer func() { _ = os.Chdir(origWD) }()
+	emptyDir := t.TempDir()
+	_ = os.Chdir(emptyDir)
+	t.Setenv("LUNADB_CERT", "")
+
+	pool, custom, err := loadOptionalRootCAs("/nonexistent/default/server.crt", false, "")
+	if err != nil || pool != nil || custom {
+		t.Fatalf("expected nil CertPool (OS Root CAs) when -cert not explicit and file absent, got pool=%v custom=%v err=%v", pool, custom, err)
+	}
+	if _, _, err := loadOptionalRootCAs("/nonexistent/explicit.crt", true, ""); err == nil {
+		t.Fatalf("expected explicit -cert pointing to missing file to fail closed!")
+	}
+}

@@ -1,0 +1,602 @@
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"lunadb/internal/obs"
+	"lunadb/internal/storage"
+	"lunadb/internal/store"
+)
+
+const maxAdminBodyBytes = 1 << 20 // 1 MiB cap for local admin payloads
+
+// ControlConfig wires the local Unix Domain Socket /admin/* server into engine, transaction, and server hooks.
+type ControlConfig struct {
+	SocketPath        string
+	CheckpointBaseDir string // Optional override; defaults to <DataDir>/tmp
+	DisconnectClients func(drainTimeout time.Duration) int
+	AbortTransactions func() int
+	ActiveTxCount     func() int
+	OnBeforePromote   func(newTerm uint64) error
+	OnAfterPromote    func(newTerm uint64) error
+}
+
+// ControlServer serves the local 0600 Unix Domain Socket control plane (/admin/*).
+type ControlServer struct {
+	cfg        ControlConfig
+	socketPath string
+	listener   net.Listener
+	srv        *http.Server
+}
+
+// UsageResponse is returned by GET /admin/usage.
+type UsageResponse struct {
+	ClusterID           string             `json:"cluster_id"`
+	Role                string             `json:"role"`
+	Term                uint64             `json:"term"`
+	LastLSN             uint64             `json:"last_lsn"`
+	DiskBytes           int64              `json:"disk_bytes"`
+	MemTableBytes       uint64             `json:"memtable_bytes"`
+	LogicalBytesWritten uint64             `json:"logical_bytes_written"`
+	ReadOps             uint64             `json:"read_ops"`
+	WriteOps            uint64             `json:"write_ops"`
+	DocsRead            uint64             `json:"docs_read"`
+	DocsWritten         uint64             `json:"docs_written"`
+	BytesIn             uint64             `json:"bytes_in"`
+	BytesOut            uint64             `json:"bytes_out"`
+	ActiveConns         int64              `json:"active_conns"`
+	ActiveTxs           int                `json:"active_txs"`
+	Suspended           bool               `json:"suspended"`
+	SuspendReason       string             `json:"suspend_reason,omitempty"`
+	Fenced              bool               `json:"fenced"`
+	ReadOnly            bool               `json:"read_only"`
+	Quota               store.RuntimeQuota `json:"quota"`
+}
+
+// StartControlServer binds the local 0600 Unix Domain Socket and starts serving /admin/*.
+// If cfg.SocketPath is empty, returns (nil, nil) without binding any listener.
+func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
+	sock := strings.TrimSpace(cfg.SocketPath)
+	if sock == "" {
+		return nil, nil
+	}
+	ln, err := listenAdminSocket(sock)
+	if err != nil {
+		return nil, err
+	}
+
+	cs := &ControlServer{
+		cfg:        cfg,
+		socketPath: filepath.Clean(sock),
+		listener:   ln,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/usage", cs.handleUsage)
+	mux.HandleFunc("/admin/quota", cs.handleQuota)
+	mux.HandleFunc("/admin/suspend", cs.handleSuspend)
+	mux.HandleFunc("/admin/resume", cs.handleResume)
+	mux.HandleFunc("/admin/flush", cs.handleFlush)
+	mux.HandleFunc("/admin/checkpoint", cs.handleCheckpoint)
+	mux.HandleFunc("/admin/promote", cs.handlePromote)
+	mux.HandleFunc("/admin/lease", cs.handleLease)
+
+	cs.srv = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
+
+	go func() {
+		if sErr := cs.srv.Serve(ln); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+			slog.Error("Local /admin Unix socket server stopped with error", "socket", cs.socketPath, "error", sErr)
+		}
+	}()
+	slog.Info("Local Open Core /admin control socket listening", "socket", cs.socketPath)
+	return cs, nil
+}
+
+// SocketPath returns the bound Unix socket path.
+func (cs *ControlServer) SocketPath() string {
+	if cs == nil {
+		return ""
+	}
+	return cs.socketPath
+}
+
+// Close shuts down the local Unix socket server and removes the socket file cleanly.
+func (cs *ControlServer) Close() error {
+	if cs == nil || cs.srv == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := cs.srv.Shutdown(ctx)
+	if cs.socketPath != "" {
+		if fi, sErr := os.Lstat(cs.socketPath); sErr == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.Remove(cs.socketPath)
+		}
+	}
+	return err
+}
+
+func writeAdminJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeAdminErr(w http.ResponseWriter, status int, msg string) {
+	writeAdminJSON(w, status, map[string]any{
+		"ok":    false,
+		"error": msg,
+	})
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxAdminBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxAdminBodyBytes {
+		return errors.New("request body exceeds 1 MiB limit")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil
+	}
+	return json.Unmarshal([]byte(trimmed), dst)
+}
+
+func requireMethod(w http.ResponseWriter, r *http.Request, expected string) bool {
+	if r.Method != expected {
+		writeAdminErr(w, http.StatusMethodNotAllowed, fmt.Sprintf("method %s not allowed (expected %s)", r.Method, expected))
+		return false
+	}
+	return true
+}
+
+func (cs *ControlServer) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	st := eng.Stats()
+	quota := eng.GetQuota()
+	susp, suspReason, _ := eng.IsSuspended()
+	activeTxs := 0
+	if cs.cfg.ActiveTxCount != nil {
+		activeTxs = cs.cfg.ActiveTxCount()
+	}
+	readOnly := eng.IsReplica() || quota.ReadOnly || st.DiskSpaceConstrained
+
+	writeAdminJSON(w, http.StatusOK, UsageResponse{
+		ClusterID:           eng.ClusterID(),
+		Role:                string(eng.Role()),
+		Term:                eng.Term(),
+		LastLSN:             eng.LastLSN(),
+		DiskBytes:           eng.EffectiveDiskBytes(),
+		MemTableBytes:       st.MemTableBytes,
+		LogicalBytesWritten: obs.Global.LogicalBytesWritten.Load(),
+		ReadOps:             obs.Global.ReadOps.Load(),
+		WriteOps:            obs.Global.WriteOps.Load(),
+		DocsRead:            obs.Global.DocsRead.Load(),
+		DocsWritten:         obs.Global.DocsWritten.Load(),
+		BytesIn:             obs.Global.BytesIn.Load(),
+		BytesOut:            obs.Global.BytesOut.Load(),
+		ActiveConns:         obs.Global.ActiveConnections.Load(),
+		ActiveTxs:           activeTxs,
+		Suspended:           susp,
+		SuspendReason:       suspReason,
+		Fenced:              eng.IsFenced(),
+		ReadOnly:            readOnly,
+		Quota:               quota,
+	})
+}
+
+func (cs *ControlServer) handleQuota(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	var q store.RuntimeQuota
+	if err := decodeOptionalJSON(r, &q); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if q.MaxDiskBytes < 0 || q.MaxConns < 0 || q.MaxOpsPerSec < 0 || q.MaxQueryMemoryMB < 0 {
+		writeAdminErr(w, http.StatusBadRequest, "quota limits must be non-negative")
+		return
+	}
+	eng.SetQuota(q)
+	slog.Info("Runtime quota updated via /admin/quota",
+		"max_disk_bytes", q.MaxDiskBytes,
+		"max_conns", q.MaxConns,
+		"max_ops_per_sec", q.MaxOpsPerSec,
+		"max_query_memory_mb", q.MaxQueryMemoryMB,
+		"read_only", q.ReadOnly,
+	)
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"quota": eng.GetQuota(),
+	})
+}
+
+type suspendRequest struct {
+	Reason         string `json:"reason"`
+	DrainTimeoutMs int64  `json:"drain_timeout_ms"`
+	Flush          *bool  `json:"flush"`
+}
+
+func (cs *ControlServer) handleSuspend(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	req := suspendRequest{
+		Reason:         "scale_to_zero",
+		DrainTimeoutMs: 5000,
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	reason := strings.ToLower(strings.TrimSpace(req.Reason))
+	if reason == "" {
+		reason = "scale_to_zero"
+	}
+	if reason != "scale_to_zero" && reason != "billing" && reason != "draining" {
+		writeAdminErr(w, http.StatusBadRequest, "reason must be 'scale_to_zero', 'billing', or 'draining'")
+		return
+	}
+	doFlush := true
+	if req.Flush != nil {
+		doFlush = *req.Flush
+	}
+	drainDur := time.Duration(req.DrainTimeoutMs) * time.Millisecond
+	if drainDur <= 0 {
+		drainDur = 5 * time.Second
+	}
+
+	eng.Suspend(reason)
+
+	rolledBack := 0
+	if cs.cfg.AbortTransactions != nil {
+		rolledBack = cs.cfg.AbortTransactions()
+	}
+	drainedConns := 0
+	if cs.cfg.DisconnectClients != nil {
+		drainedConns = cs.cfg.DisconnectClients(drainDur)
+	}
+	if doFlush {
+		if st, sErr := eng.Storage(); sErr == nil {
+			if fErr := st.Flush(r.Context()); fErr != nil {
+				slog.Warn("Flush during /admin/suspend returned error", "error", fErr)
+			}
+			eng.RefreshDiskBytes()
+		}
+	}
+	_, _, retryable := eng.IsSuspended()
+	slog.Info("Instance suspended via /admin/suspend",
+		"reason", reason,
+		"retryable", retryable,
+		"drained_conns", drainedConns,
+		"rolled_back_txs", rolledBack,
+	)
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"suspended":       true,
+		"reason":          reason,
+		"retryable":       retryable,
+		"drained_conns":   drainedConns,
+		"rolled_back_txs": rolledBack,
+		"term":            eng.Term(),
+		"last_lsn":        eng.LastLSN(),
+	})
+}
+
+func (cs *ControlServer) handleResume(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	eng.Resume()
+	slog.Info("Instance resumed via /admin/resume")
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"suspended": false,
+	})
+}
+
+func (cs *ControlServer) handleFlush(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	start := time.Now()
+	if err := st.Flush(r.Context()); err != nil {
+		writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("flush failed: %v", err))
+		return
+	}
+	diskBytes := eng.RefreshDiskBytes()
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"flushed":     true,
+		"term":        eng.Term(),
+		"last_lsn":    eng.LastLSN(),
+		"disk_bytes":  diskBytes,
+		"duration_ms": time.Since(start).Milliseconds(),
+	})
+}
+
+type checkpointRequest struct {
+	Dir string `json:"dir"`
+}
+
+func (cs *ControlServer) resolveSafeCheckpointDir(eng *store.Engine, rawDir string) (string, error) {
+	base := strings.TrimSpace(cs.cfg.CheckpointBaseDir)
+	if base == "" {
+		base = filepath.Join(eng.DataDir(), "tmp")
+	}
+	if err := os.MkdirAll(base, 0750); err != nil {
+		return "", fmt.Errorf("failed to create checkpoint base dir: %w", err)
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	if evalBase, eErr := filepath.EvalSymlinks(absBase); eErr == nil {
+		absBase = evalBase
+	}
+
+	target := strings.TrimSpace(rawDir)
+	if target == "" {
+		target = filepath.Join(absBase, "ckpt_"+uuid.New().String())
+	} else {
+		if strings.ContainsRune(target, 0) {
+			return "", errors.New("invalid null byte in checkpoint path")
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(absBase, target)
+		}
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(target))
+	if err != nil {
+		return "", err
+	}
+
+	// Verify strict containment inside absBase (reject ".", "..", or escaping paths).
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("checkpoint directory '%s' escapes allowed base '%s'", rawDir, absBase)
+	}
+
+	// Also evaluate symlinks on parent directory to block symlink traversal attacks.
+	targetParent := filepath.Dir(absTarget)
+	if err := os.MkdirAll(targetParent, 0750); err != nil {
+		return "", err
+	}
+	evalParent, err := filepath.EvalSymlinks(targetParent)
+	if err != nil {
+		return "", err
+	}
+	relParent, err := filepath.Rel(absBase, evalParent)
+	if err != nil || relParent == ".." || strings.HasPrefix(relParent, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("checkpoint parent '%s' escapes allowed base via symlink", rawDir)
+	}
+	finalTarget := filepath.Join(evalParent, filepath.Base(absTarget))
+	if _, statErr := os.Lstat(finalTarget); statErr == nil {
+		return "", fmt.Errorf("checkpoint destination '%s' already exists", finalTarget)
+	} else if !os.IsNotExist(statErr) {
+		return "", statErr
+	}
+	return finalTarget, nil
+}
+
+func (cs *ControlServer) handleCheckpoint(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var req checkpointRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	destDir, err := cs.resolveSafeCheckpointDir(eng, req.Dir)
+	if err != nil {
+		writeAdminErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := os.MkdirAll(destDir, 0750); err != nil {
+		writeAdminErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	meta := eng.Metadata()
+	lastLSN := eng.LastLSN()
+	pebbleDest := filepath.Join(destDir, "pebble")
+	res, err := st.Checkpoint(r.Context(), pebbleDest)
+	if err != nil {
+		_ = os.RemoveAll(destDir)
+		writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("checkpoint failed: %v", err))
+		return
+	}
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		_ = os.RemoveAll(destDir)
+		writeAdminErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := storage.AtomicWriteFile(filepath.Join(destDir, "system_metadata.json"), metaBytes, 0640); err != nil {
+		_ = os.RemoveAll(destDir)
+		writeAdminErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = storage.SyncDir(destDir)
+
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"dir":        destDir,
+		"cluster_id": meta.ClusterID,
+		"term":       meta.Term,
+		"last_lsn":   lastLSN,
+		"file_count": res.FileCount,
+		"size_bytes": res.SizeBytes,
+	})
+}
+
+type promoteRequest struct {
+	NewTerm    uint64 `json:"new_term"`
+	LeaseID    string `json:"lease_id"`
+	LeaseTTLMs int64  `json:"lease_ttl_ms"`
+}
+
+func (cs *ControlServer) handlePromote(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	var req promoteRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if req.NewTerm <= eng.Term() {
+		writeAdminJSON(w, http.StatusConflict, map[string]any{
+			"ok":           false,
+			"error":        fmt.Sprintf("new_term (%d) must be strictly greater than current term (%d)", req.NewTerm, eng.Term()),
+			"current_term": eng.Term(),
+		})
+		return
+	}
+	if cs.cfg.OnBeforePromote != nil {
+		if err := cs.cfg.OnBeforePromote(req.NewTerm); err != nil {
+			writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("pre-promote hook failed: %v", err))
+			return
+		}
+	}
+	ttl := time.Duration(req.LeaseTTLMs) * time.Millisecond
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	if err := eng.Promote(req.NewTerm, req.LeaseID, ttl); err != nil {
+		writeAdminErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if cs.cfg.OnAfterPromote != nil {
+		if err := cs.cfg.OnAfterPromote(req.NewTerm); err != nil {
+			slog.Warn("Post-promote hook returned warning", "error", err)
+		}
+	}
+	slog.Info("Node dynamically promoted to primary via /admin/promote",
+		"new_term", req.NewTerm,
+		"last_lsn", eng.LastLSN(),
+	)
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"role":     string(eng.Role()),
+		"term":     eng.Term(),
+		"last_lsn": eng.LastLSN(),
+	})
+}
+
+type leaseRequest struct {
+	Term    uint64 `json:"term"`
+	LeaseID string `json:"lease_id"`
+	TTLMs   int64  `json:"ttl_ms"`
+}
+
+func (cs *ControlServer) handleLease(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	var req leaseRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if req.Term == 0 {
+		writeAdminErr(w, http.StatusBadRequest, "term must be >= 1")
+		return
+	}
+	ttl := time.Duration(req.TTLMs) * time.Millisecond
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	if err := eng.RenewLease(req.Term, req.LeaseID, ttl); err != nil {
+		writeAdminJSON(w, http.StatusConflict, map[string]any{
+			"ok":           false,
+			"error":        err.Error(),
+			"current_term": eng.Term(),
+		})
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"term":     eng.Term(),
+		"fenced":   eng.IsFenced(),
+		"last_lsn": eng.LastLSN(),
+	})
+}

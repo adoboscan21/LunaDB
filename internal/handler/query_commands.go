@@ -881,7 +881,7 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 						seenKeys := make(map[string]struct{})
 						compiledEvaluator := h.compileFilter(residualFilter)
 
-						// Lectura por micro-lotes (GetMany) para amortizar transacciones bbolt.View.
+						// Micro-batched point reads (GetMany) over Pebble storage.
 						const fetchChunkSize = 128
 						pendingKeys := make([]string, 0, fetchChunkSize)
 						done := false
@@ -2599,23 +2599,20 @@ type aggAccumulator struct {
 	Maxs         []float64
 }
 
-// appendCanonicalGroupValue serializa un bson.RawValue con prefijo de longitud y normalización numérica exacta
-// para que int32(5), int64(5) y float64(5.0) caigan en el mismo grupo y jamás haya colisiones con '|'.
-func appendCanonicalGroupValue(buf []byte, val bson.RawValue) ([]byte, any) {
+// appendCanonicalGroupKeyOnly appends the exact canonical group key bytes for val into buf
+// with ZERO heap allocations (no string conversion or boxing), enabling zero-alloc map lookups.
+func appendCanonicalGroupKeyOnly(buf []byte, val bson.RawValue) []byte {
 	var lenBytes [4]byte
 
 	switch val.Type {
 	case bsontype.Null, bsontype.Undefined:
-		buf = append(buf, byte(catNil))
-		return buf, nil
+		return append(buf, byte(catNil))
 
 	case bsontype.Int32:
-		i := int64(val.Int32())
-		return appendCanonicalInt64Group(buf, i), i
+		return appendCanonicalInt64Group(buf, int64(val.Int32()))
 
 	case bsontype.Int64:
-		i := val.Int64()
-		return appendCanonicalInt64Group(buf, i), i
+		return appendCanonicalInt64Group(buf, val.Int64())
 
 	case bsontype.Double:
 		f := val.Double()
@@ -2635,43 +2632,73 @@ func appendCanonicalGroupValue(buf []byte, val bson.RawValue) ([]byte, any) {
 			binary.BigEndian.PutUint64(numBytes[0:8], bits)
 			binary.BigEndian.PutUint64(numBytes[8:16], 0x8000000000000000)
 		}
-		buf = append(buf, numBytes[:]...)
-		// Si es un entero exacto dentro de int64, normalizar el valor representativo.
-		return buf, f
+		return append(buf, numBytes[:]...)
 
 	case bsontype.String:
+		// Zero-copy BSON UTF-8 string body extraction: [int32 len LE (incl NUL)][utf8...][0x00]
+		if len(val.Value) >= 5 {
+			l := int(binary.LittleEndian.Uint32(val.Value[0:4]))
+			if l >= 1 && 4+l <= len(val.Value) && val.Value[4+l-1] == 0x00 {
+				rawStr := val.Value[4 : 4+l-1]
+				buf = append(buf, byte(catString))
+				binary.BigEndian.PutUint32(lenBytes[:], uint32(len(rawStr)))
+				buf = append(buf, lenBytes[:]...)
+				return append(buf, rawStr...)
+			}
+		}
 		s := val.StringValue()
 		buf = append(buf, byte(catString))
 		binary.BigEndian.PutUint32(lenBytes[:], uint32(len(s)))
 		buf = append(buf, lenBytes[:]...)
-		buf = append(buf, s...)
-		return buf, s
+		return append(buf, s...)
 
 	case bsontype.Boolean:
-		b := val.Boolean()
 		buf = append(buf, byte(catBool))
-		if b {
-			buf = append(buf, 1)
-		} else {
-			buf = append(buf, 0)
+		if val.Boolean() {
+			return append(buf, 1)
 		}
-		return buf, b
+		return append(buf, 0)
 
 	case bsontype.DateTime:
-		t := val.Time().UTC()
 		buf = append(buf, byte(catDateTime))
 		var tBytes [8]byte
-		binary.BigEndian.PutUint64(tBytes[:], uint64(t.UnixMilli()))
-		buf = append(buf, tBytes[:]...)
-		return buf, t
+		binary.BigEndian.PutUint64(tBytes[:], uint64(val.DateTime()))
+		return append(buf, tBytes[:]...)
 
 	default:
 		buf = append(buf, byte(catOther), byte(val.Type))
 		binary.BigEndian.PutUint32(lenBytes[:], uint32(len(val.Value)))
 		buf = append(buf, lenBytes[:]...)
-		buf = append(buf, val.Value...)
-		return buf, val.String()
+		return append(buf, val.Value...)
 	}
+}
+
+// extractGroupDisplayValue materializes the Go group value for val (invoked ONLY on first sight of a new group).
+func extractGroupDisplayValue(val bson.RawValue) any {
+	switch val.Type {
+	case bsontype.Null, bsontype.Undefined:
+		return nil
+	case bsontype.Int32:
+		return int64(val.Int32())
+	case bsontype.Int64:
+		return val.Int64()
+	case bsontype.Double:
+		return val.Double()
+	case bsontype.String:
+		return val.StringValue()
+	case bsontype.Boolean:
+		return val.Boolean()
+	case bsontype.DateTime:
+		return val.Time().UTC()
+	default:
+		return val.String()
+	}
+}
+
+// appendCanonicalGroupValue serializes a bson.RawValue with length prefix and exact numeric normalization
+// so int32(5), int64(5), and float64(5.0) land in the same group without '|' delimiter collisions.
+func appendCanonicalGroupValue(buf []byte, val bson.RawValue) ([]byte, any) {
+	return appendCanonicalGroupKeyOnly(buf, val), extractGroupDisplayValue(val)
 }
 
 func appendCanonicalInt64Group(buf []byte, i int64) []byte {

@@ -33,6 +33,16 @@ type APIConfig struct {
 	LogFile          string
 	LogMaxSizeMB     int64
 	LogMaxBackups    int
+
+	// Optional Open Core Dynamic Multi-Tenant Resolver settings
+	ResolverURL                 string
+	ResolverToken               string
+	ResolverCacheTTL            time.Duration
+	WakeTimeout                 time.Duration
+	MaxTenantPools              int
+	TenantIdleTTL               time.Duration
+	AdminAddr                   string
+	TrustEndpointHeader         bool
 }
 
 // DefaultAPIConfig returns production-sensible defaults for lunadb-api.
@@ -57,6 +67,10 @@ func DefaultAPIConfig() APIConfig {
 		LogFile:          "",
 		LogMaxSizeMB:     100,
 		LogMaxBackups:    5,
+		ResolverCacheTTL: 30 * time.Second,
+		WakeTimeout:      5 * time.Second,
+		MaxTenantPools:   512,
+		TenantIdleTTL:    5 * time.Minute,
 	}
 }
 
@@ -173,6 +187,40 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 			cfg.LogMaxBackups = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_RESOLVER_URL")); v != "" {
+		cfg.ResolverURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_RESOLVER_TOKEN")); v != "" {
+		cfg.ResolverToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_RESOLVER_CACHE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.ResolverCacheTTL = d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_WAKE_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.WakeTimeout = d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_MAX_TENANT_POOLS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxTenantPools = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_TENANT_IDLE_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.TenantIdleTTL = d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_ADMIN_ADDR")); v != "" {
+		cfg.AdminAddr = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_TRUST_ENDPOINT_HEADER")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.TrustEndpointHeader = b
+		}
+	}
 
 	// 2. CLI Flag overrides
 	fs := flag.NewFlagSet("lunadb-api", flag.ContinueOnError)
@@ -195,6 +243,14 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	corsCSV := fs.String("cors-origins", strings.Join(cfg.CORSOrigins, ","), "Comma-separated allowed CORS origins (or '*')")
 	logLvlStr := fs.String("log-level", cfg.LogLevel.String(), "Structured log level (debug|info|warn|error)")
 	logFile := fs.String("log-file", cfg.LogFile, "Optional rotating JSON log file path")
+	resolverURL := fs.String("resolver-url", cfg.ResolverURL, "Optional multi-tenant route resolver base URL")
+	resolverToken := fs.String("resolver-token", cfg.ResolverToken, "Optional Bearer token for route resolver and /internal/invalidate")
+	resolverTTL := fs.Duration("resolver-cache-ttl", cfg.ResolverCacheTTL, "Route cache TTL for multi-tenant resolver")
+	wakeTimeout := fs.Duration("wake-timeout", cfg.WakeTimeout, "Max wait time for Scale-to-Zero wake-up coalescing")
+	maxTenantPools := fs.Int("max-tenant-pools", cfg.MaxTenantPools, "Maximum concurrent tenant UpstreamPools cached")
+	tenantIdleTTL := fs.Duration("tenant-idle-ttl", cfg.TenantIdleTTL, "Idle eviction TTL for inactive tenant UpstreamPools")
+	adminAddr := fs.String("admin-addr", cfg.AdminAddr, "Optional internal HTTP bind for /internal/invalidate and /metrics")
+	trustEpHdr := fs.Bool("trust-endpoint-header", cfg.TrustEndpointHeader, "Trust X-LunaDB-Endpoint header from upstream edge proxy")
 
 	if err := fs.Parse(args); err != nil {
 		return APIConfig{}, err
@@ -216,6 +272,14 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	cfg.ShutdownTimeout = *shutTimeout
 	cfg.CORSOrigins = splitCSV(*corsCSV)
 	cfg.LogFile = *logFile
+	cfg.ResolverURL = strings.TrimSpace(*resolverURL)
+	cfg.ResolverToken = strings.TrimSpace(*resolverToken)
+	cfg.ResolverCacheTTL = *resolverTTL
+	cfg.WakeTimeout = *wakeTimeout
+	cfg.MaxTenantPools = *maxTenantPools
+	cfg.TenantIdleTTL = *tenantIdleTTL
+	cfg.AdminAddr = strings.TrimSpace(*adminAddr)
+	cfg.TrustEndpointHeader = *trustEpHdr
 
 	if lvl, ok := parseLogLevel(*logLvlStr); ok {
 		cfg.LogLevel = lvl

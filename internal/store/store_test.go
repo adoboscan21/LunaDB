@@ -632,3 +632,87 @@ func TestReplicaReadOnlyGuardAndConcurrentClose(t *testing.T) {
 		t.Fatalf("expected 200 docs indexed after concurrent online CreateIndex, got %d", totalIdx)
 	}
 }
+
+func TestStreamAllValuesParallelBalancedOnPrefixedKeysAndMaxWorkers16(t *testing.T) {
+	cm, _, _ := setupTestEngine(t)
+	col := cm.GetCollection("prefixed_docs")
+
+	const totalDocs = 3200
+	batch := make(map[string][]byte, totalDocs)
+	for i := 1; i <= totalDocs; i++ {
+		k := fmt.Sprintf("doc_%05d", i)
+		batch[k] = mustMarshal(t, bson.M{"_id": k, "seq": int64(i)})
+	}
+	if _, _, err := col.SetMany(batch); err != nil {
+		t.Fatalf("SetMany failed: %v", err)
+	}
+
+	const maxWorkers = 16
+	var perWorker [maxWorkers]atomic.Int64
+	var seenSum atomic.Int64
+	var seenCount atomic.Int64
+
+	err := col.StreamAllValuesParallelContext(context.Background(), maxWorkers, func(workerID int, payloadView []byte) bool {
+		if workerID < 0 || workerID >= maxWorkers {
+			t.Errorf("workerID %d out of bounds [0..%d)", workerID, maxWorkers)
+			return false
+		}
+		perWorker[workerID].Add(1)
+		seenCount.Add(1)
+		v, lErr := bson.Raw(payloadView).LookupErr("seq")
+		if lErr == nil {
+			seenSum.Add(v.Int64())
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatalf("StreamAllValuesParallelContext failed: %v", err)
+	}
+	if seenCount.Load() != totalDocs {
+		t.Fatalf("expected %d docs scanned, got %d", totalDocs, seenCount.Load())
+	}
+	expectedSum := int64(totalDocs) * int64(totalDocs+1) / 2
+	if seenSum.Load() != expectedSum {
+		t.Fatalf("expected seq sum %d, got %d (duplicate or missed keys!)", expectedSum, seenSum.Load())
+	}
+
+	activeWorkers := 0
+	maxPerWorker := int64(0)
+	for w := 0; w < maxWorkers; w++ {
+		c := perWorker[w].Load()
+		if c > 0 {
+			activeWorkers++
+		}
+		if c > maxPerWorker {
+			maxPerWorker = c
+		}
+	}
+	// Previously 100% (3200/3200) landed on 1 single worker for "doc_*" IDs.
+	// With adaptive LCP + SeekGE/Prev work-stealing micro-ranges, multiple workers participate and no single worker takes 100%.
+	if activeWorkers < 2 || maxPerWorker == totalDocs {
+		t.Fatalf("expected balanced multi-worker scan on prefixed IDs, got activeWorkers=%d maxPerWorker=%d/%d", activeWorkers, maxPerWorker, totalDocs)
+	}
+
+	// Also verify single-pass MetaStats reload across multiple collections & indexes.
+	col2 := cm.GetCollection("stats_col2")
+	_ = col.CreateIndex("seq")
+	_ = col2.Insert("s1", mustMarshal(t, bson.M{"_id": "s1", "tag": "alpha"}))
+	_ = col2.CreateIndex("tag")
+	if _, err := col.Analyze(context.Background()); err != nil {
+		t.Fatalf("Analyze col failed: %v", err)
+	}
+	if _, err := col2.Analyze(context.Background()); err != nil {
+		t.Fatalf("Analyze col2 failed: %v", err)
+	}
+	if err := cm.ReloadFromDisk(GetEngine()); err != nil {
+		t.Fatalf("ReloadFromDisk failed: %v", err)
+	}
+	reloaded1 := cm.GetCollection("prefixed_docs")
+	reloaded2 := cm.GetCollection("stats_col2")
+	if reloaded1.EstimatedDocCount() != totalDocs {
+		t.Fatalf("expected reloaded1 EstimatedDocCount=%d, got %d", totalDocs, reloaded1.EstimatedDocCount())
+	}
+	if reloaded2.EstimatedDocCount() != 1 {
+		t.Fatalf("expected reloaded2 EstimatedDocCount=1, got %d", reloaded2.EstimatedDocCount())
+	}
+}

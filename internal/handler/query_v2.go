@@ -59,9 +59,15 @@ func ConfigureQueryRuntime(maxMemoryBytes int64, maxDuration, slowThreshold time
 	}
 }
 
-// GetQueryRuntimeConfig returns the active query budget defaults.
+// GetQueryRuntimeConfig returns the active query budget defaults, respecting dynamic /admin/quota MaxQueryMemoryMB.
 func GetQueryRuntimeConfig() (maxMemoryBytes int64, maxDuration, slowThreshold time.Duration) {
-	return defaultMaxQueryMemoryBytes.Load(),
+	maxMem := defaultMaxQueryMemoryBytes.Load()
+	if eng := store.GetEngine(); eng != nil {
+		if q := eng.GetQuota(); q.MaxQueryMemoryMB > 0 {
+			maxMem = q.MaxQueryMemoryMB << 20
+		}
+	}
+	return maxMem,
 		time.Duration(defaultMaxQueryDurationNs.Load()),
 		time.Duration(defaultSlowQueryThresholdNs.Load())
 }
@@ -1205,44 +1211,45 @@ func (h *ConnectionHandler) streamAggregationsLockFree(budget *queryBudget, colS
 	if maxWorkers < 1 {
 		maxWorkers = 1
 	}
-	if maxWorkers > 8 {
-		maxWorkers = 8
+	if maxWorkers > 16 {
+		maxWorkers = 16
 	}
-	// Pre-allocate independent per-worker maps & reusable scratch buffers -> ZERO lock contention!
+	// Pre-allocate independent per-worker maps & reusable scratch buffers -> ZERO lock contention and ZERO workerID collision!
 	workerMaps := make([]map[string]*aggAccumulator, maxWorkers)
 	workerBufs := make([][]byte, maxWorkers)
+	workerRawVals := make([][]bson.RawValue, maxWorkers)
+	workerRawFound := make([][]bool, maxWorkers)
 	for i := 0; i < maxWorkers; i++ {
 		workerMaps[i] = make(map[string]*aggAccumulator, 64)
 		workerBufs[i] = make([]byte, 0, 128)
+		if len(parsedGroupPaths) > 0 {
+			workerRawVals[i] = make([]bson.RawValue, len(parsedGroupPaths))
+			workerRawFound[i] = make([]bool, len(parsedGroupPaths))
+		}
 	}
 
 	var budgetErr atomic.Value
 	ctx, cancel := context.WithCancel(budget.ctx)
 	defer cancel()
 
-	scanErr := colStore.StreamAllParallelContext(ctx, func(workerID int, _ string, vBytes []byte) bool {
-		if workerID < 0 || workerID >= maxWorkers {
-			workerID = 0
-		}
+	scanErr := colStore.StreamAllValuesParallelContext(ctx, maxWorkers, func(workerID int, vBytes []byte) bool {
 		item := bson.Raw(vBytes)
 		keyBuf := workerBufs[workerID][:0]
-		var tempVals []any
-		if len(parsedGroupPaths) > 0 {
-			tempVals = make([]any, len(parsedGroupPaths))
-		}
 
 		if len(parsedGroupPaths) == 0 {
 			keyBuf = append(keyBuf, "_no_group_"...)
 		} else {
+			rawVals := workerRawVals[workerID]
+			rawFound := workerRawFound[workerID]
 			for i := range parsedGroupPaths {
 				gv, lookErr := item.LookupErr(parsedGroupPaths[i]...)
 				if lookErr != nil {
 					keyBuf = append(keyBuf, byte(catNil))
-					tempVals[i] = nil
+					rawFound[i] = false
 				} else {
-					var extracted any
-					keyBuf, extracted = appendCanonicalGroupValue(keyBuf, gv)
-					tempVals[i] = extracted
+					keyBuf = appendCanonicalGroupKeyOnly(keyBuf, gv)
+					rawVals[i] = gv
+					rawFound[i] = true
 				}
 			}
 		}
@@ -1257,9 +1264,22 @@ func (h *ConnectionHandler) streamAggregationsLockFree(budget *queryBudget, colS
 				cancel()
 				return false
 			}
+			var groupVals []any
+			if len(parsedGroupPaths) > 0 {
+				groupVals = make([]any, len(parsedGroupPaths))
+				rawVals := workerRawVals[workerID]
+				rawFound := workerRawFound[workerID]
+				for i := range parsedGroupPaths {
+					if rawFound[i] {
+						groupVals[i] = extractGroupDisplayValue(rawVals[i])
+					} else {
+						groupVals[i] = nil
+					}
+				}
+			}
 			groupKeyOwned := string(keyBuf)
 			acc = &aggAccumulator{
-				GroupValues:  tempVals,
+				GroupValues:  groupVals,
 				NonNullCount: make([]int, len(ops)),
 				NumericCount: make([]int, len(ops)),
 				Sums:         make([]float64, len(ops)),

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/obs"
 	"lunadb/internal/protocol"
@@ -36,14 +39,15 @@ type ReplicaClientConfig struct {
 
 // ReplicaClient pulls snapshots and live WAL records continuously from the primary node.
 type ReplicaClient struct {
-	cfg        ReplicaClientConfig
-	cm         *store.CollectionManager
-	appliedLSN atomic.Uint64
-	quit       chan struct{}
-	stopOnce   sync.Once
-	wg         sync.WaitGroup
-	connMu     sync.Mutex
-	activeConn net.Conn
+	cfg           ReplicaClientConfig
+	cm            *store.CollectionManager
+	appliedLSN    atomic.Uint64
+	forceSnapshot atomic.Bool
+	quit          chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
+	connMu        sync.Mutex
+	activeConn    net.Conn
 }
 
 // NewReplicaClient creates a streaming WAL consumer for a read-only replica node.
@@ -90,6 +94,9 @@ func (rc *ReplicaClient) Start() {
 			default:
 			}
 			if err != nil {
+				if errors.Is(err, store.ErrReplDivergence) {
+					backoff = 50 * time.Millisecond
+				}
 				slog.Warn("Replica WAL stream disconnected, retrying...", "primary", rc.cfg.PrimaryAddr, "error", err, "retry_in", backoff)
 			}
 			timer := time.NewTimer(backoff)
@@ -147,11 +154,33 @@ func (rc *ReplicaClient) runOnce() error {
 		_ = conn.Close()
 	}()
 
+	// 0. Negotiate Protocol v2.1 CmdHello to verify primary timeline Term before replicating!
+	var primaryTerm uint64
+	helloPayload, _ := bson.Marshal(protocol.ClientHello{
+		ProtocolVersion: 2,
+		ClientName:      "lunadb-replica",
+		ClientVersion:   "2.1.0",
+		Capabilities:    protocol.ServerCapabilitiesV2,
+	})
+	if err := protocol.WriteHelloCommand(conn, helloPayload); err != nil {
+		return fmt.Errorf("failed to send HELLO to primary: %w", err)
+	}
+	st, msg, helloData, err := protocol.ReadResponse(conn)
+	if err != nil || st != protocol.StatusOk {
+		return fmt.Errorf("primary HELLO rejected: status=%v msg=%q err=%v", st, msg, err)
+	}
+	if len(helloData) > 0 {
+		var sh protocol.ServerHello
+		if uErr := bson.Unmarshal(helloData, &sh); uErr == nil {
+			primaryTerm = sh.Term
+		}
+	}
+
 	// 1. Authenticate against primary
 	if err := protocol.WriteAuthenticateCommand(conn, rc.cfg.Username, rc.cfg.Password); err != nil {
 		return fmt.Errorf("failed to send AUTH to primary: %w", err)
 	}
-	st, msg, _, err := protocol.ReadResponse(conn)
+	st, msg, _, err = protocol.ReadResponse(conn)
 	if err != nil || st != protocol.StatusOk {
 		return fmt.Errorf("primary AUTH rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
@@ -160,8 +189,24 @@ func (rc *ReplicaClient) runOnce() error {
 	if eng == nil {
 		return store.ErrEngineClosed
 	}
+	localTerm := eng.Term()
+	if primaryTerm > 0 && localTerm > primaryTerm {
+		return fmt.Errorf("refusing to replicate from stale primary term %d < replica local term %d", primaryTerm, localTerm)
+	}
+
 	fromLSN := eng.LastLSN()
 	rc.appliedLSN.Store(fromLSN)
+
+	// Automatic timeline divergence resync: if primary is on a newer Term (e.g. an old primary rejoining after failover)
+	// or a previous stream detected a PrevCRC32C/Term mismatch, force an immediate clean Checkpoint snapshot resync!
+	if (primaryTerm > 0 && localTerm < primaryTerm) || rc.forceSnapshot.Swap(false) {
+		slog.Warn("Timeline divergence detected; requesting full base snapshot resync from primary",
+			"local_term", localTerm,
+			"primary_term", primaryTerm,
+			"local_lsn", fromLSN,
+		)
+		fromLSN = protocol.ReplForceSnapshotLSN
+	}
 
 	// 2. Enter CmdReplStream mode
 	if err := protocol.WriteReplStreamCommand(conn, fromLSN, rc.cfg.ReplicaID); err != nil {
@@ -253,6 +298,9 @@ func (rc *ReplicaClient) runOnce() error {
 			}
 			rec, err := eng.ApplyReplRecord(context.Background(), recBytes)
 			if err != nil {
+				if errors.Is(err, store.ErrReplDivergence) {
+					rc.forceSnapshot.Store(true)
+				}
 				return fmt.Errorf("failed to apply ReplRecord LSN %d: %w", lsn, err)
 			}
 

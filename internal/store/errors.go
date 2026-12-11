@@ -37,7 +37,44 @@ var (
 	ErrInvalidIndexField = errors.New("invalid index specification")
 	ErrInvalidBackup     = errors.New("invalid or corrupted backup archive")
 	ErrReadOnlyTx        = errors.New("cannot write inside a read-only transaction")
+	ErrQuotaExceeded     = errors.New("quota exceeded")
+	ErrRateLimited       = errors.New("operation rate limit exceeded")
+	ErrTenantSuspended   = errors.New("database instance is suspended")
+	ErrFencedPrimary     = errors.New("primary lease expired or fenced")
+	ErrReplDivergence    = errors.New("replication timeline term or PrevCRC32C divergence detected")
 )
+
+// QuotaExceededError provides structured resource and limit details when an administrative quota rejects an operation.
+type QuotaExceededError struct {
+	Resource string
+	Reason   string
+	Current  int64
+	Limit    int64
+}
+
+func (e *QuotaExceededError) Error() string {
+	if e.Limit > 0 {
+		return fmt.Sprintf("%s: resource '%s' (%s: current=%d, limit=%d)", ErrQuotaExceeded.Error(), e.Resource, e.Reason, e.Current, e.Limit)
+	}
+	return fmt.Sprintf("%s: resource '%s' (%s)", ErrQuotaExceeded.Error(), e.Resource, e.Reason)
+}
+
+func (e *QuotaExceededError) Unwrap() error { return ErrQuotaExceeded }
+
+// TenantSuspendedError distinguishes retryable scale-to-zero draining from non-retryable administrative/billing suspension.
+type TenantSuspendedError struct {
+	Reason    string
+	Retryable bool
+}
+
+func (e *TenantSuspendedError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("%s (%s)", ErrTenantSuspended.Error(), e.Reason)
+	}
+	return ErrTenantSuspended.Error()
+}
+
+func (e *TenantSuspendedError) Unwrap() error { return ErrTenantSuspended }
 
 // UniqueViolationError provides structured details when a UNIQUE index rejects a write.
 type UniqueViolationError struct {

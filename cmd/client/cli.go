@@ -93,6 +93,11 @@ func isSensitiveCommand(cmd string) bool {
 
 // run starts the main CLI loop and handles initial login.
 func (c *cli) run(user, pass string) error {
+	return c.runWithOptions(user, pass, "", "")
+}
+
+// runWithOptions negotiates Protocol v2.1 CmdHello, performs optional token or user/password login, and enters mainLoop.
+func (c *cli) runWithOptions(user, pass, token, database string) error {
 	c.rlConfig = &readline.Config{
 		Prompt:                 "> ",
 		HistoryFile:            resolveHistoryFilePath(),
@@ -109,7 +114,14 @@ func (c *cli) run(user, pass string) error {
 	}
 	defer c.rl.Close()
 
-	if user != "" {
+	_ = c.negotiateHelloQuiet(database)
+
+	if token != "" {
+		fmt.Println(colorInfo("Attempting automatic Fast-Auth token login..."))
+		if err := c.authenticateTokenDirect(token); err != nil {
+			fmt.Println(colorErr("Automatic token login failed: %v", err))
+		}
+	} else if user != "" {
 		if pass == "" {
 			pwBytes, pwErr := c.rl.ReadPassword(fmt.Sprintf("Password for '%s': ", user))
 			if pwErr != nil {

@@ -1,33 +1,37 @@
 services:
+  # ============================================================================
+  # Default Turnkey Stack (`docker compose up -d` boots in < 1 second)
+  # ============================================================================
   lunadb:
     build:
       context: .
       dockerfile: Dockerfile
       target: server
-    # Starts entrypoint briefly as root solely to chown auto-created Linux bind-mounts to 1000:1000,
-    # then immediately drops privileges to non-root `lunadb:lunadb` (1000:1000) via `exec su-exec` (PID 1).
-    # Switch to `user: "1000:1000"` if your host directories are pre-owned by UID/GID 1000 or named volumes.
+    # Starts entrypoint briefly as root solely to ensure volume ownership (1000:1000),
+    # then immediately drops privileges to non-root `lunadb:lunadb` via `exec su-exec` (PID 1).
     user: "0:0"
     ports:
-      - "5876:5876"
-      # Optional: expose internal Prometheus metrics (LUNADB_METRICS_ADDR=":9100")
-      # - "9100:9100"
-    volumes:
-      - ./certificates:/data/certificates
-      - ./data:/data/data
-      - ./backups:/data/backups
-      - ./wal_archive:/data/wal_archive
-      - ./logs:/data/logs
-      - ./json:/data/json
+      - "${LUNADB_HOST_PORT:-5876}:5876"
+    environment:
+      LUNADB_PORT: ":5876"
+      LUNADB_DATA_DIR: "/data/data"
+      LUNADB_METRICS_ADDR: "0.0.0.0:9100"
+      LUNADB_LOG_LEVEL: "${LUNADB_LOG_LEVEL:-info}"
     env_file:
       - path: ./.env
         required: false
+    volumes:
+      - lunadb_certs:/data/certificates
+      - lunadb_data:/data/data
+      - lunadb_backups:/data/backups
+      - lunadb_wal_archive:/data/wal_archive
+      - lunadb_logs:/data/logs
     healthcheck:
-      test: ["CMD", "nc", "-z", "127.0.0.1", "5876"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 3s
+      test: ["CMD", "lunadb-server", "healthcheck"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+      start_period: 500ms
     networks:
       - lunadb-net
     stop_signal: SIGTERM
@@ -43,9 +47,9 @@ services:
       lunadb:
         condition: service_healthy
     ports:
-      - "8443:8443"
+      - "${LUNADB_API_HOST_PORT:-8443}:8443"
     volumes:
-      - ./certificates:/app/certificates:ro
+      - lunadb_certs:/app/certificates:ro
     environment:
       LUNADB_API_LISTEN_ADDR: ":8443"
       LUNADB_API_TLS_CERT: "/app/certificates/server.crt"
@@ -53,14 +57,108 @@ services:
       LUNADB_API_UPSTREAM_HOST: "lunadb"
       LUNADB_API_UPSTREAM_PORT: "5876"
       LUNADB_API_UPSTREAM_CA: "/app/certificates/server.crt"
-      LUNADB_API_POOL_SIZE: "32"
-      LUNADB_API_REQUEST_TIMEOUT: "30s"
-      LUNADB_API_LOG_LEVEL: "info"
+      LUNADB_API_POOL_SIZE: "${LUNADB_API_POOL_SIZE:-32}"
+      LUNADB_API_REQUEST_TIMEOUT: "${LUNADB_API_REQUEST_TIMEOUT:-30s}"
+      LUNADB_API_LOG_LEVEL: "${LUNADB_API_LOG_LEVEL:-info}"
+    healthcheck:
+      test: ["CMD", "lunadb-api", "healthcheck"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 500ms
     networks:
       - lunadb-net
     stop_signal: SIGTERM
     stop_grace_period: 15s
     restart: unless-stopped
+
+  # ============================================================================
+  # Optional Profile: Streaming Read Replica (`docker compose --profile replica up -d`)
+  # ============================================================================
+  lunadb-replica:
+    profiles: ["replica"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: server
+    user: "0:0"
+    depends_on:
+      lunadb:
+        condition: service_healthy
+    ports:
+      - "${LUNADB_REPLICA_HOST_PORT:-5877}:5876"
+    volumes:
+      - lunadb_certs:/data/certificates:ro
+      - lunadb_replica_data:/data/data
+      - lunadb_replica_logs:/data/logs
+    environment:
+      LUNADB_PORT: ":5876"
+      LUNADB_DATA_DIR: "/data/data"
+      LUNADB_ROLE: "replica"
+      LUNADB_PRIMARY_ADDR: "lunadb:5876"
+      LUNADB_REPL_USER: "${LUNADB_REPL_USER:-admin}"
+      LUNADB_REPL_PASSWORD: "${LUNADB_ADMIN_PASSWORD:-adminpass}"
+      LUNADB_REPL_CERT_PATH: "/data/certificates/server.crt"
+      LUNADB_METRICS_ADDR: "0.0.0.0:9100"
+    healthcheck:
+      test: ["CMD", "lunadb-server", "healthcheck"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 1s
+    networks:
+      - lunadb-net
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  # ============================================================================
+  # Optional Profile: Local S3/MinIO for PITR Testing (`docker compose --profile s3 up -d`)
+  # ============================================================================
+  minio:
+    profiles: ["s3"]
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: "${LUNADB_S3_ACCESS_KEY:-lunadb}"
+      MINIO_ROOT_PASSWORD: "${LUNADB_S3_SECRET_KEY:-lunadbsecret}"
+    volumes:
+      - lunadb_minio_data:/data
+    networks:
+      - lunadb-net
+    restart: unless-stopped
+
+  # ============================================================================
+  # Optional Profile: Prometheus Observability (`docker compose --profile observability up -d`)
+  # ============================================================================
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:latest
+    depends_on:
+      lunadb:
+        condition: service_healthy
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - lunadb_prometheus_data:/prometheus
+    networks:
+      - lunadb-net
+    restart: unless-stopped
+
+volumes:
+  lunadb_certs:
+  lunadb_data:
+  lunadb_backups:
+  lunadb_wal_archive:
+  lunadb_logs:
+  lunadb_replica_data:
+  lunadb_replica_logs:
+  lunadb_minio_data:
+  lunadb_prometheus_data:
 
 networks:
   lunadb-net:

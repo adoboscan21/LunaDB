@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"golang.org/x/crypto/bcrypt"
 
 	"lunadb/internal/protocol"
 	"lunadb/internal/store"
@@ -292,5 +294,96 @@ func TestLockFreeParallelGroupByAndPartialIndexSafety(t *testing.T) {
 	gotCount := countRes["results"].(bson.M)["count"]
 	if gotCount != int32(500) && gotCount != int64(500) {
 		t.Fatalf("partial index leaked/missed rows! expected 500, got %v", gotCount)
+	}
+}
+
+func TestZeroAllocGroupByPrefixedKeysMultiTypeAndPrecomputedDummyBcrypt(t *testing.T) {
+	// 1. Verify precomputed static dummyBcryptHash runs full cost-10 verification without format errors.
+	cost, err := bcrypt.Cost(dummyBcryptHash)
+	if err != nil {
+		t.Fatalf("dummyBcryptHash invalid: %v", err)
+	}
+	if cost != bcrypt.DefaultCost {
+		t.Fatalf("expected dummyBcryptHash cost %d, got %d", bcrypt.DefaultCost, cost)
+	}
+	if cmpErr := bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte("non-matching-probe")); !errors.Is(cmpErr, bcrypt.ErrMismatchedHashAndPassword) {
+		t.Fatalf("expected ErrMismatchedHashAndPassword from dummyBcryptHash, got %v", cmpErr)
+	}
+	if err := ValidateBcryptHash(string(dummyBcryptHash)); err != nil {
+		t.Fatalf("ValidateBcryptHash rejected valid cost-10 hash: %v", err)
+	}
+	if err := ValidateBcryptHash("not-a-hash"); err == nil {
+		t.Fatalf("ValidateBcryptHash accepted invalid string")
+	}
+
+	// 2. Verify GROUP BY over common-prefix keys ("doc_00001..doc_02500") with multi-column mixed BSON types.
+	env := setupHandlerTestEnv(t)
+	col := env.cm.GetCollection("events_prefixed")
+	const nDocs = 2500
+	batch := make(map[string][]byte, nDocs)
+	baseTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	bigShardA := int64(9007199254740993) // 2^53 + 1
+	bigShardB := int64(9007199254740995) // 2^53 + 3
+
+	for i := 1; i <= nDocs; i++ {
+		k := fmt.Sprintf("doc_%05d", i)
+		cat := fmt.Sprintf("cat_%d", i%5)
+		shardID := bigShardA
+		if i%2 == 0 {
+			shardID = bigShardB
+		}
+		var flag any = (i%3 == 0)
+		if i%10 == 0 {
+			flag = nil
+		}
+		b, _ := bson.Marshal(bson.M{
+			"_id":      k,
+			"category": cat,
+			"shard_id": shardID,
+			"day":      baseTime,
+			"flag":     flag,
+			"amount":   int64(10),
+		})
+		batch[k] = b
+	}
+	if _, _, err := col.SetMany(batch); err != nil {
+		t.Fatalf("SetMany failed: %v", err)
+	}
+
+	conn, cleanup := env.startSession(t, false)
+	defer cleanup()
+	_, _ = authClient(t, conn, "admin", "adminpass")
+
+	st, msg, res := execWireQuery(t, conn, "events_prefixed", bson.M{
+		"group_by": bson.A{"category", "shard_id", "day", "flag"},
+		"aggregations": bson.M{
+			"cnt": bson.M{"func": "count", "field": "*"},
+			"sum": bson.M{"func": "sum", "field": "amount"},
+		},
+	})
+	if st != protocol.StatusOk {
+		t.Fatalf("GROUP BY failed: %v %s", st, msg)
+	}
+	rows := res["results"].(bson.A)
+	totalCnt := int64(0)
+	totalSum := float64(0)
+	for _, r := range rows {
+		m := r.(bson.M)
+		switch v := m["cnt"].(type) {
+		case int32:
+			totalCnt += int64(v)
+		case int64:
+			totalCnt += v
+		}
+		if s, ok := m["sum"].(float64); ok {
+			totalSum += s
+		}
+		sid, ok := m["shard_id"].(int64)
+		if !ok || (sid != bigShardA && sid != bigShardB) {
+			t.Fatalf("precision lost on int64 > 2^53 group key: %v (%T)", m["shard_id"], m["shard_id"])
+		}
+	}
+	if totalCnt != nDocs || totalSum != float64(nDocs*10) {
+		t.Fatalf("expected totalCnt=%d totalSum=%v, got cnt=%d sum=%v", nDocs, float64(nDocs*10), totalCnt, totalSum)
 	}
 }

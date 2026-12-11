@@ -1,6 +1,10 @@
-# LunaDB Standalone HTTP/2 Edge API Gateway (`cmd/api`)
+# LunaDB Standalone HTTP/2 Edge API Gateway (`cmd/api` — `v2.1.0`)
 
-**`lunadb-api`** (`cmd/api`) is a standalone, stateless **HTTP/2 + HTTP/1.1 Edge & Serverless API gateway** decoupled completely from the core `lunadb-server` database engine. It has **zero dependencies** on `internal/store`, `internal/storage`, `internal/handler`, or Pebble — communicating exclusively with `lunadb-server` over a **persistent, `TCP_NODELAY` TLS 1.2+ binary connection pool** with automatic Protocol v2 negotiation (`CmdHello`) and Fast-Auth session tokens (`CmdAuthToken`).
+**`lunadb-api`** (`cmd/api`) is a standalone, stateless **HTTP/2 + HTTP/1.1 Edge & Serverless API gateway** decoupled completely from the core `lunadb-server` database engine. It has **zero dependencies** on `internal/store`, `internal/storage`, `internal/handler`, or Pebble — communicating exclusively with `lunadb-server` over **persistent, `TCP_NODELAY` TLS 1.2+ binary connection pools** with automatic Protocol v2.1 negotiation (`CmdHello`) and Fast-Auth session tokens (`CmdAuthToken`).
+
+In **`v2.1.0`**, `lunadb-api` supports **two clean operating modes**:
+1. **Static Single-Tenant Mode (default self-hosted):** Routes all requests directly to one configured upstream `lunadb-server` (`LUNADB_API_UPSTREAM_HOST` / `LUNADB_API_UPSTREAM_PORT`).
+2. **Dynamic Multi-Tenant Mode (`LUNADB_API_RESOLVER_URL`):** Resolves incoming `Host` / `X-LunaDB-Endpoint` headers dynamically against an external HTTP control-plane resolver with an in-memory **LRU route cache**, **`singleflight` Scale-to-Zero wake-up coalescing**, a bounded **`TenantPoolRegistry`** with idle pool eviction, instant route invalidation (`POST /internal/invalidate`), and per-endpoint Prometheus egress metering (`GET /metrics`).
 
 ```text
 Cloudflare Workers / Vercel Edge / Deno / Browsers / HTTP Clients
@@ -39,6 +43,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-api.exe ./cmd/api
   -upstream-port 5876 \
   -upstream-ca certificates/server.crt \
   -pool-size 32
+
+# Built-in fast container healthcheck probe (< 5 ms, exits 0 when /v1/health is OK)
+./lunadb-api healthcheck
 ```
 
 ---
@@ -68,6 +75,14 @@ Precedence: **CLI flags > Environment variables > `.env` > Defaults**. See [cmd/
 | `LUNADB_API_LOG_FILE` | `-log-file` | `""` *(stdout)* | Optional size-rotating JSON log file path. |
 | `LUNADB_API_LOG_MAX_SIZE_MB` | — | `100` | Maximum log file size in MiB before rotation (when `LUNADB_API_LOG_FILE` is set). |
 | `LUNADB_API_LOG_MAX_BACKUPS` | — | `5` | Maximum number of rotated log files retained. |
+| `LUNADB_API_RESOLVER_URL` | `-resolver-url` | `""` *(static mode)* | Enables dynamic multi-tenant routing by querying `<url>?host=<host>` via HTTP `GET`. |
+| `LUNADB_API_RESOLVER_TOKEN` | `-resolver-token` | `""` | Bearer token sent to the resolver AND required on `POST /internal/invalidate`. |
+| `LUNADB_API_RESOLVER_CACHE_TTL` | `-resolver-cache-ttl` | `30s` | Positive TTL for cached `ready` endpoint routes in the local LRU resolver cache. |
+| `LUNADB_API_WAKE_TIMEOUT` | `-wake-timeout` | `5s` | Maximum `singleflight` wait budget while polling a `202` / `503` `status: "waking"` Scale-to-Zero endpoint. |
+| `LUNADB_API_MAX_TENANT_POOLS` | `-max-tenant-pools` | `512` | Maximum active per-tenant upstream TLS pools retained simultaneously before LRU eviction. |
+| `LUNADB_API_TENANT_IDLE_TTL` | `-tenant-idle-ttl` | `5m` | Idle duration after which an unused tenant upstream TLS pool is closed and evicted. |
+| `LUNADB_API_ADMIN_ADDR` | `-admin-addr` | `""` *(disabled)* | Optional internal HTTP bind address (e.g., `127.0.0.1:8444`) dedicated to `POST /internal/invalidate` and `GET /metrics`. |
+| `LUNADB_API_TRUST_ENDPOINT_HEADER` | `-trust-endpoint-header` | `false` | Trusts `X-LunaDB-Endpoint` header when running behind a trusted reverse proxy. |
 
 ---
 
@@ -79,10 +94,12 @@ All `POST` endpoints accept **`Content-Type: application/json`** (decoding exact
 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/v1/health` | `GET` | None | Probes `lunadb-server` via pre-auth `CmdHello`; returns `{ status: "ok", version, role, cluster_id }` or `503 ERR_UPSTREAM_UNAVAILABLE`. |
+| `/v1/health` | `GET` | None | Probes `lunadb-server` via pre-auth `CmdHello`; returns `{ status: "ok", version, role, cluster_id, term }` or `503 ERR_UPSTREAM_UNAVAILABLE`. |
 | `/v1/auth/token` | `POST` | JSON `{ username, password, ttl_seconds }` or `Authorization: Basic` | Exchanges credentials for a fast HMAC-SHA256 `Bearer` session token (`{ ok, token, username, expires_at }`). |
-| `/v1/query` | `POST` | `Bearer <token>` or `Basic` | Executes a full LunaDB v2 `Query` (`{ collection, query }`), returning `{ ok: true, results, next_cursor? }`. |
+| `/v1/query` | `POST` | `Bearer <token>` or `Basic` | Executes a full LunaDB v2.1 `Query` (`{ collection, query }`), returning `{ ok: true, results, next_cursor? }`. |
 | `/v1/rpc` | `POST` | `Bearer <token>` or `Basic` | Executes CRUD, bulk, index, schema, and maintenance RPC operations (`{ op, ... }`). |
+| `/internal/invalidate` | `POST` | `Bearer <LUNADB_API_RESOLVER_TOKEN>` | *(Dynamic mode only)* Evicts a cached route (`{ "endpoint_id": "..." }` or `{ "host": "..." }`) and drains its upstream TLS pool immediately. |
+| `/metrics` | `GET` | `Bearer <LUNADB_API_RESOLVER_TOKEN>` *(when set)* | Exports Prometheus per-endpoint request and egress byte counters (`lunadb_api_requests_total`, `lunadb_api_bytes_in_total`, `lunadb_api_bytes_out_total`, `lunadb_api_active_tenant_pools`). |
 
 ### Supported `/v1/rpc` Operations
 
@@ -100,10 +117,15 @@ All `POST` endpoints accept **`Content-Type: application/json`** (decoding exact
 | `ERR_UNIQUE_VIOLATION` / `ERR_KEY_EXISTS` | `409 Conflict` | `false` |
 | `ERR_SCHEMA_VIOLATION` / `ERR_READ_ONLY_TX` / `ERR_BAD_REQUEST` | `400 Bad Request` | `false` |
 | `ERR_AUTH_INVALID` | `401 Unauthorized` | `false` |
+| `ERR_QUOTA_EXCEEDED` | `402 Payment Required` *(or `507 Insufficient Storage` when `details.resource == "disk"`)* | `false` |
 | `ERR_UNAUTHORIZED` (RBAC denied) | `403 Forbidden` | `false` |
-| `ERR_NOT_FOUND` | `404 Not Found` | `false` |
+| `ERR_NOT_FOUND` / `ERR_ENDPOINT_NOT_FOUND` | `404 Not Found` | `false` |
 | `ERR_PAYLOAD_TOO_LARGE` | `413 Payload Too Large` | `false` |
 | `ERR_RESOURCE_EXHAUSTED` | `422 Unprocessable Entity` | `false` |
+| `ERR_RATE_LIMITED` | `429 Too Many Requests` (`Retry-After: 1`) | `true` |
+| `ERR_TENANT_SUSPENDED` | `503 Service Unavailable` | `false` *(billing)* / `true` *(scale-to-zero)* |
+| `ERR_ENDPOINT_WAKING` | `503 Service Unavailable` (`Retry-After: 1`) | `true` |
+| `ERR_FENCED_PRIMARY` | `503 Service Unavailable` | `true` |
 | `ERR_READ_ONLY_REPLICA` / `ERR_UPSTREAM_UNAVAILABLE` | `503 Service Unavailable` | `false` / `true` |
 | `ERR_TIMEOUT` | `504 Gateway Timeout` | `true` |
 | `ERR_DISK_FULL` | `507 Insufficient Storage` | `false` |
@@ -116,8 +138,8 @@ All `POST` endpoints accept **`Content-Type: application/json`** (decoding exact
 
 ```bash
 # Build standalone images
-docker build --target server -t lunadb-server:2.0.0 .
-docker build --target api -t lunadb-api:2.0.0 .
+docker build --target server -t lunadb-server:2.1.0 .
+docker build --target api -t lunadb-api:2.1.0 .
 
 # Run full stack (lunadb + lunadb-api over internal Docker TLS network)
 docker compose up -d

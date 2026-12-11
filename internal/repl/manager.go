@@ -9,11 +9,13 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"lunadb/internal/objstore"
 	"lunadb/internal/obs"
 	"lunadb/internal/protocol"
 	"lunadb/internal/storage"
@@ -26,21 +28,52 @@ type replicaSession struct {
 	notifyCh   chan struct{}
 }
 
-// Manager coordinates Primary -> Replica WAL streaming, optional semi-sync ACKs, and PITR WAL archiving.
+// Manager coordinates Primary -> Replica WAL streaming, optional semi-sync ACKs, and local/S3 PITR WAL archiving.
 type Manager struct {
-	syncMode    string // "async" | "semi_sync"
-	syncTimeout time.Duration
-	archiveDir  string
+	syncMode       string // "async" | "semi_sync"
+	syncTimeout    time.Duration
+	archiveDir     string
+	objClient      *objstore.Client
+	encKey         []byte
+	retentionHours int
 
 	mu          sync.Mutex
 	replicas    map[string]*replicaSession
 	ackCond     *sync.Cond
 	archivedLSN atomic.Uint64
+	lastSweep   time.Time
 
-	archiverNotify chan struct{}
-	quit           chan struct{}
-	stopOnce       sync.Once
-	wg             sync.WaitGroup
+	archiverStarted atomic.Bool
+	archiverNotify  chan struct{}
+	quit            chan struct{}
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+}
+
+// ConfigureObjectStore attaches an optional zero-dependency S3/R2 client, encryption key, and WAL retention window.
+func (m *Manager) ConfigureObjectStore(client *objstore.Client, encKey []byte, retentionHours int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.objClient = client
+	if len(encKey) > 0 {
+		m.encKey = append([]byte(nil), encKey...)
+	} else {
+		m.encKey = nil
+	}
+	m.retentionHours = retentionHours
+	m.mu.Unlock()
+}
+
+func (m *Manager) hasArchiveTarget() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	has := m.archiveDir != "" || m.objClient != nil
+	m.mu.Unlock()
+	return has
 }
 
 // NewManager creates a replication & PITR manager.
@@ -90,7 +123,7 @@ func (m *Manager) OnCommitHook(lsn uint64, _ []byte) error {
 
 	// Batch PITR WAL archiving: only wake the archiver early when >= 1024 records have accumulated
 	// (otherwise the periodic 2s ticker and graceful Close() flush cleanly without competing with hot WAL fsyncs).
-	if m.archiveDir != "" {
+	if m.hasArchiveTarget() {
 		archived := m.archivedLSN.Load()
 		if lsn > archived && lsn-archived >= 1024 {
 			select {
@@ -202,9 +235,11 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	cursorLSN := fromLSN
 	lastLSN := eng.LastLSN()
 
-	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap.
+	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap (or forced timeline resync).
 	needsSnapshot := false
-	if lastLSN > 0 {
+	if fromLSN == protocol.ReplForceSnapshotLSN {
+		needsSnapshot = true
+	} else if lastLSN > 0 {
 		if fromLSN == 0 || fromLSN > lastLSN {
 			needsSnapshot = true
 		} else if fromLSN < lastLSN {
@@ -363,9 +398,12 @@ func streamPendingReplRecords(w io.Writer, eng *store.Engine, afterLSN uint64) (
 	return sent, cur, it.Error()
 }
 
-// StartPITRArchiver runs the background WAL segment archiver and NSRepl retention pruner.
+// StartPITRArchiver runs the background WAL segment archiver and NSRepl/S3 retention pruner (idempotent).
 func (m *Manager) StartPITRArchiver(interval time.Duration) {
-	if m == nil || m.archiveDir == "" {
+	if m == nil || !m.hasArchiveTarget() {
+		return
+	}
+	if m.archiverStarted.Swap(true) {
 		return
 	}
 	if interval <= 0 {
@@ -388,12 +426,39 @@ func (m *Manager) StartPITRArchiver(interval time.Duration) {
 			}
 		}
 	}()
-	slog.Info("PITR WAL archiver started", "archive_dir", m.archiveDir)
+	slog.Info("PITR WAL archiver started", "archive_dir", m.archiveDir, "s3_enabled", m.objClient != nil)
 }
 
-// ArchiveOnce flushes unarchived NSRepl records into a compressed .lwal.zst segment and safely prunes old records.
+// PruneRetentionNow runs one safe WAL retention sweep, deleting archived segments older than retentionHours
+// ONLY if their endLSN <= eng.LatestVerifiedBackupLSN().
+func (m *Manager) PruneRetentionNow(ctx context.Context, now time.Time) (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	m.mu.Lock()
+	retHours := m.retentionHours
+	objClient := m.objClient
+	archDir := m.archiveDir
+	m.mu.Unlock()
+	if retHours <= 0 {
+		return 0, nil
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		return 0, nil
+	}
+	anchorLSN := eng.LatestVerifiedBackupLSN()
+	if anchorLSN == 0 {
+		return 0, nil
+	}
+	cutoff := now.Add(-time.Duration(retHours) * time.Hour)
+	return store.PruneExpiredWALArchives(ctx, archDir, objClient, eng.ClusterID(), cutoff, anchorLSN)
+}
+
+// ArchiveOnce flushes unarchived NSRepl records into compressed .lwal.zst[.enc] segments (local and/or S3/R2)
+// and safely prunes old NSRepl and expired archived WAL segments.
 func (m *Manager) ArchiveOnce() {
-	if m == nil || m.archiveDir == "" {
+	if m == nil || !m.hasArchiveTarget() {
 		return
 	}
 	eng := store.GetEngine()
@@ -404,8 +469,21 @@ func (m *Manager) ArchiveOnce() {
 	if err != nil {
 		return
 	}
+	m.mu.Lock()
+	archDir := m.archiveDir
+	objClient := m.objClient
+	encKey := append([]byte(nil), m.encKey...)
+	retHours := m.retentionHours
+	needSweep := retHours > 0 && time.Since(m.lastSweep) >= 15*time.Minute
+	if needSweep {
+		m.lastSweep = time.Now()
+	}
+	m.mu.Unlock()
+
 	// Strictly bound archiving to the engine's contiguous durable watermark so .lwal.zst segments are always gap-free.
 	durableWatermark := eng.LastLSN()
+	term := eng.Term()
+	clusterID := eng.ClusterID()
 	const maxRecordsPerSegment = 4096
 	var lastArchived uint64
 
@@ -439,14 +517,41 @@ func (m *Manager) ArchiveOnce() {
 		if len(rawRecords) == 0 {
 			break
 		}
-		if _, err := store.WriteWALArchiveSegment(m.archiveDir, minLSN, maxLSN, rawRecords); err != nil {
-			slog.Warn("PITR WAL archive segment write failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", err)
-			break
+		if archDir != "" {
+			if _, err := store.WriteWALArchiveSegmentEx(archDir, term, minLSN, maxLSN, rawRecords, encKey); err != nil {
+				slog.Warn("Local PITR WAL archive segment write failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", err)
+				break
+			}
+		}
+		if objClient != nil {
+			segBytes, encErr := store.EncodeWALArchiveSegmentBytes(rawRecords, encKey)
+			if encErr != nil {
+				slog.Warn("S3 PITR WAL segment encoding failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", encErr)
+				break
+			}
+			ext := ".lwal.zst"
+			if len(encKey) > 0 {
+				ext = ".lwal.zst.enc"
+			}
+			s3Key := objClient.JoinKey(path.Join("wal", clusterID, fmt.Sprintf("term_%08d_lsn_%016d_%016d%s", term, minLSN, maxLSN, ext)))
+			upCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			upErr := objClient.PutObject(upCtx, s3Key, segBytes, "application/octet-stream")
+			cancel()
+			if upErr != nil {
+				slog.Warn("S3 PITR WAL segment upload failed", "key", s3Key, "error", upErr)
+				break
+			}
 		}
 		m.archivedLSN.Store(maxLSN)
 		lastArchived = maxLSN
 		if len(rawRecords) < maxRecordsPerSegment {
 			break
+		}
+	}
+
+	if needSweep {
+		if pruned, sErr := m.PruneRetentionNow(context.Background(), time.Now().UTC()); sErr == nil && pruned > 0 {
+			slog.Info("Pruned expired WAL archive segments", "pruned_segments", pruned)
 		}
 	}
 

@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/globalconst"
+	"lunadb/internal/obs"
 	"lunadb/internal/storage"
 )
 
@@ -115,28 +116,50 @@ func (s *PebbleStore) persistCatalogLocked(ctx context.Context, tb *TrackedBatch
 	return tb.Set(storage.EncodeMetaKey(storage.MetaCatalog, []byte(s.colName)), storage.EncodeCheckedBytes(raw))
 }
 
+func (s *PebbleStore) applyLoadedStats(idxID uint32, st *IndexStats) {
+	if st == nil {
+		return
+	}
+	s.metaMu.Lock()
+	// Retain only if idxID belongs to a registered index on this collection.
+	for _, idx := range s.indexes {
+		if idx.ID == idxID {
+			s.statsByIdx[idxID] = st
+			if int64(st.DocCount) > s.approxDocCount.Load() {
+				s.approxDocCount.Store(int64(st.DocCount))
+			}
+			break
+		}
+	}
+	s.metaMu.Unlock()
+}
+
 func (s *PebbleStore) loadStatsFromDisk(ctx context.Context) {
 	engStorage, err := s.engine.Storage()
 	if err != nil {
 		return
 	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	for _, idx := range s.indexes {
-		raw, found, gErr := engStorage.Get(ctx, storage.EncodeStatsKey(s.colID, idx.ID))
-		if gErr != nil || !found {
+	start := storage.EncodeStatsKey(s.colID, 0)
+	end := storage.EncodeStatsKey(s.colID, ^uint32(0))
+	end = storage.PrefixUpperBound(end)
+	it, err := engStorage.NewIter(ctx, storage.IterOptions{LowerBound: start, UpperBound: end})
+	if err != nil {
+		return
+	}
+	defer it.Close()
+
+	for it.First(); it.Valid(); it.Next() {
+		colID, idxID, ok := storage.DecodeStatsKey(it.Key())
+		if !ok || colID != s.colID {
 			continue
 		}
-		dec, cErr := storage.DecodeCheckedBytes(raw)
+		dec, cErr := storage.DecodeCheckedBytes(it.Value())
 		if cErr != nil {
 			continue
 		}
 		var st IndexStats
 		if uErr := bson.Unmarshal(dec, &st); uErr == nil {
-			s.statsByIdx[idx.ID] = &st
-			if int64(st.DocCount) > s.approxDocCount.Load() {
-				s.approxDocCount.Store(int64(st.DocCount))
-			}
+			s.applyLoadedStats(idxID, &st)
 		}
 	}
 }
@@ -158,6 +181,7 @@ func (s *PebbleStore) Get(key string) ([]byte, bool) {
 	raw, found, gErr := engStorage.Get(context.Background(), docKey)
 	*bp = docKey
 	docKeyBufPool.Put(bp)
+	obs.Global.ReadOps.Add(1)
 	if gErr != nil || !found {
 		return nil, false
 	}
@@ -166,6 +190,7 @@ func (s *PebbleStore) Get(key string) ([]byte, bool) {
 		slog.Error("Corrupted record detected on Get", "collection", s.colName, "key", key, "error", decErr)
 		return nil, false
 	}
+	obs.Global.DocsRead.Add(1)
 	return payload, true
 }
 
@@ -175,6 +200,7 @@ func (s *PebbleStore) GetWithSnapshot(snap storage.Snapshot, key string) ([]byte
 	}
 	docKey := storage.EncodeDocKey(s.colID, key)
 	raw, found, err := snap.Get(context.Background(), docKey)
+	obs.Global.ReadOps.Add(1)
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -182,6 +208,7 @@ func (s *PebbleStore) GetWithSnapshot(snap storage.Snapshot, key string) ([]byte
 	if decErr != nil {
 		return nil, false, decErr
 	}
+	obs.Global.DocsRead.Add(1)
 	return payload, true, nil
 }
 
@@ -218,6 +245,10 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 		}
 		result[k] = payload
 	}
+	obs.Global.ReadOps.Add(1)
+	if len(result) > 0 {
+		obs.Global.DocsRead.Add(uint64(len(result)))
+	}
 	return result
 }
 
@@ -235,8 +266,14 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 	if key == "" || len(key) > MaxKeySize {
 		return nil, ErrInvalidKey
 	}
-	if err := s.engine.CheckWritable(); err != nil {
-		return nil, err
+	if kind == opDelete {
+		if err := s.engine.CheckWritable(); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.engine.CheckQuotaForGrowth(); err != nil {
+			return nil, err
+		}
 	}
 
 	ctx := context.Background()
@@ -324,6 +361,9 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 				s.engine.RecordCommitLog([]string{string(docKey)}, seq)
 				s.approxDocCount.Add(-1)
 				s.mutCounter.Add(1)
+				obs.Global.WriteOps.Add(1)
+				obs.Global.DocsWritten.Add(1)
+				s.engine.RefreshDiskBytes()
 			}
 			s.engine.EndInFlightCommit(seq)
 			unlock()
@@ -411,6 +451,8 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 				s.approxDocCount.Add(1)
 			}
 			s.mutCounter.Add(1)
+			obs.Global.WriteOps.Add(1)
+			obs.Global.DocsWritten.Add(1)
 		}
 		s.engine.EndInFlightCommit(seq)
 		unlock()
@@ -454,7 +496,7 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 	if len(items) == 0 {
 		return 0, 0, nil
 	}
-	if err := s.engine.CheckWritable(); err != nil {
+	if err := s.engine.CheckQuotaForGrowth(); err != nil {
 		return 0, 0, err
 	}
 
@@ -544,6 +586,8 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 	s.engine.RecordCommitLog(writtenDocKeys, seq)
 	s.approxDocCount.Add(int64(inserted))
 	s.mutCounter.Add(uint64(inserted))
+	obs.Global.WriteOps.Add(1)
+	obs.Global.DocsWritten.Add(uint64(inserted))
 	return inserted, duplicated, nil
 }
 
@@ -551,7 +595,7 @@ func (s *PebbleStore) UpdateMany(patches map[string][]byte) (int, []string, erro
 	if len(patches) == 0 {
 		return 0, nil, nil
 	}
-	if err := s.engine.CheckWritable(); err != nil {
+	if err := s.engine.CheckQuotaForGrowth(); err != nil {
 		return 0, nil, err
 	}
 
@@ -647,6 +691,8 @@ func (s *PebbleStore) UpdateMany(patches map[string][]byte) (int, []string, erro
 		}
 		s.engine.RecordCommitLog(writtenDocKeys, seq)
 		s.mutCounter.Add(uint64(updated))
+		obs.Global.WriteOps.Add(1)
+		obs.Global.DocsWritten.Add(uint64(updated))
 	}
 	return updated, failedKeys, nil
 }
@@ -734,6 +780,9 @@ func (s *PebbleStore) DeleteMany(keys []string) (int, error) {
 		s.engine.RecordCommitLog(writtenDocKeys, seq)
 		s.approxDocCount.Add(-int64(deleted))
 		s.mutCounter.Add(uint64(deleted))
+		obs.Global.WriteOps.Add(1)
+		obs.Global.DocsWritten.Add(uint64(deleted))
+		s.engine.RefreshDiskBytes()
 
 		// Hint non-blocking compaction after large deletes to keep LSM range scans fast!
 		if deleted > 5000 {
@@ -809,9 +858,304 @@ func (s *PebbleStore) StreamAllParallel(callback func(key string, value []byte) 
 	})
 }
 
-// StreamAllParallelContext partitions [colStart, colEnd) into P disjoint key-range partitions
-// by splitting the first byte of docID (256 buckets across P workers) over a single shared Snapshot,
-// enabling truly lock-free parallel GROUP BY / streaming aggregations on Pebble!
+type docKeyInterval struct {
+	first []byte // inclusive existing Pebble key
+	last  []byte // inclusive existing Pebble key
+}
+
+func commonKeyPrefixLen(a, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
+// midpointPivotKey constructs a byte-lexicographic pivot key strictly > a and <= b.
+// Precondition: bytes.Compare(a, b) < 0.
+func midpointPivotKey(a, b []byte) []byte {
+	lcp := commonKeyPrefixLen(a, b)
+	if lcp < len(a) && lcp < len(b) {
+		lo := int(a[lcp])
+		hi := int(b[lcp])
+		if hi-lo >= 2 {
+			p := make([]byte, lcp+1)
+			copy(p, a[:lcp])
+			p[lcp] = byte(lo + (hi-lo)/2)
+			return p
+		}
+		// Adjacent byte boundary (e.g. "doc_0..." vs "doc_1..."): split cleanly at b[:lcp+1].
+		p := make([]byte, lcp+1)
+		copy(p, b[:lcp+1])
+		return p
+	}
+	// lcp == len(a) && len(a) < len(b): a is a strict prefix of b.
+	for k := lcp; k < len(b); k++ {
+		if b[k] >= 2 {
+			p := make([]byte, k+1)
+			copy(p, b[:k])
+			p[k] = b[k] / 2
+			return p
+		}
+		if b[k] == 1 && k < len(b)-1 {
+			p := make([]byte, k+1)
+			copy(p, b[:k+1])
+			return p
+		}
+	}
+	p := make([]byte, len(b))
+	copy(p, b)
+	return p
+}
+
+// partitionCollectionKeyRanges splits [colStart, colEnd) into up to targetRanges balanced,
+// strictly disjoint, non-empty key intervals in O(targetRanges * log N) using BFS LCP + SeekGE/Prev.
+// Eliminates single-worker skew on prefixed IDs (e.g. "doc_00001..doc_50000", UUIDs, timestamps).
+func partitionCollectionKeyRanges(ctx context.Context, snap storage.Snapshot, colStart, colEnd []byte, targetRanges int) ([]docKeyInterval, error) {
+	it, err := snap.NewIter(ctx, storage.IterOptions{LowerBound: colStart, UpperBound: colEnd})
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+
+	if !it.First() {
+		return nil, it.Error()
+	}
+	firstKey := append([]byte(nil), it.Key()...)
+	if !it.Last() {
+		return nil, it.Error()
+	}
+	lastKey := append([]byte(nil), it.Key()...)
+
+	if targetRanges <= 1 || bytes.Equal(firstKey, lastKey) {
+		return []docKeyInterval{{first: firstKey, last: lastKey}}, it.Error()
+	}
+
+	splittable := make([]docKeyInterval, 0, targetRanges)
+	splittable = append(splittable, docKeyInterval{first: firstKey, last: lastKey})
+	final := make([]docKeyInterval, 0, targetRanges)
+
+	for len(splittable) > 0 && len(splittable)+len(final) < targetRanges {
+		iv := splittable[0]
+		splittable = splittable[1:]
+
+		if bytes.Compare(iv.first, iv.last) >= 0 {
+			final = append(final, iv)
+			continue
+		}
+
+		pivot := midpointPivotKey(iv.first, iv.last)
+		if !it.SeekGE(pivot) || bytes.Compare(it.Key(), iv.last) > 0 {
+			final = append(final, iv)
+			continue
+		}
+		rightFirst := append([]byte(nil), it.Key()...)
+
+		if !it.Prev() || bytes.Compare(it.Key(), iv.first) < 0 {
+			final = append(final, iv)
+			continue
+		}
+		leftLast := append([]byte(nil), it.Key()...)
+
+		left := docKeyInterval{first: iv.first, last: leftLast}
+		right := docKeyInterval{first: rightFirst, last: iv.last}
+
+		if bytes.Compare(left.first, left.last) < 0 {
+			splittable = append(splittable, left)
+		} else {
+			final = append(final, left)
+		}
+		if bytes.Compare(right.first, right.last) < 0 {
+			splittable = append(splittable, right)
+		} else {
+			final = append(final, right)
+		}
+	}
+
+	final = append(final, splittable...)
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	return final, nil
+}
+
+// inclusiveEndToUpperBound returns the exact smallest byte slice > key (`key || 0x00`),
+// matching NewLunaDBComparer's bytes.Compare ordering on NSData (0x01).
+func inclusiveEndToUpperBound(lastInclusive []byte) []byte {
+	ub := make([]byte, len(lastInclusive)+1)
+	copy(ub, lastInclusive)
+	ub[len(lastInclusive)] = 0x00
+	return ub
+}
+
+// StreamAllValuesParallelContext executes a balanced, lock-free parallel scan across at most maxWorkers
+// goroutines (`0 <= workerID < maxWorkers` strictly guaranteed) using zero-copy DecodeRecordEnvelopeView
+// and adaptive LCP + SeekGE/Prev work-stealing micro-ranges.
+// NOTE: payloadView is only valid for the duration of callback and must not be retained or mutated.
+func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWorkers int, callback func(workerID int, payloadView []byte) bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = runtime.GOMAXPROCS(0)
+		if maxWorkers < 1 {
+			maxWorkers = 1
+		}
+		if maxWorkers > 16 {
+			maxWorkers = 16
+		}
+	}
+
+	engStorage, err := s.engine.Storage()
+	if err != nil {
+		return err
+	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+
+	colStart, colEnd := storage.CollectionDataRange(s.colID)
+	targetRanges := maxWorkers * 4
+	if maxWorkers == 1 {
+		targetRanges = 1
+	}
+	intervals, err := partitionCollectionKeyRanges(ctx, snap, colStart, colEnd, targetRanges)
+	if err != nil || len(intervals) == 0 {
+		return err
+	}
+
+	numWorkers := maxWorkers
+	if len(intervals) < numWorkers {
+		numWorkers = len(intervals)
+	}
+
+	// Fast single-worker execution path (1 doc or maxWorkers == 1): zero goroutine spawn overhead.
+	if numWorkers == 1 {
+		for _, iv := range intervals {
+			it, itErr := snap.NewIter(ctx, storage.IterOptions{
+				LowerBound: iv.first,
+				UpperBound: inclusiveEndToUpperBound(iv.last),
+			})
+			if itErr != nil {
+				return itErr
+			}
+			rows := 0
+			stopped := false
+			for it.First(); it.Valid(); it.Next() {
+				rows++
+				if rows&255 == 0 && ctx.Err() != nil {
+					_ = it.Close()
+					return ctx.Err()
+				}
+				if !storage.ValidDocKey(it.Key()) {
+					continue
+				}
+				payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(it.Value())
+				if decErr != nil {
+					continue
+				}
+				if !callback(0, payloadView) {
+					stopped = true
+					break
+				}
+			}
+			iterErr := it.Error()
+			_ = it.Close()
+			if iterErr != nil {
+				return iterErr
+			}
+			if stopped {
+				break
+			}
+		}
+		return ctx.Err()
+	}
+
+	var nextIdx atomic.Uint32
+	var stopFlag atomic.Bool
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+
+	recordErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for {
+				if stopFlag.Load() || ctx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(intervals) {
+					return
+				}
+				iv := intervals[idx]
+				it, itErr := snap.NewIter(ctx, storage.IterOptions{
+					LowerBound: iv.first,
+					UpperBound: inclusiveEndToUpperBound(iv.last),
+				})
+				if itErr != nil {
+					recordErr(itErr)
+					stopFlag.Store(true)
+					return
+				}
+				rows := 0
+				for it.First(); it.Valid(); it.Next() {
+					rows++
+					if rows&255 == 0 && (stopFlag.Load() || ctx.Err() != nil) {
+						_ = it.Close()
+						return
+					}
+					if !storage.ValidDocKey(it.Key()) {
+						continue
+					}
+					payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(it.Value())
+					if decErr != nil {
+						continue
+					}
+					if !callback(workerID, payloadView) {
+						stopFlag.Store(true)
+						_ = it.Close()
+						return
+					}
+				}
+				if iterErr := it.Error(); iterErr != nil {
+					recordErr(iterErr)
+					stopFlag.Store(true)
+					_ = it.Close()
+					return
+				}
+				_ = it.Close()
+			}
+		}(w)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstErr
+}
+
+// StreamAllParallelContext partitions [colStart, colEnd) into balanced disjoint key-range partitions
+// using Adaptive LCP + SeekGE/Prev over a single shared Snapshot, providing owned value copies per callback.
 func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback func(workerID int, key string, value []byte) bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -826,40 +1170,26 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 	}
 	defer snap.Close()
 
-	numWorkers := runtime.NumCPU()
-	if numWorkers < 2 {
-		numWorkers = 2
+	maxWorkers := runtime.GOMAXPROCS(0)
+	if maxWorkers < 2 {
+		maxWorkers = 2
 	}
-	if numWorkers > 16 {
-		numWorkers = 16
+	if maxWorkers > 16 {
+		maxWorkers = 16
 	}
 
 	colStart, colEnd := storage.CollectionDataRange(s.colID)
-	// Build numWorkers disjoint byte sub-ranges across [0x00..0xFF] of first docID byte.
-	type keyRange struct {
-		low, high []byte
-	}
-	ranges := make([]keyRange, numWorkers)
-	step := 256 / numWorkers
-	for w := 0; w < numWorkers; w++ {
-		var low, high []byte
-		if w == 0 {
-			low = colStart
-		} else {
-			low = make([]byte, 6)
-			copy(low[:5], colStart)
-			low[5] = byte(w * step)
-		}
-		if w == numWorkers-1 {
-			high = colEnd
-		} else {
-			high = make([]byte, 6)
-			copy(high[:5], colStart)
-			high[5] = byte((w + 1) * step)
-		}
-		ranges[w] = keyRange{low: low, high: high}
+	intervals, err := partitionCollectionKeyRanges(ctx, snap, colStart, colEnd, maxWorkers*4)
+	if err != nil || len(intervals) == 0 {
+		return err
 	}
 
+	numWorkers := maxWorkers
+	if len(intervals) < numWorkers {
+		numWorkers = len(intervals)
+	}
+
+	var nextIdx atomic.Uint32
 	var stopFlag atomic.Bool
 	var errMu sync.Mutex
 	var firstErr error
@@ -867,48 +1197,62 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 
 	for w := 0; w < numWorkers; w++ {
 		wg.Add(1)
-		go func(workerID int, rg keyRange) {
+		go func(workerID int) {
 			defer wg.Done()
-			it, itErr := snap.NewIter(ctx, storage.IterOptions{LowerBound: rg.low, UpperBound: rg.high})
-			if itErr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = itErr
+			for {
+				if stopFlag.Load() || ctx.Err() != nil {
+					return
 				}
-				errMu.Unlock()
-				return
-			}
-			defer it.Close()
-
-			rows := 0
-			for it.First(); it.Valid(); it.Next() {
-				rows++
-				if rows&255 == 0 {
-					if stopFlag.Load() || ctx.Err() != nil {
-						return
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(intervals) {
+					return
+				}
+				iv := intervals[idx]
+				it, itErr := snap.NewIter(ctx, storage.IterOptions{
+					LowerBound: iv.first,
+					UpperBound: inclusiveEndToUpperBound(iv.last),
+				})
+				if itErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = itErr
 					}
-				}
-				_, docID, ok := storage.DecodeDocKey(it.Key())
-				if !ok {
-					continue
-				}
-				payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
-				if decErr != nil {
-					continue
-				}
-				if !callback(workerID, docID, payload) {
+					errMu.Unlock()
 					stopFlag.Store(true)
 					return
 				}
-			}
-			if itErr := it.Error(); itErr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = itErr
+				rows := 0
+				for it.First(); it.Valid(); it.Next() {
+					rows++
+					if rows&255 == 0 && (stopFlag.Load() || ctx.Err() != nil) {
+						_ = it.Close()
+						return
+					}
+					_, docID, ok := storage.DecodeDocKey(it.Key())
+					if !ok {
+						continue
+					}
+					payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
+					if decErr != nil {
+						continue
+					}
+					if !callback(workerID, docID, payload) {
+						stopFlag.Store(true)
+						_ = it.Close()
+						return
+					}
 				}
-				errMu.Unlock()
+				if iterErr := it.Error(); iterErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = iterErr
+					}
+					errMu.Unlock()
+					stopFlag.Store(true)
+				}
+				_ = it.Close()
 			}
-		}(w, ranges[w])
+		}(w)
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
@@ -940,7 +1284,7 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.engine.CheckWritable(); err != nil {
+	if err := s.engine.CheckQuotaForGrowth(); err != nil {
 		return IndexSpec{}, err
 	}
 	spec, err := NormalizeIndexSpec(rawSpec)
@@ -1219,7 +1563,11 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 	if err := s.persistCatalogLocked(ctx, tb); err != nil {
 		return err
 	}
-	return tb.Commit(ctx)
+	if err := tb.Commit(ctx); err != nil {
+		return err
+	}
+	s.engine.RefreshDiskBytes()
+	return nil
 }
 
 func (s *PebbleStore) DropIndex(fieldOrName string) error { return s.DeleteIndex(fieldOrName) }
@@ -1330,7 +1678,11 @@ func (s *PebbleStore) SetSchema(schema *CollectionSchema) error {
 	if err := s.persistCatalogLocked(ctx, tb); err != nil {
 		return err
 	}
-	return tb.Commit(ctx)
+	if err := tb.Commit(ctx); err != nil {
+		return err
+	}
+	s.engine.RefreshDiskBytes()
+	return nil
 }
 
 func (s *PebbleStore) GetSchema() *CollectionSchema {

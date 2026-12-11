@@ -21,35 +21,53 @@ import (
 )
 
 const (
-	MaxBcryptPasswordBytes = 72
-	MaxCollectionNameLen   = 255
-	authRateWindow         = 30 * time.Second
-	authMaxFailuresPerIP   = 10
+	MaxBcryptPasswordBytes      = 72
+	MaxCollectionNameLen        = 255
+	authRateWindow              = 30 * time.Second
+	authBlockDuration           = 5 * time.Second
+	authMaxFailuresPerPair      = 10
+	authMaxFailuresPerIPTotal   = 100
+	maxAuthRateMapEntries       = 16384
 )
 
-var (
-	// dummyBcryptHash garantiza tiempo constante (~bcrypt cost) cuando el usuario consultado no existe.
-	dummyBcryptHash []byte
+type authPairKey struct {
+	ip   string
+	user string
+}
 
-	// globalAuthGeneration se incrementa en cada mutación de usuario para invalidar/refrescar sesiones activas en O(1).
-	globalAuthGeneration uint64 = 1
-
-	authRateMu      sync.Mutex
-	authFailuresMap = make(map[string]*ipAuthAttemptState)
-)
-
-type ipAuthAttemptState struct {
+type authAttemptState struct {
 	failures    int
 	windowStart time.Time
 	blockedTill time.Time
+	seq         uint64
 }
 
-func init() {
-	hash, err := bcrypt.GenerateFromPassword([]byte("lunadb-constant-time-dummy-secret"), bcrypt.DefaultCost)
-	if err != nil {
-		panic(fmt.Sprintf("failed to initialize dummy bcrypt hash: %v", err))
-	}
-	dummyBcryptHash = hash
+var (
+	// dummyBcryptHash is a precomputed valid cost-10 bcrypt hash ensuring constant-time verification
+	// on unknown users without burning ~80ms of CPU inside package init() on every cold start.
+	dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+
+	// globalAuthGeneration increments on every user mutation to invalidate/refresh active sessions in O(1).
+	globalAuthGeneration uint64 = 1
+
+	// disableRemoteRoot blocks all root logins over TCP/TLS even from 127.0.0.1 / ::1 in managed deployments.
+	disableRemoteRoot atomic.Bool
+
+	authRateMu          sync.Mutex
+	authRateSeq         uint64
+	authPairFailuresMap = make(map[authPairKey]*authAttemptState)
+	authIPFailuresMap   = make(map[string]*authAttemptState)
+)
+
+// SetDisableRemoteRoot enables or disables unconditional rejection of root logins over TCP/TLS.
+func SetDisableRemoteRoot(disabled bool) {
+	disableRemoteRoot.Store(disabled)
+	BumpAuthGeneration()
+}
+
+// IsRemoteRootDisabled reports whether root logins over TCP/TLS are completely disabled.
+func IsRemoteRootDisabled() bool {
+	return disableRemoteRoot.Load()
 }
 
 // BumpAuthGeneration notifica a todas las conexiones activas que deben revalidar usuario/permisos contra _system
@@ -59,10 +77,12 @@ func BumpAuthGeneration() {
 	clearAuthVerifyCache()
 }
 
-// ResetAuthRateLimiter limpia el estado del limitador de intentos fallidos (útil en tests).
+// ResetAuthRateLimiter clears all authentication rate-limiter buckets (used in tests).
 func ResetAuthRateLimiter() {
 	authRateMu.Lock()
-	clear(authFailuresMap)
+	clear(authPairFailuresMap)
+	clear(authIPFailuresMap)
+	authRateSeq = 0
 	authRateMu.Unlock()
 }
 
@@ -77,53 +97,140 @@ func extractClientHost(conn net.Conn) string {
 	return addr
 }
 
-func isAuthRateLimited(host string, now time.Time) bool {
+func isStateExpired(st *authAttemptState, now time.Time) bool {
+	return now.Sub(st.windowStart) > authRateWindow && (st.blockedTill.IsZero() || !now.Before(st.blockedTill))
+}
+
+func isAuthRateLimited(host, username string, now time.Time) bool {
 	authRateMu.Lock()
 	defer authRateMu.Unlock()
 
-	st, exists := authFailuresMap[host]
-	if !exists {
-		return false
+	if ipSt, ok := authIPFailuresMap[host]; ok {
+		if !ipSt.blockedTill.IsZero() && now.Before(ipSt.blockedTill) {
+			return true
+		}
+		if isStateExpired(ipSt, now) {
+			delete(authIPFailuresMap, host)
+		}
 	}
-	if !st.blockedTill.IsZero() && now.Before(st.blockedTill) {
-		return true
-	}
-	if now.Sub(st.windowStart) > authRateWindow {
-		delete(authFailuresMap, host)
+
+	if username != "" {
+		pk := authPairKey{ip: host, user: username}
+		if pSt, ok := authPairFailuresMap[pk]; ok {
+			if !pSt.blockedTill.IsZero() && now.Before(pSt.blockedTill) {
+				return true
+			}
+			if isStateExpired(pSt, now) {
+				delete(authPairFailuresMap, pk)
+			}
+		}
 	}
 	return false
 }
 
-func recordAuthFailure(host string, now time.Time) {
+func ensureBoundedPairMapLocked(now time.Time) {
+	if len(authPairFailuresMap) < maxAuthRateMapEntries {
+		return
+	}
+	for k, v := range authPairFailuresMap {
+		if isStateExpired(v, now) {
+			delete(authPairFailuresMap, k)
+		}
+	}
+	for len(authPairFailuresMap) >= maxAuthRateMapEntries {
+		var oldestKey authPairKey
+		var oldestSeq uint64 = ^uint64(0)
+		found := false
+		for k, v := range authPairFailuresMap {
+			if !found || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(authPairFailuresMap, oldestKey)
+	}
+}
+
+func ensureBoundedIPMapLocked(now time.Time) {
+	if len(authIPFailuresMap) < maxAuthRateMapEntries {
+		return
+	}
+	for k, v := range authIPFailuresMap {
+		if isStateExpired(v, now) {
+			delete(authIPFailuresMap, k)
+		}
+	}
+	for len(authIPFailuresMap) >= maxAuthRateMapEntries {
+		var oldestKey string
+		var oldestSeq uint64 = ^uint64(0)
+		found := false
+		for k, v := range authIPFailuresMap {
+			if !found || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(authIPFailuresMap, oldestKey)
+	}
+}
+
+func recordAuthFailure(host, username string, now time.Time) {
 	authRateMu.Lock()
 	defer authRateMu.Unlock()
 
-	// Limpieza oportunista si el mapa crece demasiado.
-	if len(authFailuresMap) > 4096 {
-		for k, v := range authFailuresMap {
-			if now.Sub(v.windowStart) > authRateWindow && now.After(v.blockedTill) {
-				delete(authFailuresMap, k)
+	if username != "" {
+		pk := authPairKey{ip: host, user: username}
+		pSt, exists := authPairFailuresMap[pk]
+		if !exists || now.Sub(pSt.windowStart) > authRateWindow {
+			ensureBoundedPairMapLocked(now)
+			authRateSeq++
+			authPairFailuresMap[pk] = &authAttemptState{
+				failures:    1,
+				windowStart: now,
+				seq:         authRateSeq,
+			}
+		} else {
+			pSt.failures++
+			authRateSeq++
+			pSt.seq = authRateSeq
+			if pSt.failures >= authMaxFailuresPerPair {
+				pSt.blockedTill = now.Add(authBlockDuration)
 			}
 		}
 	}
 
-	st, exists := authFailuresMap[host]
-	if !exists || now.Sub(st.windowStart) > authRateWindow {
-		authFailuresMap[host] = &ipAuthAttemptState{
+	ipSt, exists := authIPFailuresMap[host]
+	if !exists || now.Sub(ipSt.windowStart) > authRateWindow {
+		ensureBoundedIPMapLocked(now)
+		authRateSeq++
+		authIPFailuresMap[host] = &authAttemptState{
 			failures:    1,
 			windowStart: now,
+			seq:         authRateSeq,
 		}
-		return
-	}
-	st.failures++
-	if st.failures >= authMaxFailuresPerIP {
-		st.blockedTill = now.Add(5 * time.Second)
+	} else {
+		ipSt.failures++
+		authRateSeq++
+		ipSt.seq = authRateSeq
+		if ipSt.failures >= authMaxFailuresPerIPTotal {
+			ipSt.blockedTill = now.Add(authBlockDuration)
+		}
 	}
 }
 
-func clearAuthFailures(host string) {
+func clearAuthFailures(host, username string) {
 	authRateMu.Lock()
-	delete(authFailuresMap, host)
+	if username != "" {
+		delete(authPairFailuresMap, authPairKey{ip: host, user: username})
+	}
 	authRateMu.Unlock()
 }
 
@@ -226,7 +333,7 @@ func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 		return false
 	}
 
-	if storedUserInfo.IsRoot && !h.IsLocalhostConn {
+	if storedUserInfo.IsRoot && (!h.IsLocalhostConn || disableRemoteRoot.Load()) {
 		h.IsAuthenticated = false
 		h.IsRoot = false
 		clear(h.Permissions)
@@ -288,8 +395,8 @@ func (h *ConnectionHandler) handleAuthenticate(r io.Reader, conn net.Conn) {
 	}
 
 	now := time.Now()
-	if isAuthRateLimited(clientHost, now) {
-		slog.Warn("Authentication rate limit exceeded", "remote_addr", remoteAddr)
+	if isAuthRateLimited(clientHost, username, now) {
+		slog.Warn("Authentication rate limit exceeded", "username", username, "remote_addr", remoteAddr)
 		h.writeResponse(conn, protocol.StatusUnauthorized, "Authentication failed: Too many failed attempts. Try again shortly.", nil)
 		return
 	}
@@ -389,4 +496,22 @@ func HashPassword(password string) (string, error) {
 		return "", err
 	}
 	return string(hashed), nil
+}
+
+// ValidateBcryptHash verifies that a pre-hashed password string is a structurally valid $2a$ / $2b$ bcrypt digest.
+func ValidateBcryptHash(hash string) error {
+	if len(hash) != 60 {
+		return fmt.Errorf("bcrypt hash must be 60 characters (got %d)", len(hash))
+	}
+	if !strings.HasPrefix(hash, "$2a$") && !strings.HasPrefix(hash, "$2b$") {
+		return errors.New("bcrypt hash must start with '$2a$' or '$2b$'")
+	}
+	cost, err := bcrypt.Cost([]byte(hash))
+	if err != nil {
+		return fmt.Errorf("invalid bcrypt hash structure: %w", err)
+	}
+	if cost < bcrypt.MinCost || cost > bcrypt.MaxCost {
+		return fmt.Errorf("bcrypt cost %d out of bounds [%d..%d]", cost, bcrypt.MinCost, bcrypt.MaxCost)
+	}
+	return nil
 }

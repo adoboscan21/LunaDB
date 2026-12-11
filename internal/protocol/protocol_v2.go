@@ -40,9 +40,16 @@ const (
 	ErrCodeKeyExists         = "ERR_KEY_EXISTS"
 	ErrCodeReadOnlyTx        = "ERR_READ_ONLY_TX"
 	ErrCodeAuthInvalid       = "ERR_AUTH_INVALID"
+
+	// Protocol v2.1 Open Core control & HA fencing codes
+	ErrCodeQuotaExceeded   = "ERR_QUOTA_EXCEEDED"
+	ErrCodeRateLimited     = "ERR_RATE_LIMITED"
+	ErrCodeTenantSuspended = "ERR_TENANT_SUSPENDED"
+	ErrCodeEndpointWaking  = "ERR_ENDPOINT_WAKING"
+	ErrCodeFencedPrimary   = "ERR_FENCED_PRIMARY"
 )
 
-// Protocol capabilities advertised by LunaDB v2.0.
+// Protocol capabilities advertised by LunaDB v2.1.
 var ServerCapabilitiesV2 = []string{
 	"structured_errors",
 	"index_v2",
@@ -52,6 +59,8 @@ var ServerCapabilitiesV2 = []string{
 	"cursor",
 	"analyze",
 	"compact",
+	"quota_errors",
+	"timelines",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.
@@ -59,6 +68,7 @@ type ClientHello struct {
 	ProtocolVersion int      `bson:"protocol_version" json:"protocol_version"`
 	ClientName      string   `bson:"client_name,omitempty" json:"client_name,omitempty"`
 	ClientVersion   string   `bson:"client_version,omitempty" json:"client_version,omitempty"`
+	Database        string   `bson:"database,omitempty" json:"database,omitempty"`
 	Capabilities    []string `bson:"capabilities,omitempty" json:"capabilities,omitempty"`
 }
 
@@ -68,6 +78,7 @@ type ServerHello struct {
 	ServerVersion   string   `bson:"server_version" json:"server_version"`
 	Role            string   `bson:"role" json:"role"`
 	ClusterID       string   `bson:"cluster_id" json:"cluster_id"`
+	Term            uint64   `bson:"term,omitempty" json:"term,omitempty"`
 	Capabilities    []string `bson:"capabilities" json:"capabilities"`
 }
 
@@ -265,10 +276,11 @@ func ReadCompactCommand(r io.Reader) (string, error) {
 
 // Replication wire frame message types sent from Primary -> Replica.
 const (
-	ReplFrameSnapshot  byte = 1 // [1][baseLSN 8B LE][archiveLen 8B LE][.tar.zst stream...]
-	ReplFrameRecord    byte = 2 // [2][lsn 8B LE][recLen 4B LE][ReplRecord bytes...]
-	ReplFrameHeartbeat byte = 3 // [3][primaryLSN 8B LE]
-	ReplAckApplied     byte = 1 // Replica -> Primary: [1][appliedLSN 8B LE]
+	ReplFrameSnapshot    byte   = 1 // [1][baseLSN 8B LE][archiveLen 8B LE][.tar.zst stream...]
+	ReplFrameRecord      byte   = 2 // [2][lsn 8B LE][recLen 4B LE][ReplRecord bytes...]
+	ReplFrameHeartbeat   byte   = 3 // [3][primaryLSN 8B LE]
+	ReplAckApplied       byte   = 1 // Replica -> Primary: [1][appliedLSN 8B LE]
+	ReplForceSnapshotLSN uint64 = ^uint64(0) // Sentinel fromLSN requesting unconditional snapshot resync (e.g. Term divergence)
 )
 
 func WriteReplStreamCommand(w io.Writer, fromLSN uint64, replicaID string) error {
@@ -293,6 +305,46 @@ func ReadReplStreamCommand(r io.Reader) (uint64, string, error) {
 		return 0, "", err
 	}
 	return fromLSN, replicaID, nil
+}
+
+// DiscardCommandPayload consumes and validates the exact wire payload for any command opcode (1..37)
+// without executing it, preserving TCP frame synchronization when rejecting a request (e.g., ERR_RATE_LIMITED).
+func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
+	switch cmdType {
+	case CmdHello:
+		_, err := ReadHelloCommand(r)
+		return err
+	case CmdIndexCreateEx:
+		_, _, err := ReadIndexCreateExCommand(r)
+		return err
+	case CmdCollectionSchemaSet:
+		_, _, err := ReadCollectionSchemaSetCommand(r)
+		return err
+	case CmdCollectionSchemaGet:
+		_, err := ReadCollectionSchemaGetCommand(r)
+		return err
+	case CmdBeginEx:
+		_, err := ReadBeginExCommand(r)
+		return err
+	case CmdAuthToken:
+		_, err := ReadAuthTokenCommand(r)
+		return err
+	case CmdTokenIssue:
+		_, err := ReadTokenIssueCommand(r)
+		return err
+	case CmdAnalyze:
+		_, err := ReadAnalyzeCommand(r)
+		return err
+	case CmdCompact:
+		_, err := ReadCompactCommand(r)
+		return err
+	case CmdReplStream:
+		_, _, err := ReadReplStreamCommand(r)
+		return err
+	default:
+		_, err := ReadCommandPayload(r, cmdType)
+		return err
+	}
 }
 
 // ReadResponse decodes a server response frame [status 1B][msgLen 4B LE][msg][dataLen 4B LE][data].

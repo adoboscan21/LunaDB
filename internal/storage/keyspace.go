@@ -64,6 +64,17 @@ func ChecksumCRC32C(data []byte) uint32 {
 	return crc32.Checksum(data, castagnoliTable)
 }
 
+// ChecksumCRC32CChain computes Castagnoli CRC32C across multiple slices without concatenating/allocating.
+func ChecksumCRC32CChain(parts ...[]byte) uint32 {
+	var crc uint32
+	for _, p := range parts {
+		if len(p) > 0 {
+			crc = crc32.Update(crc, castagnoliTable, p)
+		}
+	}
+	return crc
+}
+
 // =========================================================================
 // KEYSPACE ENCODING HELPERS
 // =========================================================================
@@ -89,6 +100,11 @@ func EncodeDocKeyInto(dst []byte, colID uint32, docID string) []byte {
 	binary.BigEndian.PutUint32(dst[1:5], colID)
 	copy(dst[5:], docID)
 	return dst
+}
+
+// ValidDocKey checks whether key is a valid 0x01 document key without allocating a docID string.
+func ValidDocKey(key []byte) bool {
+	return len(key) >= 6 && key[0] == NSData
 }
 
 // DecodeDocKey extracts (colID, docID, ok) from a 0x01 document key.
@@ -159,6 +175,14 @@ func EncodeStatsKey(colID, idxID uint32) []byte {
 	return buf
 }
 
+// DecodeStatsKey extracts (colID, idxID, ok) from a [0x04]['s'][colID 4B BE][idxID 4B BE] metadata key.
+func DecodeStatsKey(key []byte) (uint32, uint32, bool) {
+	if len(key) != 10 || key[0] != NSMeta || key[1] != MetaStats {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint32(key[2:6]), binary.BigEndian.Uint32(key[6:10]), true
+}
+
 // EncodeReplKey builds [0x05][lsn 8B BE].
 func EncodeReplKey(lsn uint64) []byte {
 	buf := make([]byte, 9)
@@ -206,8 +230,10 @@ func EncodeRecordEnvelope(payload []byte, createdAtNano int64, commitSeq uint64)
 	return out
 }
 
-// DecodeRecordEnvelope verifies CRC32C and extracts a safe independent copy of the BSON payload and metadata.
-func DecodeRecordEnvelope(raw []byte) (payload []byte, createdAtNano int64, commitSeq uint64, err error) {
+// DecodeRecordEnvelopeView verifies RecordMagicV2 and CRC32C in-place and returns a zero-copy
+// subslice view of the BSON payload. The returned slice is only valid while raw remains valid
+// (e.g., within the current Pebble iterator callback step) and must not be mutated or retained.
+func DecodeRecordEnvelopeView(raw []byte) (payloadView []byte, createdAtNano int64, commitSeq uint64, err error) {
 	if len(raw) < RecordHdrSize {
 		return nil, 0, 0, fmt.Errorf("%w: record too short (%d bytes)", ErrCorruptedData, len(raw))
 	}
@@ -220,6 +246,15 @@ func DecodeRecordEnvelope(raw []byte) (payload []byte, createdAtNano int64, comm
 	body := raw[RecordHdrSize:]
 	if actualCRC := ChecksumCRC32C(body); actualCRC != expectedCRC {
 		return nil, 0, 0, fmt.Errorf("%w: record CRC32C mismatch (expected 0x%08x, got 0x%08x)", ErrCorruptedData, expectedCRC, actualCRC)
+	}
+	return body, createdAtNano, commitSeq, nil
+}
+
+// DecodeRecordEnvelope verifies CRC32C and extracts a safe independent copy of the BSON payload and metadata.
+func DecodeRecordEnvelope(raw []byte) (payload []byte, createdAtNano int64, commitSeq uint64, err error) {
+	body, createdAtNano, commitSeq, err := DecodeRecordEnvelopeView(raw)
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	out := make([]byte, len(body))
 	copy(out, body)

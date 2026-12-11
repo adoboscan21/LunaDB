@@ -946,7 +946,7 @@ func enrichBSONForInsertFast(rawDoc bson.Raw, id string, now time.Time) ([]byte,
 
 	hasCreated, hasUpdated := false, false
 
-	// Siempre fijamos _id al string `id` exacto para garantizar identidad 1:1 con la llave física en bbolt (P1-16).
+	// Always pin _id to the exact string key to guarantee 1:1 identity with the physical Pebble document key.
 	newDoc = append(newDoc, bson.E{Key: globalconst.ID, Value: id})
 
 	for _, elem := range elements {

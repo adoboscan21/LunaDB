@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"lunadb/internal/objstore"
+	"lunadb/internal/obs"
 	"lunadb/internal/storage"
 )
 
@@ -20,17 +22,40 @@ const (
 	maxCommitLogEntries = 1000000
 )
 
-// EngineOptions configures the single-Pebble LunaDB v2 engine.
+// EngineOptions configures the single-Pebble LunaDB v2.1 engine.
 type EngineOptions struct {
-	DataDir            string
-	CacheSizeBytes     int64
-	MemTableSizeBytes  uint64
-	MaxOpenFiles       int
-	MinFreeDiskBytes   uint64
-	Role               NodeRole
-	ReplicationEnabled bool
-	WALArchiveDir      string
-	OnReplCommit       func(lsn uint64, recBytes []byte) error
+	DataDir             string
+	CacheSizeBytes      int64
+	MemTableSizeBytes   uint64
+	MaxOpenFiles        int
+	MinFreeDiskBytes    uint64
+	Role                NodeRole
+	ReplicationEnabled  bool
+	LeaseRequired       bool
+	WALArchiveDir       string
+	ObjectStore         *objstore.Client
+	BackupEncryptionKey []byte
+	OnReplCommit        func(lsn uint64, recBytes []byte) error
+}
+
+// RuntimeQuota defines dynamically hot-reloadable resource limits set via /admin/quota.
+type RuntimeQuota struct {
+	MaxDiskBytes     int64 `json:"max_disk_bytes"`
+	MaxConns         int   `json:"max_conns"`
+	MaxOpsPerSec     int64 `json:"max_ops_per_sec"`
+	MaxQueryMemoryMB int64 `json:"max_query_memory_mb"`
+	ReadOnly         bool  `json:"read_only"`
+}
+
+type suspendedState struct {
+	reason    string
+	retryable bool
+}
+
+type leaseState struct {
+	term      uint64
+	leaseID   string
+	expiresAt time.Time
 }
 
 // DefaultEngineOptions returns sensible v2 defaults for a primary node.
@@ -63,29 +88,51 @@ type ReplOp struct {
 }
 
 // ReplRecord represents an atomic committed batch serialized in NSRepl (0x05) and PITR .lwal archives.
+// Format v0x02 embeds Term and PrevCRC32C inside the CRC32C-authenticated header while DecodeReplRecord
+// remains backward-compatible with legacy v0x01 records (assigning Term=1, PrevCRC32C=0).
 type ReplRecord struct {
+	Term          uint64
 	LSN           uint64
 	TimestampNano int64
+	PrevCRC32C    uint32
+	CRC32C        uint32
 	Ops           []ReplOp
 }
 
-const replMagic = "LREP"
-const replFormatVersion byte = 0x01
+const (
+	replMagic               = "LREP"
+	replFormatVersionV1     = byte(0x01)
+	replFormatVersionV2     = byte(0x02)
+	replHeaderSizeV1    int = 29
+	replHeaderSizeV2    int = 41
+)
 
-// EncodeReplRecord serializes a ReplRecord with 29-byte header + CRC32C checksum over body.
+// EncodeReplRecord serializes a ReplRecord in v0x02 format (41-byte header + CRC32C over header metadata + ops).
 func EncodeReplRecord(rec ReplRecord) []byte {
+	raw, _ := EncodeReplRecordWithCRC(rec)
+	return raw
+}
+
+// EncodeReplRecordWithCRC serializes rec in v0x02 format and returns both the encoded bytes and its CRC32C digest.
+func EncodeReplRecordWithCRC(rec ReplRecord) ([]byte, uint32) {
+	term := rec.Term
+	if term == 0 {
+		term = 1
+	}
 	bodySize := 0
 	for _, op := range rec.Ops {
 		bodySize += 1 + 4 + len(op.Key) + 4 + len(op.Value)
 	}
-	out := make([]byte, 29+bodySize)
+	out := make([]byte, replHeaderSizeV2+bodySize)
 	copy(out[0:4], replMagic)
-	out[4] = replFormatVersion
-	binary.LittleEndian.PutUint64(out[5:13], rec.LSN)
-	binary.LittleEndian.PutUint64(out[13:21], uint64(rec.TimestampNano))
-	binary.LittleEndian.PutUint32(out[25:29], uint32(len(rec.Ops)))
+	out[4] = replFormatVersionV2
+	binary.LittleEndian.PutUint64(out[5:13], term)
+	binary.LittleEndian.PutUint64(out[13:21], rec.LSN)
+	binary.LittleEndian.PutUint64(out[21:29], uint64(rec.TimestampNano))
+	binary.LittleEndian.PutUint32(out[29:33], rec.PrevCRC32C)
+	binary.LittleEndian.PutUint32(out[37:41], uint32(len(rec.Ops)))
 
-	pos := 29
+	pos := replHeaderSizeV2
 	for _, op := range rec.Ops {
 		out[pos] = byte(op.Kind)
 		pos++
@@ -98,48 +145,35 @@ func EncodeReplRecord(rec ReplRecord) []byte {
 		copy(out[pos:pos+len(op.Value)], op.Value)
 		pos += len(op.Value)
 	}
-	crc := storage.ChecksumCRC32C(out[29:])
-	binary.LittleEndian.PutUint32(out[21:25], crc)
-	return out
+	// Authenticate header metadata [5:33] (Term, LSN, TimestampNano, PrevCRC32C) AND body [37:] (OpCount + Ops).
+	crc := storage.ChecksumCRC32CChain(out[5:33], out[37:])
+	binary.LittleEndian.PutUint32(out[33:37], crc)
+	return out, crc
 }
 
-// DecodeReplRecord validates the header magic and CRC32C and decodes a ReplRecord.
-func DecodeReplRecord(raw []byte) (ReplRecord, error) {
-	if len(raw) < 29 {
-		return ReplRecord{}, fmt.Errorf("%w: truncated replication record (%d bytes)", ErrCorruptedData, len(raw))
+func decodeReplOpsBody(raw []byte, pos int, opCount int) ([]ReplOp, error) {
+	if opCount < 0 || opCount > 1_000_000 {
+		return nil, fmt.Errorf("%w: unreasonable replication op count %d", ErrCorruptedData, opCount)
 	}
-	if string(raw[0:4]) != replMagic || raw[4] != replFormatVersion {
-		return ReplRecord{}, fmt.Errorf("%w: invalid replication record header", ErrCorruptedData)
-	}
-	expectedCRC := binary.LittleEndian.Uint32(raw[21:25])
-	if actualCRC := storage.ChecksumCRC32C(raw[29:]); actualCRC != expectedCRC {
-		return ReplRecord{}, fmt.Errorf("%w: replication record CRC32C mismatch", ErrCorruptedData)
-	}
-	rec := ReplRecord{
-		LSN:           binary.LittleEndian.Uint64(raw[5:13]),
-		TimestampNano: int64(binary.LittleEndian.Uint64(raw[13:21])),
-	}
-	opCount := int(binary.LittleEndian.Uint32(raw[25:29]))
 	ops := make([]ReplOp, 0, opCount)
-	pos := 29
 	for i := 0; i < opCount; i++ {
 		if pos+9 > len(raw) {
-			return ReplRecord{}, fmt.Errorf("%w: truncated replication op header", ErrCorruptedData)
+			return nil, fmt.Errorf("%w: truncated replication op header", ErrCorruptedData)
 		}
 		kind := ReplOpKind(raw[pos])
 		pos++
 		kLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 		pos += 4
-		if pos+kLen+4 > len(raw) {
-			return ReplRecord{}, fmt.Errorf("%w: truncated replication op key", ErrCorruptedData)
+		if kLen < 0 || pos+kLen+4 > len(raw) {
+			return nil, fmt.Errorf("%w: truncated replication op key", ErrCorruptedData)
 		}
 		keyCopy := make([]byte, kLen)
 		copy(keyCopy, raw[pos:pos+kLen])
 		pos += kLen
 		vLen := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 		pos += 4
-		if pos+vLen > len(raw) {
-			return ReplRecord{}, fmt.Errorf("%w: truncated replication op value", ErrCorruptedData)
+		if vLen < 0 || pos+vLen > len(raw) {
+			return nil, fmt.Errorf("%w: truncated replication op value", ErrCorruptedData)
 		}
 		var valCopy []byte
 		if vLen > 0 {
@@ -149,8 +183,68 @@ func DecodeReplRecord(raw []byte) (ReplRecord, error) {
 		}
 		ops = append(ops, ReplOp{Kind: kind, Key: keyCopy, Value: valCopy})
 	}
-	rec.Ops = ops
-	return rec, nil
+	return ops, nil
+}
+
+// DecodeReplRecord validates the header magic and CRC32C and decodes a v0x02 or legacy v0x01 ReplRecord.
+func DecodeReplRecord(raw []byte) (ReplRecord, error) {
+	if len(raw) < replHeaderSizeV1 {
+		return ReplRecord{}, fmt.Errorf("%w: truncated replication record (%d bytes)", ErrCorruptedData, len(raw))
+	}
+	if string(raw[0:4]) != replMagic {
+		return ReplRecord{}, fmt.Errorf("%w: invalid replication record magic", ErrCorruptedData)
+	}
+
+	switch raw[4] {
+	case replFormatVersionV2:
+		if len(raw) < replHeaderSizeV2 {
+			return ReplRecord{}, fmt.Errorf("%w: truncated v2 replication record (%d bytes)", ErrCorruptedData, len(raw))
+		}
+		expectedCRC := binary.LittleEndian.Uint32(raw[33:37])
+		actualCRC := storage.ChecksumCRC32CChain(raw[5:33], raw[37:])
+		if actualCRC != expectedCRC {
+			return ReplRecord{}, fmt.Errorf("%w: v2 replication record CRC32C mismatch", ErrCorruptedData)
+		}
+		term := binary.LittleEndian.Uint64(raw[5:13])
+		if term == 0 {
+			term = 1
+		}
+		opCount := int(binary.LittleEndian.Uint32(raw[37:41]))
+		ops, err := decodeReplOpsBody(raw, replHeaderSizeV2, opCount)
+		if err != nil {
+			return ReplRecord{}, err
+		}
+		return ReplRecord{
+			Term:          term,
+			LSN:           binary.LittleEndian.Uint64(raw[13:21]),
+			TimestampNano: int64(binary.LittleEndian.Uint64(raw[21:29])),
+			PrevCRC32C:    binary.LittleEndian.Uint32(raw[29:33]),
+			CRC32C:        expectedCRC,
+			Ops:           ops,
+		}, nil
+
+	case replFormatVersionV1:
+		expectedCRC := binary.LittleEndian.Uint32(raw[21:25])
+		if actualCRC := storage.ChecksumCRC32C(raw[replHeaderSizeV1:]); actualCRC != expectedCRC {
+			return ReplRecord{}, fmt.Errorf("%w: v1 replication record CRC32C mismatch", ErrCorruptedData)
+		}
+		opCount := int(binary.LittleEndian.Uint32(raw[25:29]))
+		ops, err := decodeReplOpsBody(raw, replHeaderSizeV1, opCount)
+		if err != nil {
+			return ReplRecord{}, err
+		}
+		return ReplRecord{
+			Term:          1,
+			LSN:           binary.LittleEndian.Uint64(raw[5:13]),
+			TimestampNano: int64(binary.LittleEndian.Uint64(raw[13:21])),
+			PrevCRC32C:    0,
+			CRC32C:        expectedCRC,
+			Ops:           ops,
+		}, nil
+
+	default:
+		return ReplRecord{}, fmt.Errorf("%w: unsupported replication record version 0x%02x", ErrCorruptedData, raw[4])
+	}
 }
 
 // commitLogShard stores recent (colID+docKey) -> lastCommitSeq for O(1) MVCC write-write conflict detection.
@@ -183,12 +277,35 @@ type Engine struct {
 	// Replication LSN tracking: replMu is held ONLY for nanoseconds during LSN allocation
 	// and contiguous watermark advancement — NEVER across pebble.Sync fsync — so Pebble's
 	// native lock-free WAL Group Commit coalesces concurrent durable commits at full speed.
-	replEnabled  atomic.Bool
-	lastLSN      atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed or aborted)
-	replMu       sync.Mutex
-	nextAllocLSN uint64
-	replDone     map[uint64]bool
-	onReplHook   func(lsn uint64, recBytes []byte) error
+	replEnabled        atomic.Bool
+	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed or aborted)
+	replMu             sync.Mutex
+	nextAllocLSN       uint64
+	lastEncodedReplCRC uint32
+	lastAppliedReplCRC uint32
+	replDone           map[uint64]bool
+	onReplHook         func(lsn uint64, recBytes []byte) error
+
+	// S3/R2 object storage, encryption key, and latest verified backup LSN anchor for WAL retention pruning
+	objStore            *objstore.Client
+	backupEncKey        []byte
+	latestBackupBaseLSN atomic.Uint64
+
+	// v2.1 Open Core runtime control state: quotas, burst-safe disk tracking, suspension, and HA lease fencing.
+	quotaPtr            atomic.Pointer[RuntimeQuota]
+	suspendedPtr        atomic.Pointer[suspendedState]
+	leaseRequired       atomic.Bool
+	leaseMu             sync.RWMutex
+	lease               leaseState
+	diskUsageMu         sync.Mutex
+	lastDiskUsageSample time.Time
+	cachedDiskBytes     atomic.Int64
+	liveWriteDeltaBytes atomic.Int64
+
+	// Lock-free token bucket for MaxOpsPerSec enforcement
+	rateMu         sync.Mutex
+	rateTokens     float64
+	rateLastRefill time.Time
 }
 
 var (
@@ -246,17 +363,23 @@ func InitEngine(opts EngineOptions) error {
 	}
 
 	e := &Engine{
-		opts:       opts,
-		storage:    engStorage,
-		inFlight:   make(map[uint64]struct{}, 64),
-		replDone:   make(map[uint64]bool, 64),
-		onReplHook: opts.OnReplCommit,
+		opts:         opts,
+		storage:      engStorage,
+		inFlight:     make(map[uint64]struct{}, 64),
+		replDone:     make(map[uint64]bool, 64),
+		onReplHook:   opts.OnReplCommit,
+		objStore:     opts.ObjectStore,
+		backupEncKey: append([]byte(nil), opts.BackupEncryptionKey...),
 	}
 	e.role.Store(opts.Role)
-	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "")
+	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
+	e.leaseRequired.Store(opts.LeaseRequired)
+	e.quotaPtr.Store(&RuntimeQuota{})
+	e.rateLastRefill = time.Now()
 	for i := range e.commitLog {
 		e.commitLog[i].entries = make(map[string]uint64)
 	}
+	e.RefreshDiskBytes()
 
 	// Restore persisted last_lsn from MetaRepl and (on primary) the highest NSRepl record so
 	// LSNs and MVCC sequences never regress even after an abrupt crash during concurrent commits.
@@ -271,8 +394,16 @@ func InitEngine(opts EngineOptions) error {
 			UpperBound: storage.PrefixUpperBound([]byte{storage.NSRepl}),
 		}); itErr == nil {
 			if it.Last() && it.Valid() {
-				if maxReplLSN, ok := storage.DecodeReplLSN(it.Key()); ok && maxReplLSN > persistedLSN {
-					persistedLSN = maxReplLSN
+				if maxReplLSN, ok := storage.DecodeReplLSN(it.Key()); ok {
+					if maxReplLSN > persistedLSN {
+						persistedLSN = maxReplLSN
+					}
+					if maxReplLSN == persistedLSN {
+						if lastRec, decErr := DecodeReplRecord(it.Value()); decErr == nil {
+							e.lastEncodedReplCRC = lastRec.CRC32C
+							e.lastAppliedReplCRC = lastRec.CRC32C
+						}
+					}
 				}
 			}
 			_ = it.Close()
@@ -403,6 +534,8 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	e.replMu.Lock()
 	e.lastLSN.Store(baseLSN)
 	e.nextAllocLSN = baseLSN + 1
+	e.lastEncodedReplCRC = 0
+	e.lastAppliedReplCRC = 0
 	clear(e.replDone)
 	e.replMu.Unlock()
 	if baseLSN >= e.nextSeq.Load() {
@@ -411,15 +544,62 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	return nil
 }
 
-func (e *Engine) allocReplLSN() uint64 {
+// ObjectStore returns the configured zero-dependency S3/R2 client (or nil if local-only).
+func (e *Engine) ObjectStore() *objstore.Client {
+	e.mu.RLock()
+	c := e.objStore
+	e.mu.RUnlock()
+	return c
+}
+
+// BackupEncryptionKey returns a defensive copy of the 32-byte AES-256-GCM backup encryption key (nil if disabled).
+func (e *Engine) BackupEncryptionKey() []byte {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.backupEncKey) == 0 {
+		return nil
+	}
+	return append([]byte(nil), e.backupEncKey...)
+}
+
+// SetLatestVerifiedBackupLSN updates the highest base LSN backed up and verified (used as WAL retention pruning ceiling).
+func (e *Engine) SetLatestVerifiedBackupLSN(lsn uint64) {
+	for {
+		cur := e.latestBackupBaseLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if e.latestBackupBaseLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// LatestVerifiedBackupLSN returns the latest verified backup base LSN (0 if no backup has completed).
+func (e *Engine) LatestVerifiedBackupLSN() uint64 {
+	return e.latestBackupBaseLSN.Load()
+}
+
+func (e *Engine) allocAndEncodeReplRecord(ops []ReplOp) (uint64, []byte) {
+	term := e.Term()
+	nowNano := time.Now().UTC().UnixNano()
 	e.replMu.Lock()
 	lsn := e.nextAllocLSN
 	if lsn == 0 {
 		lsn = e.lastLSN.Load() + 1
 	}
 	e.nextAllocLSN = lsn + 1
+	prevCRC := e.lastEncodedReplCRC
+	recBytes, crc := EncodeReplRecordWithCRC(ReplRecord{
+		Term:          term,
+		LSN:           lsn,
+		TimestampNano: nowNano,
+		PrevCRC32C:    prevCRC,
+		Ops:           ops,
+	})
+	e.lastEncodedReplCRC = crc
 	e.replMu.Unlock()
-	return lsn
+	return lsn, recBytes
 }
 
 func (e *Engine) completeReplLSN(lsn uint64) (advanced bool, newLastLSN uint64, hook func(uint64, []byte) error) {
@@ -459,18 +639,284 @@ func (e *Engine) Stats() storage.EngineStats {
 	return s.Stats()
 }
 
-func (e *Engine) CheckWritable() error {
+// Metadata returns the current persisted storage EngineMetadata (including Term, ClusterID, BranchLSN).
+func (e *Engine) Metadata() storage.EngineMetadata {
+	s, err := e.Storage()
+	if err != nil {
+		return storage.EngineMetadata{Term: 1}
+	}
+	m := s.Metadata()
+	if m.Term == 0 {
+		m.Term = 1
+	}
+	return m
+}
+
+// Term returns the current replication/failover timeline term (>= 1).
+func (e *Engine) Term() uint64 {
+	return e.Metadata().Term
+}
+
+// SetLeaseRequired enables or disables mandatory HA primary lease verification.
+func (e *Engine) SetLeaseRequired(req bool) {
+	e.leaseRequired.Store(req)
+}
+
+// IsLeaseRequired reports whether primary writes require an active lease.
+func (e *Engine) IsLeaseRequired() bool {
+	return e.leaseRequired.Load()
+}
+
+// RenewLease validates term monotonicity and extends the primary fencing lease.
+func (e *Engine) RenewLease(term uint64, leaseID string, ttl time.Duration) error {
 	if !e.open.Load() {
 		return ErrEngineClosed
 	}
+	curTerm := e.Term()
+	if term < curTerm {
+		return fmt.Errorf("stale lease term %d < current term %d", term, curTerm)
+	}
+	if term > curTerm {
+		s, err := e.Storage()
+		if err != nil {
+			return err
+		}
+		if err := s.UpdateTerm(term); err != nil {
+			return err
+		}
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	e.leaseMu.Lock()
+	e.lease = leaseState{
+		term:      term,
+		leaseID:   leaseID,
+		expiresAt: time.Now().Add(ttl),
+	}
+	e.leaseMu.Unlock()
+	return nil
+}
+
+// Promote atomically advances the node's timeline to newTerm (> currentTerm), switches role to Primary
+// without process restart, and arms the primary lease.
+func (e *Engine) Promote(newTerm uint64, leaseID string, leaseTTL time.Duration) error {
+	if !e.open.Load() {
+		return ErrEngineClosed
+	}
+	curTerm := e.Term()
+	if newTerm <= curTerm {
+		return fmt.Errorf("promote requires new_term (%d) > current term (%d)", newTerm, curTerm)
+	}
+	s, err := e.Storage()
+	if err != nil {
+		return err
+	}
+	if err := s.UpdateTerm(newTerm); err != nil {
+		return err
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 15 * time.Second
+	}
+	e.leaseMu.Lock()
+	e.lease = leaseState{
+		term:      newTerm,
+		leaseID:   leaseID,
+		expiresAt: time.Now().Add(leaseTTL),
+	}
+	e.leaseMu.Unlock()
+	e.SetRole(RolePrimary)
+	return nil
+}
+
+// IsFenced reports whether this primary node has self-fenced due to an expired or mismatched lease.
+func (e *Engine) IsFenced() bool {
+	if !e.leaseRequired.Load() || e.IsReplica() {
+		return false
+	}
+	curTerm := e.Term()
+	e.leaseMu.RLock()
+	st := e.lease
+	e.leaseMu.RUnlock()
+	if st.expiresAt.IsZero() || st.term != curTerm || time.Now().After(st.expiresAt) {
+		return true
+	}
+	return false
+}
+
+// SetQuota atomically hot-reloads runtime resource quotas.
+func (e *Engine) SetQuota(q RuntimeQuota) {
+	cp := q
+	e.quotaPtr.Store(&cp)
+	e.rateMu.Lock()
+	if cp.MaxOpsPerSec > 0 {
+		e.rateTokens = float64(cp.MaxOpsPerSec)
+		e.rateLastRefill = time.Now()
+	}
+	e.rateMu.Unlock()
+}
+
+// GetQuota returns the active RuntimeQuota snapshot.
+func (e *Engine) GetQuota() RuntimeQuota {
+	if p := e.quotaPtr.Load(); p != nil {
+		return *p
+	}
+	return RuntimeQuota{}
+}
+
+// Suspend transitions the engine into suspended state ("billing" -> retryable=false, "scale_to_zero" -> retryable=true).
+func (e *Engine) Suspend(reason string) {
+	norm := reason
+	if norm == "" {
+		norm = "scale_to_zero"
+	}
+	retryable := norm != "billing"
+	e.suspendedPtr.Store(&suspendedState{
+		reason:    norm,
+		retryable: retryable,
+	})
+}
+
+// Resume clears the suspended state immediately.
+func (e *Engine) Resume() {
+	e.suspendedPtr.Store(nil)
+}
+
+// IsSuspended returns (suspended, reason, retryable).
+func (e *Engine) IsSuspended() (bool, string, bool) {
+	if st := e.suspendedPtr.Load(); st != nil {
+		return true, st.reason, st.retryable
+	}
+	return false, "", false
+}
+
+// CheckActive verifies the engine is open and not suspended.
+func (e *Engine) CheckActive() error {
+	if !e.open.Load() {
+		return ErrEngineClosed
+	}
+	if st := e.suspendedPtr.Load(); st != nil {
+		obs.Global.SuspendedRejections.Add(1)
+		return &TenantSuspendedError{Reason: st.reason, Retryable: st.retryable}
+	}
+	return nil
+}
+
+// CheckRateLimit enforces RuntimeQuota.MaxOpsPerSec via a token bucket.
+func (e *Engine) CheckRateLimit() error {
+	q := e.GetQuota()
+	if q.MaxOpsPerSec <= 0 {
+		return nil
+	}
+	now := time.Now()
+	rate := float64(q.MaxOpsPerSec)
+	burst := rate
+	if burst < 1 {
+		burst = 1
+	}
+
+	e.rateMu.Lock()
+	elapsed := now.Sub(e.rateLastRefill).Seconds()
+	if elapsed > 0 {
+		e.rateTokens += elapsed * rate
+		if e.rateTokens > burst {
+			e.rateTokens = burst
+		}
+		e.rateLastRefill = now
+	}
+	if e.rateTokens < 1.0 {
+		e.rateMu.Unlock()
+		obs.Global.RateLimitRejections.Add(1)
+		return ErrRateLimited
+	}
+	e.rateTokens -= 1.0
+	e.rateMu.Unlock()
+	return nil
+}
+
+// RefreshDiskBytes forces an immediate sample of SSTable + MemTable usage and resets liveWriteDeltaBytes.
+func (e *Engine) RefreshDiskBytes() int64 {
+	s, err := e.Storage()
+	if err != nil {
+		return e.cachedDiskBytes.Load()
+	}
+	e.diskUsageMu.Lock()
+	st := s.Stats()
+	total := st.DiskBytes + int64(st.MemTableBytes)
+	e.cachedDiskBytes.Store(total)
+	e.liveWriteDeltaBytes.Store(0)
+	e.lastDiskUsageSample = time.Now()
+	e.diskUsageMu.Unlock()
+	return total
+}
+
+// EffectiveDiskBytes returns cachedDiskBytes + liveWriteDeltaBytes, refreshing from Pebble at most every 1s
+// so bursts into MemTable between refreshes are accounted immediately with zero blind spot.
+func (e *Engine) EffectiveDiskBytes() int64 {
+	e.diskUsageMu.Lock()
+	needRefresh := time.Since(e.lastDiskUsageSample) >= time.Second
+	e.diskUsageMu.Unlock()
+	if needRefresh {
+		e.RefreshDiskBytes()
+	}
+	delta := e.liveWriteDeltaBytes.Load()
+	if delta < 0 {
+		delta = 0
+	}
+	return e.cachedDiskBytes.Load() + delta
+}
+
+func (e *Engine) addLiveWriteDelta(delta int64) {
+	if delta > 0 {
+		e.liveWriteDeltaBytes.Add(delta)
+		obs.Global.LogicalBytesWritten.Add(uint64(delta))
+	}
+}
+
+// CheckWritable verifies the node can execute mutations (including space-freeing deletes/compactions).
+// Does NOT enforce MaxDiskBytes so tenants over disk quota can still delete records/collections and compact!
+func (e *Engine) CheckWritable() error {
+	if err := e.CheckActive(); err != nil {
+		return err
+	}
 	if e.IsReplica() {
 		return ErrReadOnlyReplica
+	}
+	if e.IsFenced() {
+		obs.Global.FencedRejections.Add(1)
+		return ErrFencedPrimary
+	}
+	q := e.GetQuota()
+	if q.ReadOnly {
+		obs.Global.QuotaRejections.Add(1)
+		return &QuotaExceededError{Resource: "write_access", Reason: "read_only_enforced"}
 	}
 	s, err := e.Storage()
 	if err != nil {
 		return err
 	}
 	return s.CheckDiskSpace()
+}
+
+// CheckQuotaForGrowth verifies CheckWritable() AND enforces RuntimeQuota.MaxDiskBytes on space-growing writes.
+func (e *Engine) CheckQuotaForGrowth() error {
+	if err := e.CheckWritable(); err != nil {
+		return err
+	}
+	q := e.GetQuota()
+	if q.MaxDiskBytes > 0 {
+		cur := e.EffectiveDiskBytes()
+		if cur >= q.MaxDiskBytes {
+			obs.Global.QuotaRejections.Add(1)
+			return &QuotaExceededError{
+				Resource: "disk",
+				Reason:   "max_disk_bytes_exceeded",
+				Current:  cur,
+				Limit:    q.MaxDiskBytes,
+			}
+		}
+	}
+	return nil
 }
 
 // =========================================================================
@@ -697,17 +1143,16 @@ func (tb *TrackedBatch) Count() int { return tb.batch.Count() }
 // NEVER across pebble.Sync, allowing Pebble's native WAL Group Commit to coalesce
 // concurrent durable commits across all worker goroutines!
 func (tb *TrackedBatch) Commit(ctx context.Context) error {
+	estBytes := int64(tb.batch.EstimatedBytes())
 	if !tb.track || len(tb.replOps) == 0 {
-		return tb.batch.Commit(ctx, storage.SyncDurable)
+		if err := tb.batch.Commit(ctx, storage.SyncDurable); err != nil {
+			return err
+		}
+		tb.engine.addLiveWriteDelta(estBytes)
+		return nil
 	}
 
-	lsn := tb.engine.allocReplLSN()
-	rec := ReplRecord{
-		LSN:           lsn,
-		TimestampNano: time.Now().UTC().UnixNano(),
-		Ops:           tb.replOps,
-	}
-	recBytes := EncodeReplRecord(rec)
+	lsn, recBytes := tb.engine.allocAndEncodeReplRecord(tb.replOps)
 	if err := tb.batch.Set(storage.EncodeReplKey(lsn), recBytes); err != nil {
 		tb.engine.completeReplLSN(lsn)
 		return err
@@ -718,6 +1163,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		tb.engine.completeReplLSN(lsn)
 		return err
 	}
+	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)))
 
 	_, newLastLSN, hook := tb.engine.completeReplLSN(lsn)
 	if hook != nil {
@@ -736,8 +1182,19 @@ func (tb *TrackedBatch) Close() error {
 	return tb.batch.Close()
 }
 
-// ApplyReplRecord applies a received ReplRecord idempotently on a replica (or during PITR replay).
+// ApplyReplRecord applies a received ReplRecord on a live replica, strictly enforcing timeline Term
+// and PrevCRC32C chain continuity (returning ErrReplDivergence to trigger clean snapshot resync on mismatch).
 func (e *Engine) ApplyReplRecord(ctx context.Context, raw []byte) (ReplRecord, error) {
+	return e.applyReplRecordInternal(ctx, raw, false)
+}
+
+// ApplyReplRecordPITR applies an archived ReplRecord during PITR WAL replay, allowing monotonic Term advancement
+// across historical failovers while still enforcing PrevCRC32C chain integrity.
+func (e *Engine) ApplyReplRecordPITR(ctx context.Context, raw []byte) (ReplRecord, error) {
+	return e.applyReplRecordInternal(ctx, raw, true)
+}
+
+func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowTermAdvance bool) (ReplRecord, error) {
 	rec, err := DecodeReplRecord(raw)
 	if err != nil {
 		return ReplRecord{}, err
@@ -746,6 +1203,31 @@ func (e *Engine) ApplyReplRecord(ctx context.Context, raw []byte) (ReplRecord, e
 	if err != nil {
 		return ReplRecord{}, err
 	}
+
+	localTerm := e.Term()
+	if rec.Term > 0 {
+		if rec.Term < localTerm {
+			return ReplRecord{}, fmt.Errorf("%w: record term %d < local term %d (LSN %d)", ErrReplDivergence, rec.Term, localTerm, rec.LSN)
+		}
+		if rec.Term > localTerm {
+			if !allowTermAdvance {
+				return ReplRecord{}, fmt.Errorf("%w: record term %d > replica local term %d without base snapshot resync", ErrReplDivergence, rec.Term, localTerm)
+			}
+			if err := s.UpdateTerm(rec.Term); err != nil {
+				return ReplRecord{}, err
+			}
+		}
+	}
+
+	e.replMu.Lock()
+	prevLSN := e.lastLSN.Load()
+	prevCRC := e.lastAppliedReplCRC
+	e.replMu.Unlock()
+
+	if rec.LSN == prevLSN+1 && prevCRC != 0 && rec.PrevCRC32C != 0 && rec.PrevCRC32C != prevCRC {
+		return ReplRecord{}, fmt.Errorf("%w: PrevCRC32C mismatch at LSN %d (expected 0x%08x, got 0x%08x)", ErrReplDivergence, rec.LSN, prevCRC, rec.PrevCRC32C)
+	}
+
 	b := s.NewBatch(false)
 	defer b.Close()
 
@@ -775,6 +1257,8 @@ func (e *Engine) ApplyReplRecord(ctx context.Context, raw []byte) (ReplRecord, e
 	}
 	e.replMu.Lock()
 	e.lastLSN.Store(rec.LSN)
+	e.lastAppliedReplCRC = rec.CRC32C
+	e.lastEncodedReplCRC = rec.CRC32C
 	if rec.LSN+1 > e.nextAllocLSN {
 		e.nextAllocLSN = rec.LSN + 1
 	}

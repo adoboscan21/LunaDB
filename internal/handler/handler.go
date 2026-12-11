@@ -258,6 +258,19 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			continue
 		}
 
+		// Suspension & rate-limit gate: allow CmdHello above so clients negotiate structured_errors,
+		// then reject commands immediately if the instance is suspended or rate-limited.
+		if eng := store.GetEngine(); eng != nil {
+			if suspErr := eng.CheckActive(); suspErr != nil {
+				if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+					_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+					h.CurrentTransactionID = ""
+				}
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", suspErr), suspErr)
+				return
+			}
+		}
+
 		if cmdType == protocol.CmdAuthenticate {
 			h.handleAuthenticate(wr, conn)
 			if wr.err != nil {
@@ -285,6 +298,19 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			slog.Warn("Closing invalidated user session", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Session invalidated.", nil)
 			return
+		}
+
+		// Framing-safe dynamic ops/sec rate-limiter: consumes the exact command payload before returning
+		// ERR_RATE_LIMITED (retryable=true) so the persistent TLS connection stays 100% synchronized.
+		if eng := store.GetEngine(); eng != nil {
+			if rlErr := eng.CheckRateLimit(); rlErr != nil {
+				if dErr := protocol.DiscardCommandPayload(wr, cmdType); dErr != nil {
+					slog.Warn("Closing connection due to payload read error during rate limit", "remote_addr", remoteAddr, "error", dErr)
+					return
+				}
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", rlErr), rlErr)
+				continue
+			}
 		}
 
 		switch cmdType {

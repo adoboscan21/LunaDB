@@ -112,18 +112,30 @@ type EngineStats struct {
 	DiskSpaceConstrained bool
 }
 
-// EngineMetadata is persisted in data/system_metadata.json (v2 format).
+// EngineMetadata is persisted in data/system_metadata.json (v2/v2.1 format).
 type EngineMetadata struct {
-	FormatVersion int       `json:"format_version"`
-	Engine        string    `json:"engine"`
-	ClusterID     string    `json:"cluster_id"`
-	CreatedAt     time.Time `json:"created_at"`
+	FormatVersion   int       `json:"format_version"`
+	Engine          string    `json:"engine"`
+	ClusterID       string    `json:"cluster_id"`
+	Term            uint64    `json:"term,omitempty"`
+	ParentClusterID string    `json:"parent_cluster_id,omitempty"`
+	BranchLSN       uint64    `json:"branch_lsn,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// BranchReinitSpec is an optional JSON marker placed at DataDir/.reinit_branch after cloning a filesystem snapshot.
+type BranchReinitSpec struct {
+	NewClusterID    string `json:"new_cluster_id,omitempty"`
+	ParentClusterID string `json:"parent_cluster_id,omitempty"`
+	BranchLSN       uint64 `json:"branch_lsn,omitempty"`
 }
 
 // StorageEngine decouples LunaDB's store, MVCC, indexing, and query layers from the underlying LSM engine.
 type StorageEngine interface {
 	DataDir() string
 	ClusterID() string
+	Metadata() EngineMetadata
+	UpdateTerm(newTerm uint64) error
 	Get(ctx context.Context, key []byte) ([]byte, bool, error)
 	NewSnapshot(ctx context.Context) (Snapshot, error)
 	NewBatch(indexed bool) WriteBatch

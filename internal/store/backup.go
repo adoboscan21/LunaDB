@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -9,27 +10,40 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 
+	"lunadb/internal/objstore"
 	"lunadb/internal/storage"
 )
 
-// RestoreOptions configures full or Point-in-Time Recovery (PITR) restoration.
+// RestoreOptions configures full or Point-in-Time Recovery (PITR) restoration from local and/or S3 WAL archives.
 type RestoreOptions struct {
-	WALArchiveDir string    // Optional directory containing archived .lwal.zst segments
-	TargetTime    time.Time // Optional PITR stop timestamp (UTC); zero = replay all archived segments
-	TargetLSN     uint64    // Optional PITR stop LSN; 0 = ignore LSN ceiling
+	WALArchiveDir string           // Optional local directory containing archived .lwal.zst[.enc] segments
+	ObjectStore   *objstore.Client // Optional S3/R2 client containing archived WAL segments under <prefix>/wal/
+	EncryptionKey []byte           // Optional 32-byte AES-256-GCM key for decrypting .enc backups/segments
+	TargetTime    time.Time        // Optional PITR stop timestamp (UTC); zero = replay all archived segments
+	TargetLSN     uint64           // Optional PITR stop LSN; 0 = ignore LSN ceiling
 }
 
 // CreateBackup creates a 100% online, non-blocking standalone .tar.zst backup archive with SHA-256 manifest.
 // Uses Pebble Checkpoint() ONLY as an ephemeral hardlink snapshot and removes the temp dir immediately
-// after archiving so primary restarts can never invalidate the backup!
+// after archiving so primary restarts can never invalidate the backup.
+// NOTE: CreateBackup always writes an unencrypted .tar.zst (used by local backups without encryption key
+// and by internal Primary -> Replica wire snapshot frames). Use CreateEncryptedOrPlainLocalBackup or
+// CreateBackupToS3 when optional AES-256-GCM encryption at rest is desired.
 func CreateBackup(destArchivePath string) (*storage.BackupManifest, error) {
+	return CreateEncryptedOrPlainLocalBackup(destArchivePath, nil)
+}
+
+// CreateEncryptedOrPlainLocalBackup creates an online local .tar.zst (or LENC AES-256-GCM encrypted) backup.
+func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*storage.BackupManifest, error) {
 	if strings.TrimSpace(destArchivePath) == "" {
 		return nil, fmt.Errorf("%w: empty destination backup path", ErrInvalidBackup)
 	}
@@ -52,20 +66,186 @@ func CreateBackup(destArchivePath string) (*storage.BackupManifest, error) {
 	tmpCkptDir := filepath.Join(tmpParent, fmt.Sprintf("ckpt_%d", time.Now().UnixNano()))
 	defer func() { _ = os.RemoveAll(tmpCkptDir) }()
 
-	// Non-blocking Pebble Checkpoint (zero Stop-The-World!)
 	baseLSN := eng.LastLSN()
+	term := eng.Term()
 	if _, err := engStorage.Checkpoint(context.Background(), tmpCkptDir); err != nil {
 		return nil, fmt.Errorf("checkpoint failed: %w", err)
 	}
 
-	manifest, err := storage.ArchiveDirTarZstd(tmpCkptDir, destArchivePath, eng.ClusterID(), baseLSN)
-	if err != nil {
-		return nil, fmt.Errorf("failed to archive backup: %w", err)
+	if len(encKey) == 0 {
+		manifest, err := storage.ArchiveDirTarZstdWithTerm(tmpCkptDir, destArchivePath, eng.ClusterID(), term, baseLSN)
+		if err != nil {
+			return nil, fmt.Errorf("failed to archive backup: %w", err)
+		}
+		eng.SetLatestVerifiedBackupLSN(baseLSN)
+		return manifest, nil
 	}
+
+	destDir := filepath.Dir(destArchivePath)
+	if err := os.MkdirAll(destDir, 0750); err != nil {
+		return nil, err
+	}
+	tmpFile, err := os.CreateTemp(destDir, ".lunadb_enc_backup_*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	ew, err := objstore.NewEncryptWriter(tmpFile, encKey, objstore.DefaultChunkSz)
+	if err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	manifest, err := storage.StreamDirTarZstdWithTerm(tmpCkptDir, ew, eng.ClusterID(), term, baseLSN)
+	if err != nil {
+		_ = ew.Close()
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := ew.Close(); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, destArchivePath); err != nil {
+		return nil, err
+	}
+	if err := storage.SyncParentDir(destArchivePath); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	eng.SetLatestVerifiedBackupLSN(baseLSN)
 	return manifest, nil
 }
 
-// RestoreBackup pre-validates a .tar.zst backup archive (SHA-256 of every file), atomically replaces
+// CreateBackupToS3 streams a live Pebble Checkpoint directly into S3/R2/MinIO over an io.Pipe()
+// (Checkpoint hardlinks -> StreamDirTarZstdWithTerm -> optional chunked AES-256-GCM -> 5 MiB Multipart Upload)
+// with ZERO duplicate .tar.zst archive written to local disk.
+func CreateBackupToS3(ctx context.Context, client *objstore.Client, encKey []byte) (string, *storage.BackupManifest, error) {
+	if client == nil {
+		return "", nil, fmt.Errorf("%w: object storage client is nil", ErrInvalidBackup)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	eng := GetEngine()
+	if eng == nil {
+		return "", nil, ErrEngineClosed
+	}
+	engStorage, err := eng.Storage()
+	if err != nil {
+		return "", nil, err
+	}
+
+	tmpParent := filepath.Join(eng.DataDir(), "tmp")
+	if err := os.MkdirAll(tmpParent, 0750); err != nil {
+		return "", nil, err
+	}
+	now := time.Now().UTC()
+	tmpCkptDir := filepath.Join(tmpParent, fmt.Sprintf("ckpt_s3_%d", now.UnixNano()))
+	defer func() { _ = os.RemoveAll(tmpCkptDir) }()
+
+	baseLSN := eng.LastLSN()
+	term := eng.Term()
+	clusterID := eng.ClusterID()
+	if _, err := engStorage.Checkpoint(ctx, tmpCkptDir); err != nil {
+		return "", nil, fmt.Errorf("checkpoint failed: %w", err)
+	}
+
+	ext := ".tar.zst"
+	if len(encKey) > 0 {
+		ext = ".tar.zst.enc"
+	}
+	relKey := path.Join(
+		"backups",
+		clusterID,
+		fmt.Sprintf("backup_term_%08d_lsn_%016d_%s_%06d%s", term, baseLSN, now.Format("20060102_150405"), now.Nanosecond()/1000, ext),
+	)
+	s3Key := client.JoinKey(relKey)
+
+	pr, pw := io.Pipe()
+	type prodResult struct {
+		manifest *storage.BackupManifest
+		err      error
+	}
+	prodCh := make(chan prodResult, 1)
+
+	go func() {
+		var dst io.Writer = pw
+		var ew io.WriteCloser
+		if len(encKey) > 0 {
+			var eErr error
+			ew, eErr = objstore.NewEncryptWriter(pw, encKey, objstore.DefaultChunkSz)
+			if eErr != nil {
+				_ = pw.CloseWithError(eErr)
+				prodCh <- prodResult{err: eErr}
+				return
+			}
+			dst = ew
+		}
+		m, sErr := storage.StreamDirTarZstdWithTerm(tmpCkptDir, dst, clusterID, term, baseLSN)
+		if sErr != nil {
+			if ew != nil {
+				_ = ew.Close()
+			}
+			_ = pw.CloseWithError(sErr)
+			prodCh <- prodResult{err: sErr}
+			return
+		}
+		if ew != nil {
+			if cErr := ew.Close(); cErr != nil {
+				_ = pw.CloseWithError(cErr)
+				prodCh <- prodResult{err: cErr}
+				return
+			}
+		}
+		_ = pw.Close()
+		prodCh <- prodResult{manifest: m}
+	}()
+
+	_, upErr := client.UploadStream(ctx, s3Key, pr, objstore.DefaultPartSize)
+	_ = pr.Close()
+	prRes := <-prodCh
+	if upErr != nil {
+		return "", nil, fmt.Errorf("S3 backup upload failed: %w", upErr)
+	}
+	if prRes.err != nil {
+		return "", nil, fmt.Errorf("S3 backup stream producer failed: %w", prRes.err)
+	}
+	eng.SetLatestVerifiedBackupLSN(baseLSN)
+	return s3Key, prRes.manifest, nil
+}
+
+func wrapOptionalDecryptReader(r io.Reader, encKey []byte) (io.Reader, error) {
+	if len(encKey) == 0 {
+		return r, nil
+	}
+	// Auto-detect "LENC" header so unencrypted archives also work seamlessly if mixed during migration!
+	var magic [4]byte
+	n, err := io.ReadFull(r, magic[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	combined := io.MultiReader(bytes.NewReader(magic[:n]), r)
+	if n == 4 && string(magic[:]) == "LENC" {
+		return objstore.NewDecryptReader(combined, encKey)
+	}
+	return combined, nil
+}
+
+// RestoreBackup pre-validates a local .tar.zst[.enc] backup archive (SHA-256 of every file), atomically replaces
 // the active Pebble data directory, replays optional PITR WAL segments up to TargetTime/TargetLSN,
 // and reloads CollectionManager.
 func RestoreBackup(archivePath string, opts RestoreOptions) error {
@@ -75,12 +255,62 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 	}
 	defer f.Close()
 
+	encKey := opts.EncryptionKey
+	if len(encKey) == 0 {
+		if eng := GetEngine(); eng != nil {
+			encKey = eng.BackupEncryptionKey()
+		}
+	}
+	opts.EncryptionKey = encKey
+	return RestoreBackupFromReader(context.Background(), f, opts)
+}
+
+// RestoreBackupFromS3 streams and verifies a backup directly from S3/R2/MinIO (with optional AES-256-GCM decryption)
+// and replays optional S3 and/or local PITR WAL segments up to opts.TargetTime / opts.TargetLSN.
+func RestoreBackupFromS3(ctx context.Context, client *objstore.Client, s3Key string, opts RestoreOptions) error {
+	if client == nil {
+		return fmt.Errorf("%w: S3 object storage client is nil", ErrInvalidBackup)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanKey := strings.TrimSpace(strings.TrimPrefix(s3Key, "s3://"))
+	if bktPrefix := client.Bucket() + "/"; strings.HasPrefix(cleanKey, bktPrefix) {
+		cleanKey = strings.TrimPrefix(cleanKey, bktPrefix)
+	}
+	rc, _, err := client.GetObject(ctx, cleanKey)
+	if err != nil {
+		return fmt.Errorf("%w: failed downloading S3 backup '%s': %v", ErrInvalidBackup, cleanKey, err)
+	}
+	defer rc.Close()
+
+	if opts.ObjectStore == nil && (!opts.TargetTime.IsZero() || opts.TargetLSN > 0) {
+		opts.ObjectStore = client
+	}
+	if len(opts.EncryptionKey) == 0 {
+		if eng := GetEngine(); eng != nil {
+			opts.EncryptionKey = eng.BackupEncryptionKey()
+		}
+	}
+	return RestoreBackupFromReader(ctx, rc, opts)
+}
+
+// RestoreBackupFromReader restores a .tar.zst (or LENC encrypted .tar.zst.enc) stream atomically with PITR replay.
+func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	eng := GetEngine()
 	if eng == nil {
 		return ErrEngineClosed
 	}
 	savedOpts := eng.opts
 	dataDir := eng.DataDir()
+
+	streamReader, err := wrapOptionalDecryptReader(src, opts.EncryptionKey)
+	if err != nil {
+		return fmt.Errorf("%w: backup decryption init failed: %v", ErrInvalidBackup, err)
+	}
 
 	// 1. Pre-extract and verify every file's SHA-256 in an isolated staging dir BEFORE touching live DB!
 	stagingRoot := filepath.Join(dataDir, fmt.Sprintf(".restore_staging_%d", time.Now().UnixNano()))
@@ -92,16 +322,20 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 		}
 	}()
 
-	manifest, err := storage.ExtractAndVerifyTarZstd(f, stagingPebble)
+	manifest, err := storage.ExtractAndVerifyTarZstd(streamReader, stagingPebble)
 	if err != nil {
 		return fmt.Errorf("%w: backup verification failed: %v", ErrInvalidBackup, err)
 	}
 
-	// Write v2 system_metadata.json into staging so it can be verified standalone.
+	restoredTerm := manifest.Term
+	if restoredTerm == 0 {
+		restoredTerm = 1
+	}
 	meta := storage.EngineMetadata{
 		FormatVersion: 2,
 		Engine:        "pebble",
 		ClusterID:     manifest.ClusterID,
+		Term:          restoredTerm,
 		CreatedAt:     manifest.CreatedAt,
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
@@ -128,7 +362,6 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 	}
 
 	if err := os.Rename(stagingPebble, livePebble); err != nil {
-		// Roll back old directory cleanly on swap failure!
 		_ = os.Rename(backupOldPebble, livePebble)
 		_ = InitEngine(savedOpts)
 		return fmt.Errorf("failed to swap restored pebble dir into place: %w", err)
@@ -143,17 +376,28 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 	if err := InitEngine(savedOpts); err != nil {
 		return fmt.Errorf("failed to reopen restored engine: %w", err)
 	}
-	if err := GetEngine().ResetLSNToBase(manifest.BaseLSN); err != nil {
+	newEng := GetEngine()
+	if err := newEng.ResetLSNToBase(manifest.BaseLSN); err != nil {
 		return fmt.Errorf("failed to align restored engine LSN to base %d: %w", manifest.BaseLSN, err)
 	}
+	newEng.SetLatestVerifiedBackupLSN(manifest.BaseLSN)
 
-	// 4. Optional PITR WAL segment replay from manifest.BaseLSN+1 up to TargetTime / TargetLSN
+	// 4. Optional PITR WAL segment replay from manifest.BaseLSN+1 up to TargetTime / TargetLSN (S3 and/or local)
+	if opts.ObjectStore != nil {
+		replayedS3, s3Err := replayS3PITRSegments(ctx, newEng, opts.ObjectStore, manifest.ClusterID, manifest.BaseLSN, opts.EncryptionKey, opts.TargetTime, opts.TargetLSN)
+		if s3Err != nil {
+			return fmt.Errorf("S3 PITR WAL replay failed: %w", s3Err)
+		}
+		if replayedS3 > 0 {
+			slog.Info("S3 PITR WAL replay completed", "base_lsn", manifest.BaseLSN, "records_replayed", replayedS3, "final_lsn", newEng.LastLSN())
+		}
+	}
 	if opts.WALArchiveDir != "" {
-		replayed, replayErr := replayPITRSegments(GetEngine(), opts.WALArchiveDir, manifest.BaseLSN, opts.TargetTime, opts.TargetLSN)
+		replayed, replayErr := replayPITRSegments(newEng, opts.WALArchiveDir, newEng.LastLSN(), opts.EncryptionKey, opts.TargetTime, opts.TargetLSN)
 		if replayErr != nil {
 			return fmt.Errorf("PITR WAL replay failed: %w", replayErr)
 		}
-		slog.Info("PITR WAL replay completed", "base_lsn", manifest.BaseLSN, "records_replayed", replayed, "final_lsn", GetEngine().LastLSN())
+		slog.Info("PITR WAL replay completed", "base_lsn", manifest.BaseLSN, "records_replayed", replayed, "final_lsn", newEng.LastLSN())
 	}
 
 	// 5. Reload CollectionManager cleanly
@@ -161,7 +405,7 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 	cm := activeCM
 	activeManagersMu.Unlock()
 	if cm != nil {
-		if err := cm.ReloadFromDisk(GetEngine()); err != nil {
+		if err := cm.ReloadFromDisk(newEng); err != nil {
 			return fmt.Errorf("failed to reload catalog after restore: %w", err)
 		}
 	}
@@ -169,79 +413,122 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 }
 
 // =========================================================================
-// PITR WAL ARCHIVE SEGMENT READER / WRITER (.lwal.zst)
+// PITR WAL ARCHIVE SEGMENT READER / WRITER / RETENTION (.lwal.zst[.enc])
 // =========================================================================
 
-// WriteWALArchiveSegment writes a contiguous slice of encoded ReplRecords into a compressed .lwal.zst file
-// atomically (temp file + fsync + rename + dir.Sync).
-func WriteWALArchiveSegment(archiveDir string, startLSN, endLSN uint64, encodedRecords [][]byte) (string, error) {
-	if err := os.MkdirAll(archiveDir, 0750); err != nil {
-		return "", err
-	}
-	destName := fmt.Sprintf("lsn_%016d_%016d.lwal.zst", startLSN, endLSN)
-	destPath := filepath.Join(archiveDir, destName)
-
-	tmpFile, err := os.CreateTemp(archiveDir, ".lwal_tmp_*.zst")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+// EncodeWALArchiveSegmentBytes serializes a slice of encoded ReplRecords into zstd-compressed .lwal.zst bytes
+// (optionally wrapped in chunked AES-256-GCM "LENC" when encKey is non-empty).
+func EncodeWALArchiveSegmentBytes(encodedRecords [][]byte, encKey []byte) ([]byte, error) {
+	var rawBuf bytes.Buffer
+	var dst io.Writer = &rawBuf
+	var ew io.WriteCloser
+	if len(encKey) > 0 {
+		var err error
+		ew, err = objstore.NewEncryptWriter(&rawBuf, encKey, objstore.DefaultChunkSz)
+		if err != nil {
+			return nil, err
 		}
-	}()
+		dst = ew
+	}
 
-	zw, err := zstd.NewWriter(tmpFile)
+	zw, err := zstd.NewWriter(dst)
 	if err != nil {
-		_ = tmpFile.Close()
-		return "", err
+		if ew != nil {
+			_ = ew.Close()
+		}
+		return nil, err
 	}
 	var lenBuf [4]byte
 	for _, rec := range encodedRecords {
 		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(rec)))
 		if _, err := zw.Write(lenBuf[:]); err != nil {
 			_ = zw.Close()
-			_ = tmpFile.Close()
-			return "", err
+			if ew != nil {
+				_ = ew.Close()
+			}
+			return nil, err
 		}
 		if _, err := zw.Write(rec); err != nil {
 			_ = zw.Close()
-			_ = tmpFile.Close()
-			return "", err
+			if ew != nil {
+				_ = ew.Close()
+			}
+			return nil, err
 		}
 	}
 	if err := zw.Close(); err != nil {
-		_ = tmpFile.Close()
+		if ew != nil {
+			_ = ew.Close()
+		}
+		return nil, err
+	}
+	if ew != nil {
+		if err := ew.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return rawBuf.Bytes(), nil
+}
+
+// WriteWALArchiveSegment writes a contiguous slice of encoded ReplRecords into a compressed .lwal.zst file
+// atomically (temp file + fsync + rename + dir.Sync).
+func WriteWALArchiveSegment(archiveDir string, startLSN, endLSN uint64, encodedRecords [][]byte) (string, error) {
+	return WriteWALArchiveSegmentEx(archiveDir, 0, startLSN, endLSN, encodedRecords, nil)
+}
+
+// WriteWALArchiveSegmentEx writes a .lwal.zst (or .lwal.zst.enc) segment atomically to archiveDir.
+func WriteWALArchiveSegmentEx(archiveDir string, term, startLSN, endLSN uint64, encodedRecords [][]byte, encKey []byte) (string, error) {
+	if err := os.MkdirAll(archiveDir, 0750); err != nil {
 		return "", err
 	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
+	ext := ".lwal.zst"
+	if len(encKey) > 0 {
+		ext = ".lwal.zst.enc"
+	}
+	var destName string
+	if term > 0 {
+		destName = fmt.Sprintf("term_%08d_lsn_%016d_%016d%s", term, startLSN, endLSN, ext)
+	} else {
+		destName = fmt.Sprintf("lsn_%016d_%016d%s", startLSN, endLSN, ext)
+	}
+	destPath := filepath.Join(archiveDir, destName)
+
+	segBytes, err := EncodeWALArchiveSegmentBytes(encodedRecords, encKey)
+	if err != nil {
 		return "", err
 	}
-	if err := tmpFile.Close(); err != nil {
+	if err := storage.AtomicWriteFile(destPath, segBytes, 0640); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		return "", err
-	}
-	if err := storage.SyncParentDir(destPath); err != nil {
-		return "", err
-	}
-	cleanup = false
 	return destPath, nil
 }
 
-// ReadWALArchiveSegment reads all CRC32C-validated encoded ReplRecords from a .lwal.zst archive segment.
+// ReadWALArchiveSegment reads all CRC32C-validated encoded ReplRecords from a local .lwal.zst[.enc] segment.
 func ReadWALArchiveSegment(segPath string) ([][]byte, error) {
+	var encKey []byte
+	if eng := GetEngine(); eng != nil {
+		encKey = eng.BackupEncryptionKey()
+	}
+	return ReadWALArchiveSegmentWithKey(segPath, encKey)
+}
+
+// ReadWALArchiveSegmentWithKey reads a local .lwal.zst[.enc] segment using optional AES-256-GCM encKey.
+func ReadWALArchiveSegmentWithKey(segPath string, encKey []byte) ([][]byte, error) {
 	f, err := os.Open(segPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return ReadWALArchiveSegmentFromReader(f, encKey, segPath)
+}
 
-	zr, err := zstd.NewReader(f)
+// ReadWALArchiveSegmentFromReader decodes a .lwal.zst[.enc] stream from any io.Reader.
+func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string) ([][]byte, error) {
+	decSrc, err := wrapOptionalDecryptReader(src, encKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed decrypting WAL segment '%s': %v", ErrCorruptedData, label, err)
+	}
+	zr, err := zstd.NewReader(decSrc)
 	if err != nil {
 		return nil, err
 	}
@@ -255,22 +542,81 @@ func ReadWALArchiveSegment(segPath string) ([][]byte, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: truncated segment length prefix in '%s': %v", ErrCorruptedData, segPath, err)
+			return nil, fmt.Errorf("%w: truncated segment length prefix in '%s': %v", ErrCorruptedData, label, err)
 		}
 		recLen := binary.LittleEndian.Uint32(lenBuf[:])
 		if recLen == 0 || recLen > 128*1024*1024 {
-			return nil, fmt.Errorf("%w: invalid record length %d in '%s'", ErrCorruptedData, recLen, segPath)
+			return nil, fmt.Errorf("%w: invalid record length %d in '%s'", ErrCorruptedData, recLen, label)
 		}
 		rec := make([]byte, recLen)
 		if _, err := io.ReadFull(zr, rec); err != nil {
-			return nil, fmt.Errorf("%w: truncated record body in '%s': %v", ErrCorruptedData, segPath, err)
+			return nil, fmt.Errorf("%w: truncated record body in '%s': %v", ErrCorruptedData, label, err)
 		}
 		out = append(out, rec)
 	}
 	return out, nil
 }
 
-func replayPITRSegments(eng *Engine, archiveDir string, baseLSN uint64, targetTime time.Time, targetLSN uint64) (int, error) {
+// ParseWALSegmentLSNBounds extracts (startLSN, endLSN, ok) from segment names like:
+//   - "lsn_0000000000000001_0000000000000050.lwal.zst"
+//   - "term_00000002_lsn_0000000000000051_0000000000000100.lwal.zst.enc"
+func ParseWALSegmentLSNBounds(nameOrKey string) (uint64, uint64, bool) {
+	base := path.Base(filepath.ToSlash(nameOrKey))
+	var trimmed string
+	switch {
+	case strings.HasSuffix(base, ".lwal.zst.enc"):
+		trimmed = strings.TrimSuffix(base, ".lwal.zst.enc")
+	case strings.HasSuffix(base, ".lwal.zst"):
+		trimmed = strings.TrimSuffix(base, ".lwal.zst")
+	default:
+		return 0, 0, false
+	}
+	idx := strings.Index(trimmed, "lsn_")
+	if idx < 0 {
+		return 0, 0, false
+	}
+	parts := strings.Split(trimmed[idx+4:], "_")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	startLSN, err1 := strconv.ParseUint(parts[0], 10, 64)
+	endLSN, err2 := strconv.ParseUint(parts[1], 10, 64)
+	if err1 != nil || err2 != nil || endLSN < startLSN {
+		return 0, 0, false
+	}
+	return startLSN, endLSN, true
+}
+
+func isWALSegmentFilename(name string) bool {
+	_, _, ok := ParseWALSegmentLSNBounds(name)
+	return ok
+}
+
+func replayDecodedSegmentRecords(ctx context.Context, eng *Engine, rawRecs [][]byte, baseLSN uint64, targetTime time.Time, targetLSN uint64) (int, bool, error) {
+	replayed := 0
+	for _, raw := range rawRecs {
+		rec, err := DecodeReplRecord(raw)
+		if err != nil {
+			return replayed, false, err
+		}
+		if rec.LSN <= baseLSN {
+			continue
+		}
+		if targetLSN > 0 && rec.LSN > targetLSN {
+			return replayed, true, nil
+		}
+		if !targetTime.IsZero() && rec.TimestampNano > targetTime.UTC().UnixNano() {
+			return replayed, true, nil
+		}
+		if _, err := eng.ApplyReplRecordPITR(ctx, raw); err != nil {
+			return replayed, false, err
+		}
+		replayed++
+	}
+	return replayed, false, nil
+}
+
+func replayPITRSegments(eng *Engine, archiveDir string, baseLSN uint64, encKey []byte, targetTime time.Time, targetLSN uint64) (int, error) {
 	entries, err := os.ReadDir(archiveDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -278,40 +624,144 @@ func replayPITRSegments(eng *Engine, archiveDir string, baseLSN uint64, targetTi
 		}
 		return 0, err
 	}
-	var segFiles []string
+	type segItem struct {
+		path     string
+		startLSN uint64
+		endLSN   uint64
+	}
+	var segs []segItem
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".lwal.zst") {
-			segFiles = append(segFiles, filepath.Join(archiveDir, entry.Name()))
+		if entry.IsDir() {
+			continue
+		}
+		if sLSN, eLSN, ok := ParseWALSegmentLSNBounds(entry.Name()); ok && eLSN > baseLSN {
+			segs = append(segs, segItem{
+				path:     filepath.Join(archiveDir, entry.Name()),
+				startLSN: sLSN,
+				endLSN:   eLSN,
+			})
 		}
 	}
-	sort.Strings(segFiles)
+	sort.Slice(segs, func(i, j int) bool {
+		if segs[i].startLSN != segs[j].startLSN {
+			return segs[i].startLSN < segs[j].startLSN
+		}
+		return segs[i].endLSN < segs[j].endLSN
+	})
 
 	ctx := context.Background()
-	replayed := 0
-	for _, segPath := range segFiles {
-		rawRecs, err := ReadWALArchiveSegment(segPath)
+	totalReplayed := 0
+	for _, sg := range segs {
+		rawRecs, err := ReadWALArchiveSegmentWithKey(sg.path, encKey)
 		if err != nil {
-			return replayed, err
+			return totalReplayed, err
 		}
-		for _, raw := range rawRecs {
-			rec, err := DecodeReplRecord(raw)
-			if err != nil {
-				return replayed, err
-			}
-			if rec.LSN <= baseLSN {
-				continue
-			}
-			if targetLSN > 0 && rec.LSN > targetLSN {
-				return replayed, nil
-			}
-			if !targetTime.IsZero() && rec.TimestampNano > targetTime.UTC().UnixNano() {
-				return replayed, nil
-			}
-			if _, err := eng.ApplyReplRecord(ctx, raw); err != nil {
-				return replayed, err
-			}
-			replayed++
+		n, reachedTarget, err := replayDecodedSegmentRecords(ctx, eng, rawRecs, eng.LastLSN(), targetTime, targetLSN)
+		totalReplayed += n
+		if err != nil {
+			return totalReplayed, err
+		}
+		if reachedTarget {
+			return totalReplayed, nil
 		}
 	}
-	return replayed, nil
+	return totalReplayed, nil
+}
+
+func replayS3PITRSegments(ctx context.Context, eng *Engine, client *objstore.Client, clusterID string, baseLSN uint64, encKey []byte, targetTime time.Time, targetLSN uint64) (int, error) {
+	walPrefix := client.JoinKey(path.Join("wal", clusterID))
+	objs, err := client.ListObjectsV2(ctx, walPrefix)
+	if err != nil {
+		return 0, err
+	}
+	type s3Seg struct {
+		key      string
+		startLSN uint64
+		endLSN   uint64
+	}
+	var segs []s3Seg
+	for _, o := range objs {
+		if sLSN, eLSN, ok := ParseWALSegmentLSNBounds(o.Key); ok && eLSN > baseLSN {
+			segs = append(segs, s3Seg{key: o.Key, startLSN: sLSN, endLSN: eLSN})
+		}
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		if segs[i].startLSN != segs[j].startLSN {
+			return segs[i].startLSN < segs[j].startLSN
+		}
+		return segs[i].endLSN < segs[j].endLSN
+	})
+
+	totalReplayed := 0
+	for _, sg := range segs {
+		rc, _, err := client.GetObject(ctx, sg.key)
+		if err != nil {
+			return totalReplayed, err
+		}
+		rawRecs, decErr := ReadWALArchiveSegmentFromReader(rc, encKey, sg.key)
+		_ = rc.Close()
+		if decErr != nil {
+			return totalReplayed, decErr
+		}
+		n, reachedTarget, rErr := replayDecodedSegmentRecords(ctx, eng, rawRecs, eng.LastLSN(), targetTime, targetLSN)
+		totalReplayed += n
+		if rErr != nil {
+			return totalReplayed, rErr
+		}
+		if reachedTarget {
+			return totalReplayed, nil
+		}
+	}
+	return totalReplayed, nil
+}
+
+// PruneExpiredWALArchives deletes archived WAL segments older than cutoffTime ONLY when their
+// endLSN <= maxPrunableEndLSN (latestVerifiedBackupBaseLSN), guaranteeing zero unrecoverable PITR gaps.
+func PruneExpiredWALArchives(ctx context.Context, archiveDir string, client *objstore.Client, clusterID string, cutoffTime time.Time, maxPrunableEndLSN uint64) (int, error) {
+	if maxPrunableEndLSN == 0 {
+		return 0, nil
+	}
+	pruned := 0
+
+	if archiveDir != "" {
+		if entries, err := os.ReadDir(archiveDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !isWALSegmentFilename(entry.Name()) {
+					continue
+				}
+				_, endLSN, ok := ParseWALSegmentLSNBounds(entry.Name())
+				if !ok || endLSN > maxPrunableEndLSN {
+					continue
+				}
+				info, iErr := entry.Info()
+				if iErr != nil || !info.ModTime().Before(cutoffTime) {
+					continue
+				}
+				if rmErr := os.Remove(filepath.Join(archiveDir, entry.Name())); rmErr == nil {
+					pruned++
+				}
+			}
+		}
+	}
+
+	if client != nil && clusterID != "" {
+		walPrefix := client.JoinKey(path.Join("wal", clusterID))
+		objs, err := client.ListObjectsV2(ctx, walPrefix)
+		if err != nil {
+			return pruned, err
+		}
+		for _, o := range objs {
+			_, endLSN, ok := ParseWALSegmentLSNBounds(o.Key)
+			if !ok || endLSN > maxPrunableEndLSN {
+				continue
+			}
+			if o.LastModified.IsZero() || !o.LastModified.Before(cutoffTime) {
+				continue
+			}
+			if dErr := client.DeleteObject(ctx, o.Key); dErr == nil {
+				pruned++
+			}
+		}
+	}
+	return pruned, nil
 }

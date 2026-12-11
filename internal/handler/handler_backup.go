@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,6 +31,21 @@ func (h *ConnectionHandler) handleBackup(_ io.Reader, conn net.Conn) {
 
 	slog.Info("Unified backup initiated", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
 
+	eng := store.GetEngine()
+	if eng != nil && eng.ObjectStore() != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		s3Key, _, err := store.CreateBackupToS3(ctx, eng.ObjectStore(), eng.BackupEncryptionKey())
+		if err != nil {
+			slog.Error("Online S3/R2 streaming backup failed", "user", h.AuthenticatedUser, "error", err)
+			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: S3 backup failed: %v", err), nil)
+			return
+		}
+		slog.Info("Online S3/R2 streaming backup completed", "user", h.AuthenticatedUser, "s3_key", s3Key)
+		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Backup completed successfully. Uploaded to 's3://%s/%s'.", eng.ObjectStore().Bucket(), s3Key), nil)
+		return
+	}
+
 	baseBackupDir := globalconst.BackupsDirName
 	if err := os.MkdirAll(baseBackupDir, 0750); err != nil {
 		slog.Error("Failed to create backups directory", "error", err)
@@ -39,10 +55,18 @@ func (h *ConnectionHandler) handleBackup(_ io.Reader, conn net.Conn) {
 
 	now := time.Now().UTC()
 	seq := atomic.AddUint64(&backupSeqCounter, 1)
-	backupName := fmt.Sprintf("lunadb_backup_%s_%06d_%d.tar.zst", now.Format("20060102_150405"), now.Nanosecond()/1000, seq)
+	var encKey []byte
+	if eng != nil {
+		encKey = eng.BackupEncryptionKey()
+	}
+	ext := ".tar.zst"
+	if len(encKey) > 0 {
+		ext = ".tar.zst.enc"
+	}
+	backupName := fmt.Sprintf("lunadb_backup_%s_%06d_%d%s", now.Format("20060102_150405"), now.Nanosecond()/1000, seq, ext)
 	backupFilePath := filepath.Join(baseBackupDir, backupName)
 
-	if _, err := store.CreateBackup(backupFilePath); err != nil {
+	if _, err := store.CreateEncryptedOrPlainLocalBackup(backupFilePath, encKey); err != nil {
 		slog.Error("Online backup failed", "user", h.AuthenticatedUser, "error", err)
 		_ = os.Remove(backupFilePath)
 		h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Backup failed: %v", err), nil)
@@ -69,6 +93,29 @@ func (h *ConnectionHandler) HandleRestore(r io.Reader, conn net.Conn) {
 	if !h.IsRoot {
 		slog.Warn("Unauthorized restore attempt", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can trigger a restore.", nil)
+		return
+	}
+
+	// Support online restore directly from S3/R2 when prefix "s3://" is specified and S3 object store is configured.
+	if strings.HasPrefix(rawBackupName, "s3://") {
+		eng := store.GetEngine()
+		if eng == nil || eng.ObjectStore() == nil {
+			h.writeResponse(conn, protocol.StatusBadRequest, "ERROR: S3 object storage is not configured on this server.", nil)
+			return
+		}
+		if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+			_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+			h.CurrentTransactionID = ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if err := store.RestoreBackupFromS3(ctx, eng.ObjectStore(), rawBackupName, store.RestoreOptions{}); err != nil {
+			slog.Error("S3 online restore failed", "s3_uri", rawBackupName, "error", err)
+			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: S3 restore failed: %v", err), nil)
+			return
+		}
+		BumpAuthGeneration()
+		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Restore from '%s' completed successfully. Database reloaded and ready.", rawBackupName), nil)
 		return
 	}
 
@@ -110,7 +157,7 @@ func (h *ConnectionHandler) HandleRestore(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	slog.Warn("DESTRUCTIVE ACTION: Unified Restore & Re-Sharding initiated", "user", h.AuthenticatedUser, "backup_name", rawBackupName, "remote_addr", remoteAddr)
+	slog.Warn("DESTRUCTIVE ACTION: Online Restore initiated", "user", h.AuthenticatedUser, "backup_name", rawBackupName, "remote_addr", remoteAddr)
 
 	if h.CurrentTransactionID != "" && h.TransactionManager != nil {
 		_ = h.TransactionManager.Rollback(h.CurrentTransactionID)

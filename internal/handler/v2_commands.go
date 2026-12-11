@@ -239,8 +239,8 @@ func VerifySessionToken(cm *store.CollectionManager, token string, isLocal bool)
 	if err := bson.Unmarshal(userDataBytes, &info); err != nil {
 		return nil, errors.New("corrupted user record")
 	}
-	if info.IsRoot && !isLocal {
-		return nil, errors.New("root token restricted to localhost")
+	if info.IsRoot && (!isLocal || disableRemoteRoot.Load()) {
+		return nil, errors.New("root token restricted or disabled over TCP")
 	}
 	if info.Username == "" {
 		info.Username = payload.Username
@@ -248,14 +248,14 @@ func VerifySessionToken(cm *store.CollectionManager, token string, isLocal bool)
 	return &info, nil
 }
 
-// VerifyPasswordCredentials validates username/password with per-IP rate limiting, LRU bcrypt cache, and anti-timing fallback.
+// VerifyPasswordCredentials validates username/password with (IP, username) rate limiting, LRU bcrypt cache, and anti-timing fallback.
 func VerifyPasswordCredentials(cm *store.CollectionManager, username, password string, isLocal bool, clientHost string) (*UserInfo, error) {
 	now := time.Now()
-	if isAuthRateLimited(clientHost, now) {
+	if isAuthRateLimited(clientHost, username, now) {
 		return nil, errors.New("too many failed attempts")
 	}
 	if username == "" || password == "" || len([]byte(password)) > MaxBcryptPasswordBytes {
-		recordAuthFailure(clientHost, now)
+		recordAuthFailure(clientHost, username, now)
 		return nil, errors.New("invalid username or password")
 	}
 
@@ -275,13 +275,13 @@ func VerifyPasswordCredentials(cm *store.CollectionManager, username, password s
 	}
 
 	currGen := atomic.LoadUint64(&globalAuthGeneration)
-	rootRemoteBlocked := userValid && storedUserInfo.IsRoot && !isLocal
+	rootRemoteBlocked := userValid && storedUserInfo.IsRoot && (!isLocal || disableRemoteRoot.Load())
 
 	// Fast path: generation-bound HMAC-keyed LRU cache (skips ~60ms bcrypt for valid repeated Edge/serverless logins!)
 	if userValid && !rootRemoteBlocked {
 		cacheKey := computeAuthCacheKey(username, password, storedUserInfo.PasswordHash)
 		if authVerifyCache.Get(cacheKey, currGen, now) {
-			clearAuthFailures(clientHost)
+			clearAuthFailures(clientHost, username)
 			obs.Global.AuthCacheHits.Add(1)
 			obs.Global.AuthSuccesses.Add(1)
 			if storedUserInfo.Username == "" {
@@ -293,21 +293,21 @@ func VerifyPasswordCredentials(cm *store.CollectionManager, username, password s
 		bcryptErr := bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
 		if bcryptErr == nil {
 			authVerifyCache.Put(cacheKey, currGen, now)
-			clearAuthFailures(clientHost)
+			clearAuthFailures(clientHost, username)
 			obs.Global.AuthSuccesses.Add(1)
 			if storedUserInfo.Username == "" {
 				storedUserInfo.Username = username
 			}
 			return &storedUserInfo, nil
 		}
-		recordAuthFailure(clientHost, now)
+		recordAuthFailure(clientHost, username, now)
 		obs.Global.AuthFailures.Add(1)
 		return nil, errors.New("invalid username or password")
 	}
 
-	// Anti-timing dummy bcrypt check on unknown user or remote root attempt
+	// Anti-timing dummy bcrypt check on unknown user or remote/disabled root attempt
 	_ = bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
-	recordAuthFailure(clientHost, now)
+	recordAuthFailure(clientHost, username, now)
 	obs.Global.AuthFailures.Add(1)
 	return nil, errors.New("invalid username or password")
 }
@@ -393,6 +393,39 @@ func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus 
 	case errors.Is(err, store.ErrReadOnlyTx):
 		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeReadOnlyTx,
 			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrQuotaExceeded):
+		var details map[string]any
+		var qErr *store.QuotaExceededError
+		if errors.As(err, &qErr) {
+			details = map[string]any{
+				"resource": qErr.Resource,
+				"reason":   qErr.Reason,
+			}
+			if qErr.Limit > 0 {
+				details["current"] = qErr.Current
+				details["limit"] = qErr.Limit
+			}
+		}
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeQuotaExceeded,
+			fmt.Sprintf("ERROR: %v", err), false, details)
+	case errors.Is(err, store.ErrRateLimited):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeRateLimited,
+			fmt.Sprintf("ERROR: %v", err), true, nil)
+	case errors.Is(err, store.ErrTenantSuspended):
+		retryable := true
+		var details map[string]any
+		var tsErr *store.TenantSuspendedError
+		if errors.As(err, &tsErr) {
+			retryable = tsErr.Retryable
+			if tsErr.Reason != "" {
+				details = map[string]any{"reason": tsErr.Reason}
+			}
+		}
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeTenantSuspended,
+			fmt.Sprintf("ERROR: %v", err), retryable, details)
+	case errors.Is(err, store.ErrFencedPrimary):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeFencedPrimary,
+			fmt.Sprintf("ERROR: %v", err), true, nil)
 	default:
 		obs.Global.TotalErrors.Add(1)
 		h.writeResponse(conn, fallbackStatus, fallbackMsg, nil)
@@ -432,6 +465,10 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 			return
 		}
 	}
+	if db := strings.TrimSpace(ch.Database); db != "" && db != "default" {
+		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Unsupported database '%s' (only 'default' is available on this instance)", db), nil)
+		return
+	}
 
 	supported := make(map[string]bool, len(protocol.ServerCapabilitiesV2))
 	for _, c := range protocol.ServerCapabilitiesV2 {
@@ -460,16 +497,19 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 
 	role := string(store.RolePrimary)
 	clusterID := ""
+	var term uint64 = 1
 	if eng := store.GetEngine(); eng != nil {
 		role = string(eng.Role())
 		clusterID = eng.ClusterID()
+		term = eng.Term()
 	}
 
 	sh := protocol.ServerHello{
 		ProtocolVersion: 2,
-		ServerVersion:   "2.0.0",
+		ServerVersion:   "2.1.0",
 		Role:            role,
 		ClusterID:       clusterID,
+		Term:            term,
 		Capabilities:    negotiated,
 	}
 	respBytes, err := bson.Marshal(sh)
@@ -477,7 +517,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusError, "Failed to marshal ServerHello", nil)
 		return
 	}
-	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v2.0.0 ready", respBytes)
+	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v2.1.0 ready", respBytes)
 }
 
 // HandleIndexCreateEx (CmdIndexCreateEx = 29) creates a v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL).
@@ -649,21 +689,22 @@ func (h *ConnectionHandler) handleAuthToken(r io.Reader, conn net.Conn) {
 		return
 	}
 	now := time.Now()
-	if isAuthRateLimited(clientHost, now) {
+	if isAuthRateLimited(clientHost, "_token_", now) {
 		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
 			"Authentication failed: Too many failed attempts.", false, nil)
 		return
 	}
 	info, vErr := VerifySessionToken(h.CollectionManager, token, h.IsLocalhostConn)
 	if vErr != nil {
-		recordAuthFailure(clientHost, now)
+		recordAuthFailure(clientHost, "_token_", now)
 		obs.Global.AuthFailures.Add(1)
 		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
 			"Authentication failed: Invalid or expired session token.", false, nil)
 		return
 	}
 
-	clearAuthFailures(clientHost)
+	clearAuthFailures(clientHost, "_token_")
+	clearAuthFailures(clientHost, info.Username)
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = info.Username
 	h.IsRoot = info.IsRoot
@@ -762,6 +803,9 @@ func (h *ConnectionHandler) HandleCompact(r io.Reader, conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("ERROR: Full compaction failed: %v", err), nil)
 			return
 		}
+		if eng != nil {
+			eng.RefreshDiskBytes()
+		}
 		h.writeResponse(conn, protocol.StatusOk, "OK: Full database compaction completed.", nil)
 		return
 	}
@@ -784,6 +828,9 @@ func (h *ConnectionHandler) HandleCompact(r io.Reader, conn net.Conn) {
 	_ = st.CompactRange(ctx, iStart, iEnd)
 	ciStart, ciEnd := storage.CollectionIndexRange(storage.NSIndexCI, colID)
 	_ = st.CompactRange(ctx, ciStart, ciEnd)
+	if eng != nil {
+		eng.RefreshDiskBytes()
+	}
 
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Compaction completed for collection '%s'.", colName), nil)
 }

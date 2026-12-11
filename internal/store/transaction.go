@@ -12,6 +12,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/globalconst"
+	"lunadb/internal/obs"
 	"lunadb/internal/storage"
 )
 
@@ -165,10 +166,15 @@ func (tm *TransactionManager) runGC(defaultTimeout, interval time.Duration) {
 
 // AbortAllActive rolls back all active transactions and closes every open Pebble Snapshot cleanly.
 func (tm *TransactionManager) AbortAllActive() {
-	tm.abortAllActiveWithEngine(GetEngine())
+	_ = tm.abortAllActiveWithEngine(GetEngine())
 }
 
-func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) {
+// AbortAllActiveCount rolls back all active transactions and returns the number of aborted transactions.
+func (tm *TransactionManager) AbortAllActiveCount() int {
+	return tm.abortAllActiveWithEngine(GetEngine())
+}
+
+func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) int {
 	tm.mu.Lock()
 	txList := make([]*Transaction, 0, len(tm.transactions))
 	for txID, tx := range tm.transactions {
@@ -177,11 +183,13 @@ func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) {
 	}
 	tm.mu.Unlock()
 
+	aborted := 0
 	for _, tx := range txList {
 		tx.mu.Lock()
 		if tx.State == StateActive {
 			tx.State = StateAborted
 			tx.closeSnapshotLocked()
+			aborted++
 			if eng != nil {
 				eng.activeTxCount.Add(-1)
 			}
@@ -191,6 +199,7 @@ func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) {
 	if eng != nil {
 		eng.PruneCommitLog(0, false)
 	}
+	return aborted
 }
 
 // ActiveCount returns the number of currently active MVCC transactions.
@@ -415,8 +424,21 @@ func (tm *TransactionManager) Commit(txID string) error {
 	if readOnly || len(writeSet) == 0 {
 		return nil
 	}
-	if err := eng.CheckWritable(); err != nil {
-		return err
+	hasGrowthWrites := false
+	for _, op := range writeSet {
+		if op.OpType != OpTypeDelete {
+			hasGrowthWrites = true
+			break
+		}
+	}
+	if hasGrowthWrites {
+		if err := eng.CheckQuotaForGrowth(); err != nil {
+			return err
+		}
+	} else {
+		if err := eng.CheckWritable(); err != nil {
+			return err
+		}
 	}
 
 	// Ensure target collections exist and group operations chronologically per (collection, key).
@@ -677,11 +699,16 @@ func (tm *TransactionManager) Commit(txID string) error {
 		return err
 	}
 	eng.RecordCommitLog(writtenDocKeys, commitSeq)
+	obs.Global.WriteOps.Add(1)
+	obs.Global.DocsWritten.Add(uint64(len(writtenDocKeys)))
 	for ps, delta := range docCountDeltas {
 		if delta != 0 {
 			ps.approxDocCount.Add(delta)
 		}
 		ps.mutCounter.Add(1)
+	}
+	if !hasGrowthWrites {
+		eng.RefreshDiskBytes()
 	}
 	return nil
 }

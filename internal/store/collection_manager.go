@@ -81,12 +81,43 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 			continue
 		}
 		ps := newPebbleStoreFromMeta(eng, meta)
-		ps.loadStatsFromDisk(ctx)
 		cm.collections[meta.Name] = ps
 		cm.byID[meta.ID] = ps
 	}
 	if err := it.Error(); err != nil {
 		return err
+	}
+
+	// Single sequential iterator pass over MetaStats ([0x04]['s']) instead of O(Collections * Indexes) point Gets.
+	if len(cm.byID) > 0 {
+		statsStart, statsEnd := storage.MetaSubRange(storage.MetaStats)
+		statsIt, sErr := s.NewIter(ctx, storage.IterOptions{LowerBound: statsStart, UpperBound: statsEnd})
+		if sErr != nil {
+			return sErr
+		}
+		defer statsIt.Close()
+
+		for statsIt.First(); statsIt.Valid(); statsIt.Next() {
+			colID, idxID, ok := storage.DecodeStatsKey(statsIt.Key())
+			if !ok {
+				continue
+			}
+			ps, exists := cm.byID[colID]
+			if !exists {
+				continue
+			}
+			dec, cErr := storage.DecodeCheckedBytes(statsIt.Value())
+			if cErr != nil {
+				continue
+			}
+			var st IndexStats
+			if uErr := bson.Unmarshal(dec, &st); uErr == nil {
+				ps.applyLoadedStats(idxID, &st)
+			}
+		}
+		if err := statsIt.Error(); err != nil {
+			return err
+		}
 	}
 
 	// Ensure _system collection exists (colID=0) on primary nodes.
@@ -147,8 +178,14 @@ func (cm *CollectionManager) CreateCollection(name string) (DataStore, error) {
 	if eng == nil {
 		return nil, ErrEngineClosed
 	}
-	if err := eng.CheckWritable(); err != nil {
-		return nil, err
+	if name == globalconst.SystemCollectionName {
+		if err := eng.CheckWritable(); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := eng.CheckQuotaForGrowth(); err != nil {
+			return nil, err
+		}
 	}
 
 	cm.mu.Lock()
@@ -166,8 +203,14 @@ func (cm *CollectionManager) CreateCollection(name string) (DataStore, error) {
 }
 
 func (cm *CollectionManager) createCollectionLocked(eng *Engine, name string, isSystem bool) (*PebbleStore, error) {
-	if err := eng.CheckWritable(); err != nil {
-		return nil, err
+	if isSystem {
+		if err := eng.CheckWritable(); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := eng.CheckQuotaForGrowth(); err != nil {
+			return nil, err
+		}
 	}
 	ctx := context.Background()
 	tb, err := eng.NewTrackedBatch(true)
@@ -289,6 +332,7 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 
 	delete(cm.collections, name)
 	delete(cm.byID, colID)
+	eng.RefreshDiskBytes()
 	slog.Info("Collection dropped via O(1) DeleteRange", "name", name, "col_id", colID)
 	return nil
 }

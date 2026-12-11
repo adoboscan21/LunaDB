@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +19,60 @@ import (
 	"lunadb/internal/httpapi"
 	"lunadb/internal/obs"
 )
+
+func rewriteToLoopback(bindAddr, defaultPort string) string {
+	addr := strings.TrimSpace(bindAddr)
+	if addr == "" {
+		return "127.0.0.1:" + defaultPort
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		if strings.HasPrefix(addr, ":") {
+			return "127.0.0.1" + addr
+		}
+		return "127.0.0.1:" + defaultPort
+	}
+	if port == "" {
+		port = defaultPort
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		return "127.0.0.1:" + port
+	}
+	return net.JoinHostPort(h, port)
+}
+
+func runAPIHealthcheck(args []string) int {
+	_ = godotenv.Load()
+	cfg, err := LoadAPIConfig(args)
+	if err != nil {
+		return 1
+	}
+	scheme := "https"
+	if cfg.TLSDisabled {
+		scheme = "http"
+	}
+	target := fmt.Sprintf("%s://%s/v1/health", scheme, rewriteToLoopback(cfg.ListenAddr, "8443"))
+	hc := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: true, // Loopback self-probe inside container
+			},
+		},
+	}
+	resp, err := hc.Get(target)
+	if err != nil {
+		return 1
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
+}
 
 // run starts the standalone HTTP/2 Edge API gateway and blocks until ctx is canceled.
 func run(ctx context.Context, cfg APIConfig) error {
@@ -70,12 +127,27 @@ func run(ctx context.Context, cfg APIConfig) error {
 			RequestTimeout:     cfg.RequestTimeout,
 			AcquireTimeout:     cfg.AcquireTimeout,
 		},
+		Resolver: httpapi.ResolverConfig{
+			URL:                 cfg.ResolverURL,
+			Token:               cfg.ResolverToken,
+			CacheTTL:            cfg.ResolverCacheTTL,
+			WakeTimeout:         cfg.WakeTimeout,
+			MaxTenantPools:      cfg.MaxTenantPools,
+			TenantIdleTTL:       cfg.TenantIdleTTL,
+			AdminAddr:           cfg.AdminAddr,
+			TrustEndpointHeader: cfg.TrustEndpointHeader,
+		},
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("LunaDB HTTP/2 Edge API v2.0.0 listening on %s (upstream %s:%d, tls=%v)\n",
-		gw.Addr(), cfg.UpstreamHost, cfg.UpstreamPort, !cfg.TLSDisabled)
+	if cfg.ResolverURL != "" {
+		fmt.Printf("LunaDB HTTP/2 Edge API v2.1.0 listening on %s (multi-tenant resolver=%s, tls=%v)\n",
+			gw.Addr(), cfg.ResolverURL, !cfg.TLSDisabled)
+	} else {
+		fmt.Printf("LunaDB HTTP/2 Edge API v2.1.0 listening on %s (upstream %s:%d, tls=%v)\n",
+			gw.Addr(), cfg.UpstreamHost, cfg.UpstreamPort, !cfg.TLSDisabled)
+	}
 
 	<-ctx.Done()
 	slog.Info("Shutdown signal received; draining HTTP/2 Edge API gateway...")
@@ -83,6 +155,9 @@ func run(ctx context.Context, cfg APIConfig) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(runAPIHealthcheck(os.Args[2:]))
+	}
 	_ = godotenv.Load()
 	cfg, err := LoadAPIConfig(os.Args[1:])
 	if err != nil {

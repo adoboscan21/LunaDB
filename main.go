@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,10 +22,14 @@ import (
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/bson"
 
+	"lunadb/internal/admin"
 	"lunadb/internal/config"
 	"lunadb/internal/globalconst"
 	"lunadb/internal/handler"
+	"lunadb/internal/objstore"
 	"lunadb/internal/obs"
+	"lunadb/internal/protocol"
+	"lunadb/internal/proxyproto"
 	"lunadb/internal/repl"
 	"lunadb/internal/storage"
 	"lunadb/internal/store"
@@ -48,9 +56,20 @@ func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error
 
 	if _, found := systemCollection.Get(globalconst.UserPrefix + "admin"); !found {
 		slog.Info("Default admin user not found, creating...", "user", "admin")
-		hashedPassword, err := handler.HashPassword(cfg.DefaultAdminPassword)
-		if err != nil {
-			return fmt.Errorf("failed to hash default admin password: %w", err)
+		var hashedPassword string
+		if cfg.DefaultAdminPasswordHash != "" {
+			if err := handler.ValidateBcryptHash(cfg.DefaultAdminPasswordHash); err == nil {
+				hashedPassword = cfg.DefaultAdminPasswordHash
+			} else {
+				slog.Warn("Invalid LUNADB_ADMIN_PASSWORD_HASH, falling back to plaintext hashing", "error", err)
+			}
+		}
+		if hashedPassword == "" {
+			var err error
+			hashedPassword, err = handler.HashPassword(cfg.DefaultAdminPassword)
+			if err != nil {
+				return fmt.Errorf("failed to hash default admin password: %w", err)
+			}
 		}
 		adminUserInfo := handler.UserInfo{
 			Username:     "admin",
@@ -69,9 +88,20 @@ func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error
 
 	if _, found := systemCollection.Get(globalconst.UserPrefix + "root"); !found {
 		slog.Info("Default root user not found, creating...", "user", "root")
-		hashedPassword, err := handler.HashPassword(cfg.DefaultRootPassword)
-		if err != nil {
-			return fmt.Errorf("failed to hash default root password: %w", err)
+		var hashedPassword string
+		if cfg.DefaultRootPasswordHash != "" {
+			if err := handler.ValidateBcryptHash(cfg.DefaultRootPasswordHash); err == nil {
+				hashedPassword = cfg.DefaultRootPasswordHash
+			} else {
+				slog.Warn("Invalid LUNADB_ROOT_PASSWORD_HASH, falling back to plaintext hashing", "error", err)
+			}
+		}
+		if hashedPassword == "" {
+			var err error
+			hashedPassword, err = handler.HashPassword(cfg.DefaultRootPassword)
+			if err != nil {
+				return fmt.Errorf("failed to hash default root password: %w", err)
+			}
 		}
 		rootUserInfo := handler.UserInfo{
 			Username:     "root",
@@ -91,19 +121,22 @@ func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error
 	return nil
 }
 
-// Server manages the TLS listener, non-blocking concurrency admission, connection deadlines, and graceful draining.
+// Server manages the TCP/TLS listener, PROXY protocol v2, non-blocking concurrency admission, connection deadlines, and graceful draining.
 type Server struct {
-	cfg          config.Config
-	cm           *store.CollectionManager
-	tm           *store.TransactionManager
-	replStreamer func(conn net.Conn, fromLSN uint64, replicaID string) error
-	listener     net.Listener
-	sem          chan struct{}
-	connsMu      sync.Mutex
-	activeConn   map[net.Conn]struct{}
-	connWG       sync.WaitGroup
-	closing      atomic.Bool
-	acceptDone   chan struct{}
+	cfg            config.Config
+	cm             *store.CollectionManager
+	tm             *store.TransactionManager
+	replMu         sync.RWMutex
+	replStreamer   func(conn net.Conn, fromLSN uint64, replicaID string) error
+	listener       net.Listener
+	tlsConfig      *tls.Config
+	trustedProxies []*net.IPNet
+	sem            chan struct{}
+	connsMu        sync.Mutex
+	activeConn     map[net.Conn]struct{}
+	connWG         sync.WaitGroup
+	closing        atomic.Bool
+	acceptDone     chan struct{}
 }
 
 // NewServer creates a bounded TCP/TLS server with active connection tracking and non-blocking admission.
@@ -123,9 +156,25 @@ func NewServer(cfg config.Config, cm *store.CollectionManager, tm *store.Transac
 	}
 }
 
-// SetReplStreamer configures the optional Primary->Replica WAL streaming handler.
+// SetTLSAndProxy configures per-connection PROXY protocol v2 parsing (before TLS) and TLS handshake upgrade
+// when the underlying listener is a raw TCP listener.
+func (s *Server) SetTLSAndProxy(tlsCfg *tls.Config, trustedProxies []*net.IPNet) {
+	s.tlsConfig = tlsCfg
+	s.trustedProxies = trustedProxies
+}
+
+// SetReplStreamer configures the optional Primary->Replica WAL streaming handler safely at startup or dynamic promotion.
 func (s *Server) SetReplStreamer(fn func(conn net.Conn, fromLSN uint64, replicaID string) error) {
+	s.replMu.Lock()
 	s.replStreamer = fn
+	s.replMu.Unlock()
+}
+
+func (s *Server) getReplStreamer() func(conn net.Conn, fromLSN uint64, replicaID string) error {
+	s.replMu.RLock()
+	fn := s.replStreamer
+	s.replMu.RUnlock()
+	return fn
 }
 
 // Start runs the resilient accept loop with zero head-of-line blocking under saturation.
@@ -155,6 +204,20 @@ func (s *Server) Start() {
 			}
 			tempDelay = 0
 
+			// Dynamic runtime MaxConns quota admission check (hot-reloadable via /admin/quota).
+			if eng := store.GetEngine(); eng != nil {
+				if q := eng.GetQuota(); q.MaxConns > 0 {
+					s.connsMu.Lock()
+					curConns := len(s.activeConn)
+					s.connsMu.Unlock()
+					if curConns >= q.MaxConns {
+						slog.Warn("Rejecting connection: dynamic /admin/quota max_conns reached", "max_conns", q.MaxConns, "remote_addr", conn.RemoteAddr())
+						_ = conn.Close()
+						continue
+					}
+				}
+			}
+
 			// Non-blocking concurrency admission: reject overflow immediately instead of stalling Accept()!
 			select {
 			case s.sem <- struct{}{}:
@@ -180,33 +243,62 @@ func (s *Server) Start() {
 	}()
 }
 
-func (s *Server) serveConn(conn net.Conn) {
+func (s *Server) serveConn(rawConn net.Conn) {
 	defer func() {
 		s.connsMu.Lock()
-		delete(s.activeConn, conn)
+		delete(s.activeConn, rawConn)
 		s.connsMu.Unlock()
 		<-s.sem
 		s.connWG.Done()
 	}()
 
-	// Disable Nagle's algorithm (TCP_NODELAY) before TLS handshake to eliminate Delayed ACK stalls.
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		if tcpConn, okTCP := tlsConn.NetConn().(*net.TCPConn); okTCP {
-			_ = tcpConn.SetNoDelay(true)
+	// Disable Nagle's algorithm (TCP_NODELAY) on the underlying TCP socket immediately.
+	if tcpConn, okTCP := rawConn.(*net.TCPConn); okTCP {
+		_ = tcpConn.SetNoDelay(true)
+	} else if tlsConn, okTLS := rawConn.(*tls.Conn); okTLS {
+		if innerTCP, okInner := tlsConn.NetConn().(*net.TCPConn); okInner {
+			_ = innerTCP.SetNoDelay(true)
 		}
-		handshakeTimeout := s.cfg.TLSHandshakeTimeout
-		if handshakeTimeout <= 0 {
-			handshakeTimeout = 10 * time.Second
+	}
+
+	// Meter physical TCP bytes in/out before TLS wrapping.
+	conn := obs.WrapCountingConn(rawConn)
+
+	// Optional PROXY protocol v2 parsing BEFORE TLS handshake (only when peer IP is in LUNADB_TRUSTED_PROXY_CIDRS).
+	if len(s.trustedProxies) > 0 {
+		wrapped, pErr := proxyproto.ReadAndWrap(conn, s.trustedProxies, proxyproto.DefaultReadTimeout)
+		if pErr != nil {
+			slog.Warn("PROXY protocol v2 handshake rejected (fail-closed)", "peer_addr", rawConn.RemoteAddr(), "error", pErr)
+			_ = rawConn.Close()
+			return
 		}
+		conn = wrapped
+	}
+
+	handshakeTimeout := s.cfg.TLSHandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = 10 * time.Second
+	}
+
+	if s.tlsConfig != nil {
+		tlsConn := tls.Server(conn, s.tlsConfig)
 		_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
 		if err := tlsConn.Handshake(); err != nil {
 			slog.Warn("TLS handshake failed", "remote_addr", conn.RemoteAddr(), "error", err)
-			_ = conn.Close()
+			_ = rawConn.Close()
 			return
 		}
 		_ = tlsConn.SetDeadline(time.Time{})
-	} else if tcpConn, okTCP := conn.(*net.TCPConn); okTCP {
-		_ = tcpConn.SetNoDelay(true)
+		conn = tlsConn
+	} else if tlsConn, ok := rawConn.(*tls.Conn); ok {
+		_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := tlsConn.Handshake(); err != nil {
+			slog.Warn("TLS handshake failed", "remote_addr", rawConn.RemoteAddr(), "error", err)
+			_ = rawConn.Close()
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		conn = obs.WrapCountingConn(tlsConn)
 	}
 
 	h := handler.GetConnectionHandlerFromPool(
@@ -220,9 +312,41 @@ func (s *Server) serveConn(conn net.Conn) {
 		WriteTimeout: s.cfg.WriteTimeout,
 		IdleTimeout:  s.cfg.IdleTimeout,
 	}
-	h.ReplStreamer = s.replStreamer
+	h.ReplStreamer = s.getReplStreamer()
 	h.HandleConnection(conn)
 	handler.PutConnectionHandlerToPool(h)
+}
+
+// DisconnectAllClients closes all active client sockets (used by /admin/suspend to drain active sessions).
+func (s *Server) DisconnectAllClients(drainTimeout time.Duration) int {
+	s.connsMu.Lock()
+	conns := make([]net.Conn, 0, len(s.activeConn))
+	for c := range s.activeConn {
+		conns = append(conns, c)
+	}
+	s.connsMu.Unlock()
+	if len(conns) == 0 {
+		return 0
+	}
+
+	// Give in-flight responses a brief grace window if connections close naturally after suspension notice.
+	if drainTimeout > 50*time.Millisecond {
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	deadline := time.Now().Add(drainTimeout)
+	for time.Now().Before(deadline) {
+		s.connsMu.Lock()
+		rem := len(s.activeConn)
+		s.connsMu.Unlock()
+		if rem == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return len(conns)
 }
 
 // Shutdown closes the listener, drains active connections up to ShutdownTimeout, and closes remaining sockets.
@@ -258,7 +382,74 @@ func (s *Server) Shutdown() error {
 	return closeErr
 }
 
+func rewriteServerLoopback(bindAddr, defaultPort string) string {
+	addr := strings.TrimSpace(bindAddr)
+	if addr == "" {
+		return "127.0.0.1:" + defaultPort
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		if strings.HasPrefix(addr, ":") {
+			return "127.0.0.1" + addr
+		}
+		return "127.0.0.1:" + defaultPort
+	}
+	if port == "" {
+		port = defaultPort
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		return "127.0.0.1:" + port
+	}
+	return net.JoinHostPort(h, port)
+}
+
+func runServerHealthcheck() int {
+	_ = godotenv.Load()
+	cfg := config.LoadConfig()
+
+	// Prefer /readyz when internal observability listener is enabled.
+	if strings.TrimSpace(cfg.MetricsAddr) != "" {
+		hc := &http.Client{Timeout: 2 * time.Second}
+		resp, err := hc.Get("http://" + rewriteServerLoopback(cfg.MetricsAddr, "9100") + "/readyz")
+		if err != nil {
+			return 1
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return 0
+		}
+		return 1
+	}
+
+	// Fallback: probe TLS + CmdHello on loopback TCP port.
+	target := rewriteServerLoopback(cfg.Port, "5876")
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, // Loopback self-probe inside container
+	})
+	if err != nil {
+		return 1
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2})
+	if err := protocol.WriteHelloCommand(conn, helloBytes); err != nil {
+		return 1
+	}
+	st, _, _, err := protocol.ReadResponse(conn)
+	if err != nil || st != protocol.StatusOk {
+		return 1
+	}
+	return 0
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(runServerHealthcheck())
+	}
 	// --- 1. Configuration & Rotating Structured Logger ---
 	_ = godotenv.Load()
 	cfg := config.LoadConfig()
@@ -285,10 +476,17 @@ func main() {
 		AddSource: true,
 		Level:     cfg.LogLevel,
 	})))
-	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "version", "2.0.0")
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "version", "2.1.0")
+
+	trustedCIDRs, err := proxyproto.ParseTrustedCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		slog.Error("Fatal: invalid LUNADB_TRUSTED_PROXY_CIDRS configuration", "value", cfg.TrustedProxyCIDRs, "error", err)
+		os.Exit(1)
+	}
 
 	handler.ConfigureQueryRuntime(cfg.MaxQueryMemoryMB<<20, cfg.MaxQueryDuration, cfg.SlowQueryThreshold)
 	handler.ConfigureAuthRuntime(cfg.AuthCacheTTL, cfg.TokenSecret)
+	handler.SetDisableRemoteRoot(cfg.DisableRemoteRoot)
 
 	// --- 2. Initialize Pebble v2 LSM Storage Engine ---
 	dataDir := cfg.DataDir
@@ -300,19 +498,50 @@ func main() {
 		os.Exit(1)
 	}
 
+	encKey, err := objstore.ParseEncryptionKey(cfg.BackupEncryptionKey)
+	if err != nil {
+		slog.Error("Fatal: invalid LUNADB_BACKUP_ENCRYPTION_KEY", "error", err)
+		os.Exit(1)
+	}
+	var s3Client *objstore.Client
+	if cfg.S3Bucket != "" {
+		s3Client, err = objstore.NewClient(objstore.Config{
+			Endpoint:       cfg.S3Endpoint,
+			Region:         cfg.S3Region,
+			Bucket:         cfg.S3Bucket,
+			Prefix:         cfg.S3Prefix,
+			AccessKey:      cfg.S3AccessKey,
+			SecretKey:      cfg.S3SecretKey,
+			ForcePathStyle: cfg.S3ForcePathStyle,
+		})
+		if err != nil {
+			slog.Error("Fatal: invalid S3/R2 object storage configuration", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("S3/R2 object storage configured for streaming backups & PITR",
+			"bucket", cfg.S3Bucket,
+			"endpoint", cfg.S3Endpoint,
+			"encrypted", len(encKey) > 0,
+		)
+	}
+
 	replMgr := repl.NewManager(cfg.ReplSyncMode, cfg.ReplSyncTimeout, cfg.WALArchiveDir)
+	replMgr.ConfigureObjectStore(s3Client, encKey, cfg.WALRetentionHours)
 	defer replMgr.Close()
 
 	engOpts := store.EngineOptions{
-		DataDir:            dataDir,
-		CacheSizeBytes:     cfg.CacheSizeMB << 20,
-		MemTableSizeBytes:  uint64(cfg.MemTableSizeMB) << 20,
-		MaxOpenFiles:       cfg.MaxOpenFiles,
-		MinFreeDiskBytes:   cfg.MinFreeDiskMB << 20,
-		Role:               store.NodeRole(cfg.Role),
-		ReplicationEnabled: cfg.ReplEnabled || cfg.WALArchiveDir != "",
-		WALArchiveDir:      cfg.WALArchiveDir,
-		OnReplCommit:       replMgr.OnCommitHook,
+		DataDir:             dataDir,
+		CacheSizeBytes:      cfg.CacheSizeMB << 20,
+		MemTableSizeBytes:   uint64(cfg.MemTableSizeMB) << 20,
+		MaxOpenFiles:        cfg.MaxOpenFiles,
+		MinFreeDiskBytes:    cfg.MinFreeDiskMB << 20,
+		Role:                store.NodeRole(cfg.Role),
+		ReplicationEnabled:  cfg.ReplEnabled || cfg.WALArchiveDir != "" || s3Client != nil,
+		LeaseRequired:       false, // Armed right before opening the client TCP listener so local pre-listener bootstrap & PITR restores succeed cleanly.
+		WALArchiveDir:       cfg.WALArchiveDir,
+		ObjectStore:         s3Client,
+		BackupEncryptionKey: encKey,
+		OnReplCommit:        replMgr.OnCommitHook,
 	}
 	if err := store.InitEngine(engOpts); err != nil {
 		slog.Error("Fatal error starting Pebble v2 Engine", "error", err)
@@ -324,23 +553,57 @@ func main() {
 		}
 	}()
 
-	// --- Boot-Time Restore (with optional PITR target) ---
-	if cfg.RestoreFile != "" {
+	// --- Boot-Time Restore (Local file or S3/R2 key, with optional PITR target) ---
+	buildRestoreOpts := func() store.RestoreOptions {
+		opts := store.RestoreOptions{
+			WALArchiveDir: cfg.WALArchiveDir,
+			ObjectStore:   s3Client,
+			EncryptionKey: encKey,
+			TargetLSN:     cfg.RestoreTargetLSN,
+		}
+		if cfg.RestoreTargetTime != "" {
+			tParsed, parseErr := time.Parse(time.RFC3339Nano, cfg.RestoreTargetTime)
+			if parseErr != nil {
+				slog.Error("Invalid LUNADB_RESTORE_TARGET_TIME (expected RFC3339)", "value", cfg.RestoreTargetTime, "error", parseErr)
+				os.Exit(1)
+			}
+			opts.TargetTime = tParsed
+		}
+		return opts
+	}
+
+	if cfg.RestoreS3Key != "" {
+		if s3Client == nil {
+			slog.Error("Fatal: LUNADB_RESTORE_S3_KEY is set, but LUNADB_S3_BUCKET credentials are missing")
+			os.Exit(1)
+		}
+		s3Marker := filepath.Join(dataDir, ".s3_restore_completed")
+		prevKey, _ := os.ReadFile(s3Marker)
+		if strings.TrimSpace(string(prevKey)) == strings.TrimSpace(cfg.RestoreS3Key) {
+			slog.Info("Skipping boot-time S3 restore (already completed for this key)", "s3_key", cfg.RestoreS3Key)
+		} else {
+			slog.Warn("Boot-time S3 PITR restore requested before accepting connections", "s3_key", cfg.RestoreS3Key)
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+			err := store.RestoreBackupFromS3(restoreCtx, s3Client, cfg.RestoreS3Key, buildRestoreOpts())
+			cancel()
+			if err != nil {
+				slog.Error("Fatal error during boot-time S3 restore", "s3_key", cfg.RestoreS3Key, "error", err)
+				os.Exit(1)
+			}
+			if eng := store.GetEngine(); eng != nil {
+				eng.SetReplCommitHook(replMgr.OnCommitHook)
+			}
+			if wErr := storage.AtomicWriteFile(s3Marker, []byte(strings.TrimSpace(cfg.RestoreS3Key)), 0640); wErr != nil {
+				slog.Error("Fatal error writing S3 restore completion marker", "marker", s3Marker, "error", wErr)
+				os.Exit(1)
+			}
+			slog.Info("Boot-time S3 PITR restore completed cleanly", "s3_key", cfg.RestoreS3Key)
+		}
+	} else if cfg.RestoreFile != "" {
 		slog.Warn("Boot-time restore requested before accepting connections", "file", cfg.RestoreFile)
-		var restoreOpts store.RestoreOptions
-		if cfg.WALArchiveDir != "" && (cfg.RestoreTargetTime != "" || cfg.RestoreTargetLSN > 0) {
-			restoreOpts = store.RestoreOptions{
-				WALArchiveDir: cfg.WALArchiveDir,
-				TargetLSN:     cfg.RestoreTargetLSN,
-			}
-			if cfg.RestoreTargetTime != "" {
-				tParsed, parseErr := time.Parse(time.RFC3339Nano, cfg.RestoreTargetTime)
-				if parseErr != nil {
-					slog.Error("Invalid LUNADB_RESTORE_TARGET_TIME (expected RFC3339)", "value", cfg.RestoreTargetTime, "error", parseErr)
-					os.Exit(1)
-				}
-				restoreOpts.TargetTime = tParsed
-			}
+		restoreOpts := store.RestoreOptions{EncryptionKey: encKey}
+		if (cfg.WALArchiveDir != "" || s3Client != nil) && (cfg.RestoreTargetTime != "" || cfg.RestoreTargetLSN > 0) {
+			restoreOpts = buildRestoreOpts()
 		}
 
 		if err := store.RestoreBackup(cfg.RestoreFile, restoreOpts); err != nil {
@@ -397,8 +660,15 @@ func main() {
 			slog.Error("Fatal error bootstrapping default users", "error", err)
 			os.Exit(1)
 		}
-		if cfg.WALArchiveDir != "" {
+		if cfg.WALArchiveDir != "" || s3Client != nil {
 			replMgr.StartPITRArchiver(2 * time.Second)
+		}
+	}
+
+	// Arm mandatory HA primary lease fencing (if enabled) right before accepting external TCP traffic.
+	if cfg.LeaseRequired {
+		if eng := store.GetEngine(); eng != nil {
+			eng.SetLeaseRequired(true)
 		}
 	}
 
@@ -414,18 +684,56 @@ func main() {
 		GetCertificate: tlsReloader.GetCertificate,
 		MinVersion:     tls.VersionTLS12,
 	}
-	listener, err := tls.Listen("tcp", cfg.Port, tlsConfig)
+	rawListener, err := net.Listen("tcp", cfg.Port)
 	if err != nil {
-		slog.Error("Fatal error starting TLS TCP server", "port", cfg.Port, "error", err)
+		slog.Error("Fatal error starting TCP listener", "port", cfg.Port, "error", err)
 		os.Exit(1)
 	}
-	slog.Info("TLS TCP server listening securely", "port", cfg.Port, "role", cfg.Role)
+	slog.Info("TLS TCP server listening securely", "port", cfg.Port, "role", cfg.Role, "proxy_protocol_v2", len(trustedCIDRs) > 0)
 
-	srv := NewServer(cfg, collectionManager, transactionManager, listener)
+	srv := NewServer(cfg, collectionManager, transactionManager, rawListener)
+	srv.SetTLSAndProxy(tlsConfig, trustedCIDRs)
 	if store.NodeRole(cfg.Role) == store.RolePrimary {
 		srv.SetReplStreamer(replMgr.ServeReplStream)
 	}
 	srv.Start()
+
+	// --- 4b. Optional Local Open Core Control Socket (LUNADB_ADMIN_SOCKET, 0600 UDS) ---
+	var replicaMu sync.Mutex
+	adminCtrl, err := admin.StartControlServer(admin.ControlConfig{
+		SocketPath:        cfg.AdminSocket,
+		CheckpointBaseDir: cfg.CheckpointBaseDir,
+		DisconnectClients: srv.DisconnectAllClients,
+		AbortTransactions: transactionManager.AbortAllActiveCount,
+		ActiveTxCount:     transactionManager.ActiveCount,
+		OnBeforePromote: func(_ uint64) error {
+			replicaMu.Lock()
+			rc := replicaClient
+			replicaClient = nil
+			replicaMu.Unlock()
+			if rc != nil {
+				rc.Close()
+			}
+			return nil
+		},
+		OnAfterPromote: func(_ uint64) error {
+			srv.SetReplStreamer(replMgr.ServeReplStream)
+			if err := BootstrapDefaultUsers(collectionManager, cfg); err != nil {
+				slog.Warn("BootstrapDefaultUsers on promoted primary returned warning", "error", err)
+			}
+			if cfg.WALArchiveDir != "" || s3Client != nil {
+				replMgr.StartPITRArchiver(2 * time.Second)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		slog.Error("Fatal error starting local /admin control socket", "socket", cfg.AdminSocket, "error", err)
+		os.Exit(1)
+	}
+	if adminCtrl != nil {
+		defer func() { _ = adminCtrl.Close() }()
+	}
 
 	// --- 5. Optional Prometheus /healthz /readyz Observability Server ---
 	var adminSrv *obs.AdminServer
@@ -437,17 +745,26 @@ func main() {
 			}
 			st := eng.Stats()
 			var repApplied uint64
-			if replicaClient != nil {
-				repApplied = replicaClient.AppliedLSN()
+			replicaMu.Lock()
+			rc := replicaClient
+			replicaMu.Unlock()
+			if rc != nil {
+				repApplied = rc.AppliedLSN()
 			}
+			susp, _, _ := eng.IsSuspended()
 			return obs.EngineMetricsSnapshot{
 				Ready:              true,
 				Role:               string(eng.Role()),
 				ClusterID:          eng.ClusterID(),
+				Term:               eng.Term(),
 				LastLSN:            eng.LastLSN(),
 				ActiveTransactions: int64(transactionManager.ActiveCount()),
 				CommitLogEntries:   int(eng.CommitLogSize()),
+				DiskUsedBytes:      eng.EffectiveDiskBytes(),
+				MemTableBytes:      st.MemTableBytes,
 				DiskReadOnly:       st.DiskSpaceConstrained,
+				Suspended:          susp,
+				Fenced:             eng.IsFenced(),
 				FreeDiskBytes:      st.FreeDiskBytes,
 				ReplicaAppliedLSN:  repApplied,
 				ConnectedReplicas:  replMgr.ConnectedReplicaCount(),
@@ -486,7 +803,7 @@ func main() {
 	// --- 7. Graceful Shutdown ---
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	fmt.Printf("LunaDB v2.0.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
+	fmt.Printf("LunaDB v2.1.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
 	<-sigChan
 
 	slog.Info("Termination signal received. Starting graceful shutdown...")

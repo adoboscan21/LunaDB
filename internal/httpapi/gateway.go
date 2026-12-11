@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -25,11 +26,13 @@ import (
 
 const defaultMaxHTTPBodyBytes int64 = 32 << 20 // 32 MiB request body cap
 
-// GatewayConfig configures the decoupled HTTP/2 Edge gateway server and its TCP/TLS upstream pool.
+// GatewayConfig configures the decoupled HTTP/2 Edge gateway server in either static single-upstream mode
+// (default self-hosted) or dynamic Open Core multi-tenant resolver mode (when Resolver.URL is configured).
 type GatewayConfig struct {
 	ListenAddr        string
 	TLSConfig         *tls.Config // Optional; nil serves plain HTTP/1.1 (for external TLS terminators or local tests)
 	Upstream          UpstreamConfig
+	Resolver          ResolverConfig
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -40,14 +43,18 @@ type GatewayConfig struct {
 }
 
 // Gateway is a stateless HTTP/2 + HTTP/1.1 Edge/Serverless RPC & Query server backed
-// exclusively by a persistent TLS 1.2+ TCP connection pool to lunadb-server.
+// exclusively by persistent TLS 1.2+ TCP connection pool(s) to lunadb-server.
 type Gateway struct {
 	cfg      GatewayConfig
-	pool     *UpstreamPool
+	pool     *UpstreamPool        // Non-nil in static single-upstream mode
+	resolver *MultiTenantResolver // Non-nil in dynamic Open Core resolver mode
 	srv      *http.Server
 	listener net.Listener
 	corsAll  bool
 	corsSet  map[string]struct{}
+
+	staticBytesIn  atomic.Uint64
+	staticBytesOut atomic.Uint64
 }
 
 // StartGateway binds the HTTP/2 listener and starts serving Edge API requests against cfg.Upstream.
@@ -74,9 +81,22 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 		cfg.MaxBodyBytes = defaultMaxHTTPBodyBytes
 	}
 
-	pool, err := NewUpstreamPool(cfg.Upstream)
-	if err != nil {
-		return nil, err
+	var pool *UpstreamPool
+	var resolver *MultiTenantResolver
+	var err error
+	if strings.TrimSpace(cfg.Resolver.URL) != "" {
+		if err := cfg.Upstream.normalize(); err != nil {
+			return nil, err
+		}
+		resolver, err = newMultiTenantResolver(cfg.Resolver, cfg.Upstream)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		pool, err = NewUpstreamPool(cfg.Upstream)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var ln net.Listener
@@ -91,13 +111,19 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 		ln, err = net.Listen("tcp", cfg.ListenAddr)
 	}
 	if err != nil {
-		_ = pool.Close()
+		if pool != nil {
+			_ = pool.Close()
+		}
+		if resolver != nil {
+			_ = resolver.Close()
+		}
 		return nil, fmt.Errorf("failed to bind HTTP/2 Edge gateway on %s: %w", cfg.ListenAddr, err)
 	}
 
 	g := &Gateway{
 		cfg:      cfg,
 		pool:     pool,
+		resolver: resolver,
 		listener: ln,
 		corsSet:  make(map[string]struct{}, len(cfg.CORSOrigins)),
 	}
@@ -132,11 +158,18 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 			slog.Error("HTTP/2 Edge gateway exited with error", "error", sErr)
 		}
 	}()
+	upstreamLabel := cfg.Resolver.URL
+	poolSizeLabel := cfg.Upstream.PoolSize
+	if pool != nil {
+		upstreamLabel = pool.cfg.Addr
+		poolSizeLabel = pool.cfg.PoolSize
+	}
 	slog.Info("LunaDB HTTP/2 Edge gateway listening",
 		"listen_addr", ln.Addr().String(),
-		"upstream", pool.cfg.Addr,
+		"upstream", upstreamLabel,
+		"multi_tenant", resolver != nil,
 		"tls", cfg.TLSConfig != nil,
-		"pool_size", pool.cfg.PoolSize,
+		"pool_size", poolSizeLabel,
 	)
 	return g, nil
 }
@@ -149,7 +182,35 @@ func (g *Gateway) Addr() string {
 	return g.listener.Addr().String()
 }
 
-// UpstreamPool returns the underlying TCP/TLS upstream pool for diagnostics and testing.
+// ResolverAdminAddr returns the bound internal resolver admin/metrics listener address (empty if disabled).
+func (g *Gateway) ResolverAdminAddr() string {
+	if g == nil || g.resolver == nil {
+		return ""
+	}
+	return g.resolver.AdminAddr()
+}
+
+// InvalidateEndpoint evicts cached routes and closes pooled sockets for endpointID / host in multi-tenant mode.
+func (g *Gateway) InvalidateEndpoint(endpointID, host string) int {
+	if g == nil || g.resolver == nil {
+		return 0
+	}
+	return g.resolver.Invalidate(endpointID, host)
+}
+
+// MetricsText returns Prometheus text metrics for multi-tenant pools and per-endpoint traffic.
+func (g *Gateway) MetricsText() string {
+	if g == nil {
+		return ""
+	}
+	if g.resolver != nil {
+		return g.resolver.RenderMetrics()
+	}
+	return fmt.Sprintf("lunadb_api_bytes_in_total{endpoint_id=\"default\"} %d\nlunadb_api_bytes_out_total{endpoint_id=\"default\"} %d\n",
+		g.staticBytesIn.Load(), g.staticBytesOut.Load())
+}
+
+// UpstreamPool returns the underlying TCP/TLS upstream pool for diagnostics and testing (static mode).
 func (g *Gateway) UpstreamPool() *UpstreamPool {
 	if g == nil {
 		return nil
@@ -170,6 +231,9 @@ func (g *Gateway) Close() error {
 	}
 	if g.pool != nil {
 		_ = g.pool.Close()
+	}
+	if g.resolver != nil {
+		_ = g.resolver.Close()
 	}
 	return srvErr
 }
@@ -192,8 +256,40 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		next.ServeHTTP(w, r)
+		crc := &countingReadCloser{ReadCloser: r.Body}
+		r.Body = crc
+		mrw := &meteringResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(mrw, r)
+		if g.resolver != nil {
+			ep := mrw.Header().Get("X-LunaDB-Resolved-Endpoint")
+			mrw.Header().Del("X-LunaDB-Resolved-Endpoint")
+			if ep != "" {
+				g.resolver.recordTraffic(ep, mrw.status, crc.n, mrw.bytesOut)
+			}
+		} else {
+			if crc.n > 0 {
+				g.staticBytesIn.Add(uint64(crc.n))
+			}
+			if mrw.bytesOut > 0 {
+				g.staticBytesOut.Add(uint64(mrw.bytesOut))
+			}
+		}
 	})
+}
+
+func (g *Gateway) acquireUpstreamPool(w http.ResponseWriter, r *http.Request) (*UpstreamPool, bool) {
+	if g.resolver == nil {
+		return g.pool, true
+	}
+	pool, epID, err := g.resolver.ResolvePool(r)
+	if epID != "" {
+		w.Header().Set("X-LunaDB-Resolved-Endpoint", epID)
+	}
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return nil, false
+	}
+	return pool, true
 }
 
 func (g *Gateway) originAllowed(origin string) bool {
@@ -326,6 +422,13 @@ func writeDecodeError(w http.ResponseWriter, err error, fallbackMsg string) {
 
 func writeTransportErrHTTP(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrEndpointNotFound):
+		writeErrorJSON(w, http.StatusNotFound, "ERR_ENDPOINT_NOT_FOUND", err.Error(), false)
+	case errors.Is(err, ErrEndpointWaking):
+		w.Header().Set("Retry-After", "1")
+		writeErrorJSON(w, http.StatusServiceUnavailable, protocol.ErrCodeEndpointWaking, err.Error(), true)
+	case errors.Is(err, ErrTenantSuspendedHTTP):
+		writeErrorJSON(w, http.StatusServiceUnavailable, protocol.ErrCodeTenantSuspended, err.Error(), false)
 	case errors.Is(err, ErrUpstreamAuthFailed):
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrPoolAcquireTimeout):
@@ -356,6 +459,28 @@ func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
 			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, retryable)
 		case protocol.ErrCodeDiskFull:
 			writeErrorJSON(w, http.StatusInsufficientStorage, code, msg, retryable)
+		case protocol.ErrCodeQuotaExceeded:
+			httpCode := http.StatusPaymentRequired
+			if resp.Structured.Details != nil {
+				if resKind, ok := resp.Structured.Details["resource"].(string); ok && resKind == "disk" {
+					httpCode = http.StatusInsufficientStorage
+				}
+			}
+			writeErrorJSON(w, httpCode, code, msg, false)
+		case protocol.ErrCodeRateLimited:
+			w.Header().Set("Retry-After", "1")
+			writeErrorJSON(w, http.StatusTooManyRequests, code, msg, true)
+		case protocol.ErrCodeTenantSuspended:
+			if retryable {
+				w.Header().Set("Retry-After", "1")
+			}
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, retryable)
+		case protocol.ErrCodeEndpointWaking:
+			w.Header().Set("Retry-After", "1")
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
+		case protocol.ErrCodeFencedPrimary:
+			w.Header().Set("Retry-After", "1")
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
 		case protocol.ErrCodeResourceExhausted:
 			writeErrorJSON(w, http.StatusUnprocessableEntity, code, msg, retryable)
 		case protocol.ErrCodeTimeout:
@@ -390,14 +515,31 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "GET required", false)
 		return
 	}
-	sh, err := g.pool.HealthHello(r.Context())
+	// In multi-tenant dynamic resolver mode, container loopback healthchecks (127.0.0.1 / localhost without tenant Host)
+	// verify gateway readiness directly without failing route resolution.
+	if g.resolver != nil {
+		hostKey := extractRoutingHostKey(r, g.cfg.Resolver.TrustEndpointHeader)
+		if isLoopbackHealthHost(hostKey) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "ok",
+				"version": "2.1.0",
+				"mode":    "multi_tenant",
+			})
+			return
+		}
+	}
+	pool, ok := g.acquireUpstreamPool(w, r)
+	if !ok {
+		return
+	}
+	sh, err := pool.HealthHello(r.Context())
 	if err != nil {
 		writeErrorJSON(w, http.StatusServiceUnavailable, "ERR_UPSTREAM_UNAVAILABLE", err.Error(), true)
 		return
 	}
 	version := sh.ServerVersion
 	if version == "" {
-		version = "2.0.0"
+		version = "2.1.0"
 	}
 	role := sh.Role
 	if role == "" {
@@ -408,6 +550,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"version":    version,
 		"role":       role,
 		"cluster_id": sh.ClusterID,
+		"term":       sh.Term,
 	})
 }
 
@@ -438,8 +581,12 @@ func (g *Gateway) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "username and password are required", false)
 		return
 	}
+	pool, ok := g.acquireUpstreamPool(w, r)
+	if !ok {
+		return
+	}
 
-	tok, user, exp, err := g.pool.IssueToken(r.Context(), req.Username, req.Password, req.TTLSeconds)
+	tok, user, exp, err := pool.IssueToken(r.Context(), req.Username, req.Password, req.TTLSeconds)
 	if err != nil {
 		writeTransportErrHTTP(w, err)
 		return
@@ -471,10 +618,14 @@ func (g *Gateway) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err, "invalid query payload")
 		return
 	}
-	g.executeQueryOverUpstream(w, r, creds, req.Collection, req.Query)
+	pool, ok := g.acquireUpstreamPool(w, r)
+	if !ok {
+		return
+	}
+	g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
 }
 
-func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Request, creds AuthCreds, collection string, queryMap map[string]any) {
+func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Request, pool *UpstreamPool, creds AuthCreds, collection string, queryMap map[string]any) {
 	if strings.TrimSpace(collection) == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection is required", false)
 		return
@@ -488,7 +639,7 @@ func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Reques
 		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "failed to encode query BSON", false)
 		return
 	}
-	resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+	resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 		return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
 	})
 	if err != nil {
@@ -550,10 +701,14 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err, "invalid rpc payload")
 		return
 	}
+	pool, ok := g.acquireUpstreamPool(w, r)
+	if !ok {
+		return
+	}
 
 	switch req.Op {
 	case "collection_list":
-		resp, err := g.pool.Exec(r.Context(), creds, protocol.WriteCollectionListCommand)
+		resp, err := pool.Exec(r.Context(), creds, protocol.WriteCollectionListCommand)
 		if err != nil {
 			writeTransportErrHTTP(w, err)
 			return
@@ -574,7 +729,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "collections": wrapper.List})
 
 	case "collection_create":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionCreateCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -588,7 +743,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "collection_delete":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionDeleteCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -602,7 +757,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "get":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
@@ -640,7 +795,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemSetCommand(wr, req.Collection, key, rawDoc)
 		})
 		if err != nil {
@@ -676,7 +831,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemSetManyCommand(wr, req.Collection, payload)
 		})
 		if err != nil {
@@ -699,7 +854,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemUpdateCommand(wr, req.Collection, req.Key, rawPatch)
 		})
 		if err != nil {
@@ -726,7 +881,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemUpdateManyCommand(wr, req.Collection, payload)
 		})
 		if err != nil {
@@ -749,7 +904,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "delete":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemDeleteCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
@@ -763,7 +918,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "delete_many":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemDeleteManyCommand(wr, req.Collection, req.Keys)
 		})
 		if err != nil {
@@ -787,7 +942,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionUpdateWhereCommand(wr, req.Collection, qBytes, pBytes)
 		})
 		if err != nil {
@@ -806,7 +961,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionDeleteWhereCommand(wr, req.Collection, qBytes)
 		})
 		if err != nil {
@@ -820,10 +975,10 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
 
 	case "query":
-		g.executeQueryOverUpstream(w, r, creds, req.Collection, req.Query)
+		g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
 
 	case "index_create":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexCreateCommand(wr, req.Collection, req.Field)
 		})
 		if err != nil {
@@ -846,7 +1001,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteIndexCreateExCommand(wr, req.Collection, specBytes)
 		})
 		if err != nil {
@@ -864,7 +1019,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "index": created})
 
 	case "index_list":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexListCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -887,7 +1042,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "indexes": wrapper.List})
 
 	case "index_delete":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexDeleteCommand(wr, req.Collection, req.Field)
 		})
 		if err != nil {
@@ -910,7 +1065,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionSchemaSetCommand(wr, req.Collection, schemaBytes)
 		})
 		if err != nil {
@@ -924,7 +1079,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "schema_get":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionSchemaGetCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -942,7 +1097,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "schema": schema})
 
 	case "analyze":
-		resp, err := g.pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
 			return protocol.WriteAnalyzeCommand(wr, req.Collection)
 		})
 		if err != nil {

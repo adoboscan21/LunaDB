@@ -1,6 +1,6 @@
-# LunaDB Interactive CLI Client (`lunadb-cli`)
+# LunaDB Interactive CLI Client (`lunadb-cli` — `v2.1.0`)
 
-The official interactive command-line client for **LunaDB v2.0** connects strictly over **TLS 1.2+** (`MinVersion: TLS 1.2`), supports Protocol v2 capability negotiation, tab autocompletion, quoted arguments, inline or file-backed JSON payloads, exact `int64 > 2^53` numeric preservation, and automatic history filtering for sensitive authentication commands.
+The official interactive command-line client for **LunaDB v2.1.0** connects strictly over **TLS 1.2+** (`MinVersion: TLS 1.2`), supports `lunadb://` connection URIs, OS Root CA verification out of the box, automatic Protocol v2.1 capability negotiation (`CmdHello`), Fast-Auth tokens, tab autocompletion, quoted arguments, inline or file-backed JSON payloads, exact `int64 > 2^53` numeric preservation, and automatic history filtering for sensitive authentication commands.
 
 ---
 
@@ -19,23 +19,28 @@ CGO_ENABLED=0 go build -o lunadb-cli ./cmd/client
 
 | Flag / Env Var | Default | Description |
 |---|---|---|
+| `-url <lunadb://...>` | `""` | Connection URI (`lunadb://` or `lunadbs://`, including userinfo, `/database`, `?token=`, `?ca=`, `?servername=`, `?insecure=true`). Also configurable via `LUNADB_URL`. |
 | `-u <username>` | `""` | Username for automatic login at startup. If `-p` and `LUNADB_PASSWORD` are omitted, the CLI securely prompts for the password without echoing characters. |
 | `-p <password>` | `""` | Password for automatic login (avoid on shared hosts; prefer interactive prompt or `LUNADB_PASSWORD`). |
-| `-cert <path>` | `certificates/server.crt` | Path to the server/CA PEM certificate used to verify the TLS server identity. Can also be set via `LUNADB_CERT`. |
+| `-cert <path>` | *(optional)* | Path to a custom PEM CA/server certificate (or `LUNADB_CERT`). When omitted, auto-uses local `certificates/server.crt` if present, otherwise uses the **operating system Root CA store** so public TLS / managed endpoints work with zero flags. |
+| `-insecure` | `false` | Skips TLS certificate verification (development/testing only; prints an explicit warning). |
 | `LUNADB_PASSWORD` | `""` | Fallback password used when `-u` is provided without `-p`. |
-| Positional `[addr]` | `localhost:5876` | Server address in `host:port` or `[ipv6]:port` format. |
+| Positional `[addr]` | `localhost:5876` | Server address in `host:port`, `[ipv6]:port`, or `lunadb://...` URI format. |
 
 ### Examples
 
 ```bash
-# Connect to localhost with interactive password prompt
-./lunadb-cli -u root -cert certificates/server.crt localhost:5876
+# Connect to a public TLS or managed LunaDB endpoint using OS Root CAs
+./lunadb-cli -url 'lunadb://admin@ep-abc123.us-east-1.lunadb.cloud:5876/default'
+
+# Connect via Fast-Auth token in URI
+./lunadb-cli -url 'lunadb://localhost:5876/default?token=v2.eyJ...&ca=certificates/server.crt'
+
+# Connect to localhost (auto-discovers local certificates/server.crt if present)
+./lunadb-cli -u root localhost:5876
 
 # Connect to an IPv6 server using LUNADB_CERT
 LUNADB_CERT=/etc/lunadb/ca.crt ./lunadb-cli -u admin '[::1]:5876'
-
-# Connect without immediate login (authenticate interactively inside the prompt)
-./lunadb-cli localhost:5876
 ```
 
 ### Security & History Behavior
@@ -229,9 +234,11 @@ root> update password app_reader
 New password for 'app_reader': ********
 root> user delete app_reader
 
-# Online non-blocking .tar.zst backup (SHA-256 verified) & restore
+# Online non-blocking .tar.zst backup (local or direct S3/R2 streaming) & SHA-256 verified restore
 root> backup
-root> restore backup_20261210_120000.tar.zst
+root> restore lunadb_backup_20261211_120000_000001_1.tar.zst
+# Or restore directly from S3/R2 when S3 object storage is configured on the server:
+root> restore s3://my-lunadb-backups/backups/cluster-id/backup_term00000001_lsn0000000000000042_20261211_120000.tar.zst.enc
 ```
 
 > **Note on session revocation:** Deleting a user, modifying permissions, or rotating a password immediately increments `globalAuthGeneration`, invalidating all active sessions and issued tokens for that user.

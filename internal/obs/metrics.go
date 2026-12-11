@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Metrics holds lock-free runtime counters exposed via Prometheus /metrics.
+// Metrics holds lock-free runtime counters exposed via Prometheus /metrics and /admin/usage.
 type Metrics struct {
 	ActiveConnections    atomic.Int64
 	TotalConnections     atomic.Uint64
@@ -31,20 +31,73 @@ type Metrics struct {
 	QueryCount           atomic.Uint64
 	ReplRecordsSent      atomic.Uint64
 	ReplRecordsApplied   atomic.Uint64
+
+	// v2.1 Open Core resource & traffic metering counters
+	ReadOps             atomic.Uint64
+	WriteOps            atomic.Uint64
+	DocsRead            atomic.Uint64
+	DocsWritten         atomic.Uint64
+	LogicalBytesWritten atomic.Uint64
+	BytesIn             atomic.Uint64
+	BytesOut            atomic.Uint64
+	QuotaRejections     atomic.Uint64
+	RateLimitRejections atomic.Uint64
+	SuspendedRejections atomic.Uint64
+	FencedRejections    atomic.Uint64
 }
 
 // Global is the singleton observability registry for the LunaDB server process.
 var Global = &Metrics{}
+
+type countingConn struct {
+	net.Conn
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		Global.BytesIn.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		Global.BytesOut.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Unwrap() net.Conn {
+	return c.Conn
+}
+
+// WrapCountingConn wraps a net.Conn to meter physical network ingress and egress bytes atomically.
+func WrapCountingConn(conn net.Conn) net.Conn {
+	if conn == nil {
+		return nil
+	}
+	if _, already := conn.(*countingConn); already {
+		return conn
+	}
+	return &countingConn{Conn: conn}
+}
 
 // EngineMetricsSnapshot carries live storage & replication state into /metrics and /readyz.
 type EngineMetricsSnapshot struct {
 	Ready              bool   `json:"ready"`
 	Role               string `json:"role"`
 	ClusterID          string `json:"cluster_id"`
+	Term               uint64 `json:"term"`
 	LastLSN            uint64 `json:"last_lsn"`
 	ActiveTransactions int64  `json:"active_transactions"`
 	CommitLogEntries   int    `json:"commit_log_entries"`
+	DiskUsedBytes      int64  `json:"disk_used_bytes"`
+	MemTableBytes      uint64 `json:"memtable_bytes"`
 	DiskReadOnly       bool   `json:"disk_read_only"`
+	Suspended          bool   `json:"suspended"`
+	Fenced             bool   `json:"fenced"`
 	FreeDiskBytes      uint64 `json:"free_disk_bytes"`
 	ReplicaAppliedLSN  uint64 `json:"replica_applied_lsn"`
 	ConnectedReplicas  int    `json:"connected_replicas"`
@@ -72,7 +125,7 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":  "ok",
-			"version": "2.0.0",
+			"version": "2.1.0",
 		})
 	})
 
@@ -80,7 +133,7 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		w.Header().Set("Content-Type", "application/json")
 		snap := snapshotFn()
 		status := http.StatusOK
-		if !snap.Ready || snap.DiskReadOnly {
+		if !snap.Ready || snap.DiskReadOnly || snap.Suspended || snap.Fenced {
 			status = http.StatusServiceUnavailable
 		}
 		w.WriteHeader(status)
@@ -148,6 +201,42 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		fmt.Fprintf(w, "# HELP lunadb_storage_disk_free_bytes Available bytes on data directory filesystem.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_storage_disk_free_bytes gauge\n")
 		fmt.Fprintf(w, "lunadb_storage_disk_free_bytes %d\n", snap.FreeDiskBytes)
+
+		fmt.Fprintf(w, "# HELP lunadb_storage_disk_used_bytes Total bytes used by SSTables and active MemTables.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_storage_disk_used_bytes gauge\n")
+		fmt.Fprintf(w, "lunadb_storage_disk_used_bytes %d\n", snap.DiskUsedBytes)
+
+		fmt.Fprintf(w, "# HELP lunadb_storage_memtable_bytes Current active MemTable size in bytes.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_storage_memtable_bytes gauge\n")
+		fmt.Fprintf(w, "lunadb_storage_memtable_bytes %d\n", snap.MemTableBytes)
+
+		fmt.Fprintf(w, "# HELP lunadb_storage_term Current replication/failover timeline term.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_storage_term gauge\n")
+		fmt.Fprintf(w, "lunadb_storage_term %d\n", snap.Term)
+
+		fmt.Fprintf(w, "# HELP lunadb_read_ops_total Total storage read operations.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_read_ops_total counter\n")
+		fmt.Fprintf(w, "lunadb_read_ops_total %d\n", Global.ReadOps.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_write_ops_total Total storage write operations.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_write_ops_total counter\n")
+		fmt.Fprintf(w, "lunadb_write_ops_total %d\n", Global.WriteOps.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_docs_read_total Total documents read.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_docs_read_total counter\n")
+		fmt.Fprintf(w, "lunadb_docs_read_total %d\n", Global.DocsRead.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_docs_written_total Total documents written or deleted.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_docs_written_total counter\n")
+		fmt.Fprintf(w, "lunadb_docs_written_total %d\n", Global.DocsWritten.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_network_bytes_in_total Total TCP bytes received from clients.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_network_bytes_in_total counter\n")
+		fmt.Fprintf(w, "lunadb_network_bytes_in_total %d\n", Global.BytesIn.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_network_bytes_out_total Total TCP bytes sent to clients.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_network_bytes_out_total counter\n")
+		fmt.Fprintf(w, "lunadb_network_bytes_out_total %d\n", Global.BytesOut.Load())
 
 		diskRO := 0
 		if snap.DiskReadOnly {

@@ -141,6 +141,7 @@ type DataStore interface {
 	StreamAllContext(ctx context.Context, callback func(key string, value []byte) bool) error
 	StreamAllParallel(callback func(key string, value []byte) bool)
 	StreamAllParallelContext(ctx context.Context, callback func(workerID int, key string, value []byte) bool) error
+	StreamAllValuesParallelContext(ctx context.Context, maxWorkers int, callback func(workerID int, payloadView []byte) bool) error
 
 	// Index DDL & Metadata
 	CreateIndex(field string) error

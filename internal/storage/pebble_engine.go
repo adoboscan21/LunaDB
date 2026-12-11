@@ -97,7 +97,8 @@ type pebbleEngine struct {
 	cache            *pebble.Cache
 	dataDir          string
 	pebbleDir        string
-	clusterID        string
+	metaMu           sync.RWMutex
+	meta             EngineMetadata
 	minFreeDiskBytes uint64
 	closed           atomic.Bool
 
@@ -146,6 +147,10 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		if meta.ClusterID == "" {
 			meta.ClusterID = uuid.New().String()
 		}
+		if meta.Term == 0 {
+			// Seamless v2.0 Pebble data directory compatibility: missing term defaults to 1.
+			meta.Term = 1
+		}
 	} else if os.IsNotExist(err) {
 		// Guard against legacy v1 bbolt shard files even if system_metadata.json was removed.
 		if legacyMatches, _ := filepath.Glob(filepath.Join(opts.DataDir, "luna_*.db")); len(legacyMatches) > 0 {
@@ -158,6 +163,7 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 			FormatVersion: 2,
 			Engine:        "pebble",
 			ClusterID:     uuid.New().String(),
+			Term:          1,
 			CreatedAt:     time.Now().UTC(),
 		}
 		if !opts.ReadOnly {
@@ -171,6 +177,15 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		}
 	} else {
 		return nil, fmt.Errorf("storage: failed to read system_metadata.json: %w", err)
+	}
+
+	// Clean up any orphan ephemeral checkpoint directories (DataDir/tmp/ckpt_*) left by an abrupt crash.
+	if !opts.ReadOnly {
+		if orphanCkpts, _ := filepath.Glob(filepath.Join(opts.DataDir, "tmp", "ckpt_*")); len(orphanCkpts) > 0 {
+			for _, p := range orphanCkpts {
+				_ = os.RemoveAll(p)
+			}
+		}
 	}
 
 	if err := os.MkdirAll(pebbleDir, 0750); err != nil {
@@ -218,6 +233,85 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		return nil, fmt.Errorf("storage: pebble.Open failed in '%s': %w", pebbleDir, err)
 	}
 
+	// Post-clone branch hygiene: if DataDir/.reinit_branch exists, atomically purge inherited replication WAL/state,
+	// rotate cluster_id, record parent_cluster_id + branch_lsn, reset term=1, and remove the marker.
+	reinitPath := filepath.Join(opts.DataDir, ".reinit_branch")
+	if !opts.ReadOnly {
+		if rawMarker, rErr := os.ReadFile(reinitPath); rErr == nil {
+			var spec BranchReinitSpec
+			trimmed := strings.TrimSpace(string(rawMarker))
+			if trimmed != "" {
+				if uErr := json.Unmarshal([]byte(trimmed), &spec); uErr != nil {
+					_ = db.Close()
+					cache.Unref()
+					return nil, fmt.Errorf("storage: malformed .reinit_branch JSON: %w", uErr)
+				}
+			}
+			parentID := strings.TrimSpace(spec.ParentClusterID)
+			if parentID == "" {
+				parentID = meta.ClusterID
+			}
+			newID := strings.TrimSpace(spec.NewClusterID)
+			if newID == "" || newID == parentID {
+				newID = uuid.New().String()
+			}
+
+			// Purge inherited NSRepl (0x05) and MetaRepl (0x04/'r') atomically with durable WAL sync.
+			purgeBatch := db.NewBatch()
+			replStart := []byte{NSRepl}
+			replEnd := PrefixUpperBound(replStart)
+			metaReplStart, metaReplEnd := MetaSubRange(MetaRepl)
+			if dErr := purgeBatch.DeleteRange(replStart, replEnd, nil); dErr != nil {
+				_ = purgeBatch.Close()
+				_ = db.Close()
+				cache.Unref()
+				return nil, fmt.Errorf("storage: branch hygiene failed clearing NSRepl: %w", dErr)
+			}
+			if dErr := purgeBatch.DeleteRange(metaReplStart, metaReplEnd, nil); dErr != nil {
+				_ = purgeBatch.Close()
+				_ = db.Close()
+				cache.Unref()
+				return nil, fmt.Errorf("storage: branch hygiene failed clearing MetaRepl: %w", dErr)
+			}
+			if cErr := purgeBatch.Commit(pebble.Sync); cErr != nil {
+				_ = purgeBatch.Close()
+				_ = db.Close()
+				cache.Unref()
+				return nil, fmt.Errorf("storage: branch hygiene commit failed: %w", cErr)
+			}
+			_ = purgeBatch.Close()
+
+			meta.ParentClusterID = parentID
+			meta.ClusterID = newID
+			meta.BranchLSN = spec.BranchLSN
+			meta.Term = 1
+			meta.CreatedAt = time.Now().UTC()
+
+			metaBytes, mErr := json.MarshalIndent(meta, "", "  ")
+			if mErr != nil {
+				_ = db.Close()
+				cache.Unref()
+				return nil, mErr
+			}
+			if wErr := AtomicWriteFile(metaPath, metaBytes, 0640); wErr != nil {
+				_ = db.Close()
+				cache.Unref()
+				return nil, fmt.Errorf("storage: branch hygiene failed updating system_metadata.json: %w", wErr)
+			}
+			if rmErr := os.Remove(reinitPath); rmErr != nil {
+				_ = db.Close()
+				cache.Unref()
+				return nil, fmt.Errorf("storage: branch hygiene failed removing .reinit_branch: %w", rmErr)
+			}
+			_ = SyncDir(opts.DataDir)
+			slog.Info("Branch clone hygiene (.reinit_branch) applied cleanly",
+				"new_cluster_id", meta.ClusterID,
+				"parent_cluster_id", meta.ParentClusterID,
+				"branch_lsn", meta.BranchLSN,
+			)
+		}
+	}
+
 	_ = SyncDir(opts.DataDir)
 
 	eng := &pebbleEngine{
@@ -225,7 +319,7 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		cache:            cache,
 		dataDir:          opts.DataDir,
 		pebbleDir:        pebbleDir,
-		clusterID:        meta.ClusterID,
+		meta:             meta,
 		minFreeDiskBytes: opts.MinFreeDiskBytes,
 	}
 	eng.refreshDiskSpace(true)
@@ -246,8 +340,44 @@ func (pebbleSlogLogger) Fatalf(format string, args ...any) {
 	slog.Error(fmt.Sprintf("[pebble FATAL] "+format, args...))
 }
 
-func (e *pebbleEngine) DataDir() string   { return e.dataDir }
-func (e *pebbleEngine) ClusterID() string { return e.clusterID }
+func (e *pebbleEngine) DataDir() string { return e.dataDir }
+
+func (e *pebbleEngine) ClusterID() string {
+	e.metaMu.RLock()
+	id := e.meta.ClusterID
+	e.metaMu.RUnlock()
+	return id
+}
+
+func (e *pebbleEngine) Metadata() EngineMetadata {
+	e.metaMu.RLock()
+	m := e.meta
+	e.metaMu.RUnlock()
+	return m
+}
+
+func (e *pebbleEngine) UpdateTerm(newTerm uint64) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	e.metaMu.Lock()
+	defer e.metaMu.Unlock()
+	if newTerm < e.meta.Term {
+		return fmt.Errorf("storage: cannot decrease term from %d to %d", e.meta.Term, newTerm)
+	}
+	updated := e.meta
+	updated.Term = newTerm
+	metaBytes, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		return err
+	}
+	metaPath := filepath.Join(e.dataDir, "system_metadata.json")
+	if err := AtomicWriteFile(metaPath, metaBytes, 0640); err != nil {
+		return err
+	}
+	e.meta = updated
+	return nil
+}
 
 func (e *pebbleEngine) refreshDiskSpace(force bool) uint64 {
 	if e.minFreeDiskBytes == 0 {
@@ -651,6 +781,7 @@ type BackupManifest struct {
 	FormatVersion int               `json:"format_version"`
 	Engine        string            `json:"engine"`
 	ClusterID     string            `json:"cluster_id"`
+	Term          uint64            `json:"term,omitempty"`
 	BaseLSN       uint64            `json:"base_lsn"`
 	CreatedAt     time.Time         `json:"created_at"`
 	Files         map[string]string `json:"files"` // relative filename -> hex SHA-256
@@ -661,6 +792,11 @@ const BackupManifestFilename = "backup_manifest.json"
 // ArchiveDirTarZstd packs all regular files in srcDir into destArchivePath (atomic temp + fsync + rename + dir.Sync)
 // along with a SHA-256 verified BackupManifest.
 func ArchiveDirTarZstd(srcDir, destArchivePath string, clusterID string, baseLSN uint64) (*BackupManifest, error) {
+	return ArchiveDirTarZstdWithTerm(srcDir, destArchivePath, clusterID, 1, baseLSN)
+}
+
+// ArchiveDirTarZstdWithTerm packs srcDir into destArchivePath embedding timeline term and baseLSN in the manifest.
+func ArchiveDirTarZstdWithTerm(srcDir, destArchivePath string, clusterID string, term uint64, baseLSN uint64) (*BackupManifest, error) {
 	destDir := filepath.Dir(destArchivePath)
 	if err := os.MkdirAll(destDir, 0750); err != nil {
 		return nil, err
@@ -677,7 +813,7 @@ func ArchiveDirTarZstd(srcDir, destArchivePath string, clusterID string, baseLSN
 		}
 	}()
 
-	manifest, err := StreamDirTarZstd(srcDir, tmpFile, clusterID, baseLSN)
+	manifest, err := StreamDirTarZstdWithTerm(srcDir, tmpFile, clusterID, term, baseLSN)
 	if err != nil {
 		_ = tmpFile.Close()
 		return nil, err
@@ -701,6 +837,14 @@ func ArchiveDirTarZstd(srcDir, destArchivePath string, clusterID string, baseLSN
 
 // StreamDirTarZstd streams all regular files in srcDir plus backup_manifest.json as tar+zstd into w.
 func StreamDirTarZstd(srcDir string, w io.Writer, clusterID string, baseLSN uint64) (*BackupManifest, error) {
+	return StreamDirTarZstdWithTerm(srcDir, w, clusterID, 1, baseLSN)
+}
+
+// StreamDirTarZstdWithTerm streams all regular files in srcDir plus backup_manifest.json (with Term) into w.
+func StreamDirTarZstdWithTerm(srcDir string, w io.Writer, clusterID string, term uint64, baseLSN uint64) (*BackupManifest, error) {
+	if term == 0 {
+		term = 1
+	}
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return nil, err
@@ -717,6 +861,7 @@ func StreamDirTarZstd(srcDir string, w io.Writer, clusterID string, baseLSN uint
 		FormatVersion: 2,
 		Engine:        "pebble",
 		ClusterID:     clusterID,
+		Term:          term,
 		BaseLSN:       baseLSN,
 		CreatedAt:     time.Now().UTC(),
 		Files:         make(map[string]string, len(entries)),
