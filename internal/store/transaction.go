@@ -615,7 +615,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 				switch op.OpType {
 				case OpTypeSet:
 					if currExists {
-						foldErr = fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
+						foldErr = fmt.Errorf("commit failed: %w: key '%s' already exists in '%s'", ErrKeyExists, op.Key, op.Collection)
 						break
 					}
 					var data bson.M
@@ -624,7 +624,9 @@ func (tm *TransactionManager) Commit(txID string) error {
 						break
 					}
 					data[globalconst.ID] = op.Key
-					data[globalconst.CREATED_AT] = now
+					if _, exists := data[globalconst.CREATED_AT]; !exists {
+						data[globalconst.CREATED_AT] = now
+					}
 					data[globalconst.UPDATED_AT] = now
 					currDoc = data
 					currVal = nil

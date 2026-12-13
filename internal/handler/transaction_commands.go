@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -8,7 +9,15 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
+	"lunadb/internal/store"
 )
+
+func isExpectedTxCommitError(err error) bool {
+	return errors.Is(err, store.ErrMVCCConflict) ||
+		errors.Is(err, store.ErrKeyExists) ||
+		errors.Is(err, store.ErrUniqueViolation) ||
+		errors.Is(err, store.ErrSchemaViolation)
+}
 
 // handleBegin starts a new transaction for the current connection.
 func (h *ConnectionHandler) handleBegin(_ io.Reader, conn net.Conn) {
@@ -49,7 +58,11 @@ func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 	}
 
 	if err := h.TransactionManager.Commit(txID); err != nil {
-		slog.Error("Transaction failed to commit and was rolled back", "txID", txID, "error", err, "user", h.AuthenticatedUser)
+		if isExpectedTxCommitError(err) {
+			slog.Debug("Transaction commit rejected due to expected conflict or constraint", "txID", txID, "error", err, "user", h.AuthenticatedUser)
+		} else {
+			slog.Error("Transaction failed to commit and was rolled back", "txID", txID, "error", err, "user", h.AuthenticatedUser)
+		}
 		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Transaction failed and was rolled back: %v", err), err)
 		return
 	}

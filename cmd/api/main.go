@@ -62,7 +62,12 @@ func runAPIHealthcheck(args []string) int {
 			},
 		},
 	}
-	resp, err := hc.Get(target)
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		return 1
+	}
+	req.Host = "localhost"
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 1
 	}

@@ -95,7 +95,9 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	now := time.Now().UTC()
 	data[globalconst.UPDATED_AT] = now
-	data[globalconst.CREATED_AT] = now
+	if _, exists := data[globalconst.CREATED_AT]; !exists {
+		data[globalconst.CREATED_AT] = now
+	}
 
 	autoKey := key == ""
 	maxAttempts := 1

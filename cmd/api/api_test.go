@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,5 +271,35 @@ func TestStandaloneAPIRunEndToEndAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("lunadb-api did not shut down within 5s")
+	}
+}
+
+func TestRunAPIHealthcheckSetsLocalhostHostHeader(t *testing.T) {
+	var seenHost string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		seenHost = r.Host
+		if r.Host != "localhost" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "https://")
+	t.Setenv("LUNADB_API_LISTEN_ADDR", addr)
+	t.Setenv("LUNADB_API_TLS_DISABLED", "false")
+
+	code := runAPIHealthcheck(nil)
+	if code != 0 {
+		t.Fatalf("expected runAPIHealthcheck exit 0 when server requires Host: localhost, got %d (seenHost=%q)", code, seenHost)
+	}
+	if seenHost != "localhost" {
+		t.Fatalf("expected Host header 'localhost', got %q", seenHost)
 	}
 }
