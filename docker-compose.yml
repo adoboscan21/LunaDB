@@ -17,6 +17,9 @@ services:
       LUNADB_DATA_DIR: "/data/data"
       LUNADB_METRICS_ADDR: "0.0.0.0:9100"
       LUNADB_LOG_LEVEL: "${LUNADB_LOG_LEVEL:-info}"
+      LUNADB_REPL_ENABLED: "${LUNADB_REPL_ENABLED:-true}"
+      LUNADB_REPL_USER: "${LUNADB_REPL_USER:-replicator}"
+      LUNADB_REPL_PASSWORD: "${LUNADB_REPL_PASSWORD:-replpass}"
     env_file:
       - path: ./.env
         required: false
@@ -96,8 +99,8 @@ services:
       LUNADB_DATA_DIR: "/data/data"
       LUNADB_ROLE: "replica"
       LUNADB_PRIMARY_ADDR: "lunadb:5876"
-      LUNADB_REPL_USER: "${LUNADB_REPL_USER:-admin}"
-      LUNADB_REPL_PASSWORD: "${LUNADB_ADMIN_PASSWORD:-adminpass}"
+      LUNADB_REPL_USER: "${LUNADB_REPL_USER:-replicator}"
+      LUNADB_REPL_PASSWORD: "${LUNADB_REPL_PASSWORD:-replpass}"
       LUNADB_REPL_CERT_PATH: "/data/certificates/server.crt"
       LUNADB_METRICS_ADDR: "0.0.0.0:9100"
     healthcheck:

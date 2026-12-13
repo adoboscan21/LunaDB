@@ -11,8 +11,8 @@ const (
 	// MaxKeySize is the maximum allowed document key length in bytes (32 KB).
 	MaxKeySize = storage.MaxKeySize
 
-	// DefaultMaxTxWriteSetBytes caps uncommitted write buffering inside a single transaction (64 MB).
-	DefaultMaxTxWriteSetBytes = 64 * 1024 * 1024
+	// DefaultMaxTxWriteSetBytes caps uncommitted write buffering inside a single transaction (32 MiB).
+	DefaultMaxTxWriteSetBytes = 32 * 1024 * 1024
 
 	// DefaultMaxMultikeyElements caps scalar elements indexed per array field to prevent index explosion.
 	DefaultMaxMultikeyElements = 10000

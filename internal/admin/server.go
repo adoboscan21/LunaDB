@@ -275,8 +275,8 @@ func (cs *ControlServer) handleSuspend(w http.ResponseWriter, r *http.Request) {
 	if reason == "" {
 		reason = "scale_to_zero"
 	}
-	if reason != "scale_to_zero" && reason != "billing" && reason != "draining" {
-		writeAdminErr(w, http.StatusBadRequest, "reason must be 'scale_to_zero', 'billing', or 'draining'")
+	if reason != "scale_to_zero" && reason != "admin" && reason != "maintenance" && reason != "billing" && reason != "draining" {
+		writeAdminErr(w, http.StatusBadRequest, "reason must be 'scale_to_zero', 'admin', 'maintenance', 'billing', or 'draining'")
 		return
 	}
 	doFlush := true
@@ -445,8 +445,7 @@ func (cs *ControlServer) handleCheckpoint(w http.ResponseWriter, r *http.Request
 		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
 		return
 	}
-	st, err := eng.Storage()
-	if err != nil {
+	if _, err := eng.Storage(); err != nil {
 		writeAdminErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -465,10 +464,8 @@ func (cs *ControlServer) handleCheckpoint(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	meta := eng.Metadata()
-	lastLSN := eng.LastLSN()
 	pebbleDest := filepath.Join(destDir, "pebble")
-	res, err := st.Checkpoint(r.Context(), pebbleDest)
+	res, meta, lastLSN, err := eng.CheckpointConsistent(r.Context(), pebbleDest)
 	if err != nil {
 		_ = os.RemoveAll(destDir)
 		writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("checkpoint failed: %v", err))

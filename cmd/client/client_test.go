@@ -395,3 +395,27 @@ func TestParseCLIURIAndOptionalSystemRootCAFallback(t *testing.T) {
 		t.Fatalf("expected explicit -cert pointing to missing file to fail closed!")
 	}
 }
+
+func TestWave1_P301_SensitiveCommandAndMultiSpaceParsing(t *testing.T) {
+	c := newCLI(nil)
+
+	sensitiveInputs := []string{
+		"login alice secret",
+		"login   alice   secret",
+		"login   token   v2.abc.def",
+		"user   create   bob   SuperSecret123   {\"*\":\"read\"}",
+		"update   password   bob   NewSecret456",
+		"  USER    CREATE   eve   pass  ",
+	}
+	for _, in := range sensitiveInputs {
+		cmd, _ := c.getCommandAndRawArgs(in)
+		if !isSensitiveCommand(cmd) && !isSensitiveCommand(in) {
+			t.Fatalf("expected %q (parsed cmd=%q) to be detected as sensitive", in, cmd)
+		}
+	}
+
+	cmd, args := c.getCommandAndRawArgs(`collection   update   where   orders {"filter":{"field":"x","op":"=","value":1}} {"x":2}`)
+	if cmd != "collection update where" || !strings.HasPrefix(args, "orders ") {
+		t.Fatalf("unexpected multi-space command parse: cmd=%q args=%q", cmd, args)
+	}
+}

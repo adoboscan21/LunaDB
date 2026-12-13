@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
@@ -47,8 +50,11 @@ var (
 	// on unknown users without burning ~80ms of CPU inside package init() on every cold start.
 	dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
 
-	// globalAuthGeneration increments on every user mutation to invalidate/refresh active sessions in O(1).
+	// globalAuthGeneration increments on every user mutation to invalidate/refresh active sessions in O(1)
+	// and is durably persisted in Pebble (NSMeta/MetaSequence/"auth_generation") so revoked tokens never resurrect across restarts.
 	globalAuthGeneration uint64 = 1
+	lastSyncedAuthEngine atomic.Pointer[store.Engine]
+	authGenPersistMu     sync.Mutex
 
 	// disableRemoteRoot blocks all root logins over TCP/TLS even from 127.0.0.1 / ::1 in managed deployments.
 	disableRemoteRoot atomic.Bool
@@ -70,11 +76,113 @@ func IsRemoteRootDisabled() bool {
 	return disableRemoteRoot.Load()
 }
 
-// BumpAuthGeneration notifica a todas las conexiones activas que deben revalidar usuario/permisos contra _system
-// y limpia la caché LRU de verificación bcrypt de forma instantánea.
-func BumpAuthGeneration() {
-	atomic.AddUint64(&globalAuthGeneration, 1)
+func authGenerationMetaKey() []byte {
+	return storage.EncodeMetaKey(storage.MetaSequence, []byte("auth_generation"))
+}
+
+// SyncAuthGenerationFromDisk loads the persisted auth generation from Pebble into memory monotonically.
+func SyncAuthGenerationFromDisk() uint64 {
+	eng := store.GetEngine()
+	if eng == nil {
+		return atomic.LoadUint64(&globalAuthGeneration)
+	}
+	authGenPersistMu.Lock()
+	defer authGenPersistMu.Unlock()
+
+	st, err := eng.Storage()
+	if err == nil && st != nil {
+		if raw, found, gErr := st.Get(context.Background(), authGenerationMetaKey()); gErr == nil && found && len(raw) == 8 {
+			diskGen := binary.BigEndian.Uint64(raw)
+			for {
+				cur := atomic.LoadUint64(&globalAuthGeneration)
+				if diskGen <= cur {
+					break
+				}
+				if atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, diskGen) {
+					clearAuthVerifyCache()
+					break
+				}
+			}
+		}
+	}
+	lastSyncedAuthEngine.Store(eng)
+	return atomic.LoadUint64(&globalAuthGeneration)
+}
+
+func currentAuthGeneration() uint64 {
+	if eng := store.GetEngine(); eng != nil && lastSyncedAuthEngine.Load() != eng {
+		return SyncAuthGenerationFromDisk()
+	}
+	return atomic.LoadUint64(&globalAuthGeneration)
+}
+
+func persistAuthGeneration(gen uint64) {
+	eng := store.GetEngine()
+	if eng == nil || eng.IsReplica() {
+		return
+	}
+	authGenPersistMu.Lock()
+	defer authGenPersistMu.Unlock()
+
+	if st, err := eng.Storage(); err == nil && st != nil {
+		if raw, found, gErr := st.Get(context.Background(), authGenerationMetaKey()); gErr == nil && found && len(raw) == 8 {
+			if diskGen := binary.BigEndian.Uint64(raw); diskGen >= gen {
+				for {
+					cur := atomic.LoadUint64(&globalAuthGeneration)
+					if diskGen <= cur || atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, diskGen) {
+						break
+					}
+				}
+				return
+			}
+		}
+	}
+
+	tb, err := eng.NewTrackedBatch(false)
+	if err != nil {
+		return
+	}
+	defer tb.Close()
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], gen)
+	if err := tb.Set(authGenerationMetaKey(), buf[:]); err != nil {
+		return
+	}
+	if err := tb.Commit(context.Background()); err != nil {
+		slog.Warn("Failed to persist bumped auth generation to Pebble", "gen", gen, "error", err)
+		return
+	}
+	lastSyncedAuthEngine.Store(eng)
+}
+
+// ResetAuthGenerationForProcessRestartTest simulates a fresh process startup (resetting in-memory generation
+// so the next operation reloads the persisted generation from Pebble). Used exclusively in unit tests.
+func ResetAuthGenerationForProcessRestartTest() {
+	authGenPersistMu.Lock()
+	atomic.StoreUint64(&globalAuthGeneration, 1)
+	lastSyncedAuthEngine.Store(nil)
+	authGenPersistMu.Unlock()
 	clearAuthVerifyCache()
+}
+
+// BumpAuthGeneration notifies all active connections to revalidate user/permissions against _system,
+// persists the new monotonic generation in Pebble, and clears the bcrypt verification LRU cache.
+func BumpAuthGeneration() {
+	base := currentAuthGeneration()
+	var next uint64
+	for {
+		cur := atomic.LoadUint64(&globalAuthGeneration)
+		target := cur + 1
+		if base+1 > target {
+			target = base + 1
+		}
+		if atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, target) {
+			next = target
+			break
+		}
+	}
+	clearAuthVerifyCache()
+	persistAuthGeneration(next)
 }
 
 // ResetAuthRateLimiter clears all authentication rate-limiter buckets (used in tests).
@@ -305,13 +413,21 @@ func copyPermissionsMap(dst, src map[string]string) map[string]string {
 }
 
 // refreshAuthenticatedSession sincroniza los permisos en caché si globalAuthGeneration cambió,
-// devolviendo false si el usuario fue eliminado o corrompido.
+// verifica expiración de Bearer tokens sobre sockets persistentes y devuelve false si la sesión expiró o fue revocada.
 func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 	if !h.IsAuthenticated || h.AuthenticatedUser == "" || h.CollectionManager == nil {
 		return false
 	}
 
-	currGen := atomic.LoadUint64(&globalAuthGeneration)
+	if !h.TokenExpiresAt.IsZero() && time.Now().After(h.TokenExpiresAt) {
+		h.IsAuthenticated = false
+		h.IsRoot = false
+		h.TokenExpiresAt = time.Time{}
+		clear(h.Permissions)
+		return false
+	}
+
+	currGen := currentAuthGeneration()
 	if h.AuthGeneration == currGen {
 		return true
 	}
@@ -394,6 +510,12 @@ func (h *ConnectionHandler) handleAuthenticate(r io.Reader, conn net.Conn) {
 		return
 	}
 
+	// Roll back any active transaction before re-authentication to prevent cross-identity TX inheritance (P1-05).
+	if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+		_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+		h.CurrentTransactionID = ""
+	}
+
 	now := time.Now()
 	if isAuthRateLimited(clientHost, username, now) {
 		slog.Warn("Authentication rate limit exceeded", "username", username, "remote_addr", remoteAddr)
@@ -417,8 +539,9 @@ func (h *ConnectionHandler) handleAuthenticate(r io.Reader, conn net.Conn) {
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = username
 	h.IsRoot = storedUserInfo.IsRoot
+	h.TokenExpiresAt = time.Time{}
 	h.Permissions = copyPermissionsMap(h.Permissions, storedUserInfo.Permissions)
-	h.AuthGeneration = atomic.LoadUint64(&globalAuthGeneration)
+	h.AuthGeneration = currentAuthGeneration()
 
 	slog.Info("User authenticated successfully", "username", username, "remote_addr", remoteAddr)
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Authenticated as '%s'.", username), nil)
@@ -473,7 +596,7 @@ func (h *ConnectionHandler) HandleChangeUserPassword(r io.Reader, conn net.Conn)
 			return
 		}
 		slog.Error("Failed to update user password", "target_user", targetUsername, "error", patchErr)
-		h.writeResponse(conn, protocol.StatusError, "Internal server error: Failed to persist updated user data.", nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, "Internal server error: Failed to persist updated user data.", patchErr)
 		return
 	}
 

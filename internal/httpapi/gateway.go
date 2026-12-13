@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,7 +25,22 @@ import (
 	"lunadb/internal/protocol"
 )
 
-const defaultMaxHTTPBodyBytes int64 = 32 << 20 // 32 MiB request body cap
+const (
+	defaultMaxHTTPBodyBytes   int64 = 32 << 20 // 32 MiB request body cap
+	httpAuthRateWindow              = 30 * time.Second
+	httpAuthBlockDuration           = 5 * time.Second
+	httpAuthMaxFailuresPerIP        = 8
+	httpAuthMaxTrackedClients       = 8192
+)
+
+var errRootForbiddenHTTP = errors.New("root authentication is disabled over HTTP/2 Edge API")
+
+type httpClientAuthBucket struct {
+	failures    int
+	windowStart time.Time
+	blockedTill time.Time
+	seq         uint64
+}
 
 // GatewayConfig configures the decoupled HTTP/2 Edge gateway server in either static single-upstream mode
 // (default self-hosted) or dynamic Open Core multi-tenant resolver mode (when Resolver.URL is configured).
@@ -55,6 +71,10 @@ type Gateway struct {
 
 	staticBytesIn  atomic.Uint64
 	staticBytesOut atomic.Uint64
+
+	authRateMu  sync.Mutex
+	authRateSeq uint64
+	authByIP    map[string]*httpClientAuthBucket
 }
 
 // StartGateway binds the HTTP/2 listener and starts serving Edge API requests against cfg.Upstream.
@@ -126,6 +146,7 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 		resolver: resolver,
 		listener: ln,
 		corsSet:  make(map[string]struct{}, len(cfg.CORSOrigins)),
+		authByIP: make(map[string]*httpClientAuthBucket),
 	}
 	for _, o := range cfg.CORSOrigins {
 		o = strings.TrimSpace(o)
@@ -261,10 +282,8 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 		mrw := &meteringResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(mrw, r)
 		if g.resolver != nil {
-			ep := mrw.Header().Get("X-LunaDB-Resolved-Endpoint")
-			mrw.Header().Del("X-LunaDB-Resolved-Endpoint")
-			if ep != "" {
-				g.resolver.recordTraffic(ep, mrw.status, crc.n, mrw.bytesOut)
+			if mrw.endpointID != "" {
+				g.resolver.recordTraffic(mrw.endpointID, mrw.status, crc.n, mrw.bytesOut)
 			}
 		} else {
 			if crc.n > 0 {
@@ -283,13 +302,117 @@ func (g *Gateway) acquireUpstreamPool(w http.ResponseWriter, r *http.Request) (*
 	}
 	pool, epID, err := g.resolver.ResolvePool(r)
 	if epID != "" {
-		w.Header().Set("X-LunaDB-Resolved-Endpoint", epID)
+		setMeteredEndpointID(w, epID)
 	}
 	if err != nil {
 		writeTransportErrHTTP(w, err)
 		return nil, false
 	}
 	return pool, true
+}
+
+func extractHTTPClientIP(r *http.Request, trustForwarded bool) string {
+	if trustForwarded {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
+		}
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
+}
+
+func (g *Gateway) isClientAuthRateLimited(r *http.Request) bool {
+	clientIP := extractHTTPClientIP(r, g.cfg.Resolver.TrustEndpointHeader)
+	now := time.Now()
+
+	g.authRateMu.Lock()
+	defer g.authRateMu.Unlock()
+	st, ok := g.authByIP[clientIP]
+	if !ok {
+		return false
+	}
+	if !st.blockedTill.IsZero() && now.Before(st.blockedTill) {
+		return true
+	}
+	if now.Sub(st.windowStart) > httpAuthRateWindow && (st.blockedTill.IsZero() || !now.Before(st.blockedTill)) {
+		delete(g.authByIP, clientIP)
+	}
+	return false
+}
+
+func (g *Gateway) recordClientAuthOutcome(r *http.Request, authFailed bool) {
+	clientIP := extractHTTPClientIP(r, g.cfg.Resolver.TrustEndpointHeader)
+	now := time.Now()
+
+	g.authRateMu.Lock()
+	defer g.authRateMu.Unlock()
+	if !authFailed {
+		delete(g.authByIP, clientIP)
+		return
+	}
+
+	st, exists := g.authByIP[clientIP]
+	if !exists || now.Sub(st.windowStart) > httpAuthRateWindow {
+		if len(g.authByIP) >= httpAuthMaxTrackedClients {
+			for k, v := range g.authByIP {
+				if now.Sub(v.windowStart) > httpAuthRateWindow && (v.blockedTill.IsZero() || !now.Before(v.blockedTill)) {
+					delete(g.authByIP, k)
+				}
+			}
+			if len(g.authByIP) >= httpAuthMaxTrackedClients {
+				var oldestKey string
+				var oldestSeq uint64 = ^uint64(0)
+				for k, v := range g.authByIP {
+					if v.seq < oldestSeq {
+						oldestSeq = v.seq
+						oldestKey = k
+					}
+				}
+				if oldestKey != "" {
+					delete(g.authByIP, oldestKey)
+				}
+			}
+		}
+		g.authRateSeq++
+		g.authByIP[clientIP] = &httpClientAuthBucket{
+			failures:    1,
+			windowStart: now,
+			seq:         g.authRateSeq,
+		}
+		return
+	}
+	st.failures++
+	g.authRateSeq++
+	st.seq = g.authRateSeq
+	if st.failures >= httpAuthMaxFailuresPerIP {
+		st.blockedTill = now.Add(httpAuthBlockDuration)
+	}
+}
+
+func isRootBearerToken(tok string) bool {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 || parts[0] != "v2" {
+		return false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var payload struct {
+		Username string `bson:"u"`
+	}
+	if err := bson.Unmarshal(payloadBytes, &payload); err != nil {
+		return false
+	}
+	return strings.TrimSpace(payload.Username) == "root"
 }
 
 func (g *Gateway) originAllowed(origin string) bool {
@@ -307,6 +430,9 @@ func parseAuthHeader(r *http.Request) (AuthCreds, error) {
 		if tok == "" {
 			return AuthCreds{}, errors.New("empty Bearer token")
 		}
+		if isRootBearerToken(tok) {
+			return AuthCreds{}, errRootForbiddenHTTP
+		}
 		return newBearerCreds(tok), nil
 	}
 	if strings.HasPrefix(authHdr, "Basic ") {
@@ -317,6 +443,9 @@ func parseAuthHeader(r *http.Request) (AuthCreds, error) {
 		parts := strings.SplitN(string(raw), ":", 2)
 		if len(parts) != 2 || parts[0] == "" {
 			return AuthCreds{}, errors.New("malformed Basic auth credentials")
+		}
+		if strings.TrimSpace(parts[0]) == "root" {
+			return AuthCreds{}, errRootForbiddenHTTP
 		}
 		return newBasicCreds(parts[0], parts[1]), nil
 	}
@@ -421,7 +550,14 @@ func writeDecodeError(w http.ResponseWriter, err error, fallbackMsg string) {
 }
 
 func writeTransportErrHTTP(w http.ResponseWriter, err error) {
+	var upProtoErr *UpstreamProtocolError
+	if errors.As(err, &upProtoErr) {
+		writeUpstreamStatusHTTP(w, upProtoErr.Response)
+		return
+	}
 	switch {
+	case errors.Is(err, errRootForbiddenHTTP):
+		writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
 	case errors.Is(err, ErrEndpointNotFound):
 		writeErrorJSON(w, http.StatusNotFound, "ERR_ENDPOINT_NOT_FOUND", err.Error(), false)
 	case errors.Is(err, ErrEndpointWaking):
@@ -559,6 +695,11 @@ func (g *Gateway) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
 		return
 	}
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
 	var req struct {
 		Username   string `json:"username" bson:"username"`
 		Password   string `json:"password" bson:"password"`
@@ -572,10 +713,19 @@ func (g *Gateway) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 
 	// Allow Basic Auth header fallback when username/password are omitted from body.
 	if req.Username == "" && req.Password == "" {
-		if creds, aErr := parseAuthHeader(r); aErr == nil && creds.kind == authBasic {
+		creds, aErr := parseAuthHeader(r)
+		if errors.Is(aErr, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", aErr.Error(), false)
+			return
+		}
+		if aErr == nil && creds.kind == authBasic {
 			req.Username = creds.username
 			req.Password = creds.password
 		}
+	}
+	if strings.TrimSpace(req.Username) == "root" {
+		writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", errRootForbiddenHTTP.Error(), false)
+		return
 	}
 	if req.Username == "" || req.Password == "" {
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "username and password are required", false)
@@ -588,9 +738,13 @@ func (g *Gateway) handleIssueToken(w http.ResponseWriter, r *http.Request) {
 
 	tok, user, exp, err := pool.IssueToken(r.Context(), req.Username, req.Password, req.TTLSeconds)
 	if err != nil {
+		if errors.Is(err, ErrUpstreamAuthFailed) {
+			g.recordClientAuthOutcome(r, true)
+		}
 		writeTransportErrHTTP(w, err)
 		return
 	}
+	g.recordClientAuthOutcome(r, false)
 	writeResponseEncoded(w, r, http.StatusOK, map[string]any{
 		"ok":         true,
 		"token":      tok,
@@ -604,8 +758,17 @@ func (g *Gateway) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
 		return
 	}
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
 	creds, err := parseAuthHeader(r)
 	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
+			return
+		}
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
 		return
 	}
@@ -643,9 +806,13 @@ func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Reques
 		return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
 	})
 	if err != nil {
+		if errors.Is(err, ErrUpstreamAuthFailed) {
+			g.recordClientAuthOutcome(r, true)
+		}
 		writeTransportErrHTTP(w, err)
 		return
 	}
+	g.recordClientAuthOutcome(r, false)
 	if resp.Status != protocol.StatusOk {
 		writeUpstreamStatusHTTP(w, resp)
 		return
@@ -672,13 +839,34 @@ func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Reques
 	writeResponseEncoded(w, r, http.StatusOK, out)
 }
 
+func (g *Gateway) execUpstream(r *http.Request, pool *UpstreamPool, creds AuthCreds, writeFn func(io.Writer) error) (UpstreamResponse, error) {
+	resp, err := pool.Exec(r.Context(), creds, writeFn)
+	if err != nil {
+		if errors.Is(err, ErrUpstreamAuthFailed) {
+			g.recordClientAuthOutcome(r, true)
+		}
+		return UpstreamResponse{}, err
+	}
+	g.recordClientAuthOutcome(r, false)
+	return resp, nil
+}
+
 func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
 		return
 	}
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
 	creds, err := parseAuthHeader(r)
 	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
+			return
+		}
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
 		return
 	}
@@ -708,7 +896,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Op {
 	case "collection_list":
-		resp, err := pool.Exec(r.Context(), creds, protocol.WriteCollectionListCommand)
+		resp, err := g.execUpstream(r, pool, creds, protocol.WriteCollectionListCommand)
 		if err != nil {
 			writeTransportErrHTTP(w, err)
 			return
@@ -729,7 +917,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "collections": wrapper.List})
 
 	case "collection_create":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionCreateCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -743,7 +931,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "collection_delete":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionDeleteCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -757,7 +945,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "get":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
@@ -795,7 +983,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemSetCommand(wr, req.Collection, key, rawDoc)
 		})
 		if err != nil {
@@ -831,7 +1019,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemSetManyCommand(wr, req.Collection, payload)
 		})
 		if err != nil {
@@ -854,7 +1042,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemUpdateCommand(wr, req.Collection, req.Key, rawPatch)
 		})
 		if err != nil {
@@ -881,7 +1069,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemUpdateManyCommand(wr, req.Collection, payload)
 		})
 		if err != nil {
@@ -904,7 +1092,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "delete":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemDeleteCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
@@ -918,7 +1106,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "delete_many":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemDeleteManyCommand(wr, req.Collection, req.Keys)
 		})
 		if err != nil {
@@ -942,7 +1130,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionUpdateWhereCommand(wr, req.Collection, qBytes, pBytes)
 		})
 		if err != nil {
@@ -961,7 +1149,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionDeleteWhereCommand(wr, req.Collection, qBytes)
 		})
 		if err != nil {
@@ -978,7 +1166,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
 
 	case "index_create":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexCreateCommand(wr, req.Collection, req.Field)
 		})
 		if err != nil {
@@ -1001,7 +1189,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteIndexCreateExCommand(wr, req.Collection, specBytes)
 		})
 		if err != nil {
@@ -1019,7 +1207,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "index": created})
 
 	case "index_list":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexListCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -1042,7 +1230,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "indexes": wrapper.List})
 
 	case "index_delete":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexDeleteCommand(wr, req.Collection, req.Field)
 		})
 		if err != nil {
@@ -1065,7 +1253,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionSchemaSetCommand(wr, req.Collection, schemaBytes)
 		})
 		if err != nil {
@@ -1079,7 +1267,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "schema_get":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionSchemaGetCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -1097,7 +1285,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "schema": schema})
 
 	case "analyze":
-		resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteAnalyzeCommand(wr, req.Collection)
 		})
 		if err != nil {

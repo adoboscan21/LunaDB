@@ -3,6 +3,7 @@ package httpapi
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -84,10 +85,12 @@ type ResolvedEndpoint struct {
 
 // --- Zero-Dependency Singleflight Group (coalesces concurrent Scale-to-Zero wake-up calls per host) ---
 
+const unresolvedMetricsBucket = "_unresolved"
+
 type sfCall struct {
-	wg  sync.WaitGroup
-	val ResolvedEndpoint
-	err error
+	done chan struct{}
+	val  ResolvedEndpoint
+	err  error
 }
 
 type singleflightGroup struct {
@@ -95,28 +98,46 @@ type singleflightGroup struct {
 	m  map[string]*sfCall
 }
 
-func (g *singleflightGroup) Do(key string, fn func() (ResolvedEndpoint, error)) (ResolvedEndpoint, error) {
+func (g *singleflightGroup) Do(ctx context.Context, key string, fn func() (ResolvedEndpoint, error)) (ResolvedEndpoint, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
 	if g.m == nil {
 		g.m = make(map[string]*sfCall)
 	}
 	if c, ok := g.m[key]; ok {
 		g.mu.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			return ResolvedEndpoint{}, ctx.Err()
+		}
 	}
-	c := &sfCall{}
-	c.wg.Add(1)
+	c := &sfCall{done: make(chan struct{})}
 	g.m[key] = c
 	g.mu.Unlock()
 
-	c.val, c.err = fn()
-	c.wg.Done()
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				c.err = fmt.Errorf("httpapi: resolver panic: %v", rec)
+			}
+			g.mu.Lock()
+			delete(g.m, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn()
+	}()
 
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
-	return c.val, c.err
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		return ResolvedEndpoint{}, ctx.Err()
+	}
 }
 
 // --- Bounded LRU Route Cache & TenantPoolRegistry ---
@@ -169,6 +190,9 @@ type MultiTenantResolver struct {
 
 func newMultiTenantResolver(cfg ResolverConfig, baseUpstream UpstreamConfig) (*MultiTenantResolver, error) {
 	cfg.normalize()
+	if strings.TrimSpace(cfg.URL) != "" && strings.TrimSpace(cfg.AdminAddr) != "" && strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("httpapi: Resolver.Token is required when Resolver.AdminAddr is enabled (fail-closed /internal/invalidate)")
+	}
 	r := &MultiTenantResolver{
 		cfg:          cfg,
 		baseUpstream: baseUpstream,
@@ -393,8 +417,9 @@ func (r *MultiTenantResolver) resolveEndpointWithWake(ctx context.Context, hostK
 	}
 
 	// Coalesce concurrent requests per hostKey during Scale-to-Zero wake-up!
-	// Use a bounded wake context independent of any single caller canceling early so sibling callers aren't aborted.
-	return r.sf.Do(hostKey, func() (ResolvedEndpoint, error) {
+	// Use a bounded wake context independent of any single caller canceling early so sibling callers aren't aborted,
+	// while still letting individual canceled callers stop waiting promptly.
+	return r.sf.Do(ctx, hostKey, func() (ResolvedEndpoint, error) {
 		if cached, ok := r.getCachedRoute(hostKey, time.Now()); ok {
 			return cached, nil
 		}
@@ -460,7 +485,8 @@ func (r *MultiTenantResolver) resolveEndpointWithWake(ctx context.Context, hostK
 }
 
 func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPool, error) {
-	cfgKey := fmt.Sprintf("%s:%d|%s|%d|%d", res.Host, res.Port, res.ServerName, res.PoolSize, len(res.CAPEM))
+	caDigest := sha256.Sum256([]byte(res.CAPEM))
+	cfgKey := fmt.Sprintf("%s:%d|%s|%d|%x", res.Host, res.Port, res.ServerName, res.PoolSize, caDigest[:])
 	nowNS := time.Now().UnixNano()
 
 	r.poolMu.Lock()
@@ -542,14 +568,15 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 }
 
 // ResolvePool resolves req's host/endpoint header into an active (*UpstreamPool, endpointID).
+// Unresolved/404 requests always map to the constant "_unresolved" bucket so untrusted Host headers never bloat metrics.
 func (r *MultiTenantResolver) ResolvePool(req *http.Request) (*UpstreamPool, string, error) {
 	hostKey := extractRoutingHostKey(req, r.cfg.TrustEndpointHeader)
 	if hostKey == "" {
-		return nil, "", ErrEndpointNotFound
+		return nil, unresolvedMetricsBucket, ErrEndpointNotFound
 	}
 	res, err := r.resolveEndpointWithWake(req.Context(), hostKey)
 	if err != nil {
-		return nil, hostKey, err
+		return nil, unresolvedMetricsBucket, err
 	}
 	pool, err := r.getOrCreatePool(res)
 	if err != nil {
@@ -558,7 +585,21 @@ func (r *MultiTenantResolver) ResolvePool(req *http.Request) (*UpstreamPool, str
 	return pool, res.EndpointID, nil
 }
 
-// Invalidate evicts cached routes and closes pooled upstream connections matching endpointID and/or host.
+func routeMatchesInvalidationHost(cachedHost, normHost string) bool {
+	if normHost == "" {
+		return false
+	}
+	if cachedHost == normHost {
+		return true
+	}
+	if strings.HasPrefix(cachedHost, normHost+".") {
+		return true
+	}
+	return false
+}
+
+// Invalidate evicts cached routes (including FQDN/slug sibling aliases), purges stale metrics,
+// and closes pooled upstream connections matching endpointID and/or host.
 func (r *MultiTenantResolver) Invalidate(endpointID, host string) int {
 	if r == nil {
 		return 0
@@ -568,13 +609,25 @@ func (r *MultiTenantResolver) Invalidate(endpointID, host string) int {
 	if h, _, err := net.SplitHostPort(normHost); err == nil && h != "" {
 		normHost = h
 	}
+	normHost = strings.Trim(normHost, "[]")
 	normEP := strings.TrimSpace(endpointID)
 
 	r.routeMu.Lock()
+	if normEP == "" && normHost != "" {
+		for k, el := range r.routeItems {
+			if routeMatchesInvalidationHost(k, normHost) {
+				ent := el.Value.(*routeCacheEntry)
+				if ent.resolved.EndpointID != "" {
+					normEP = ent.resolved.EndpointID
+					break
+				}
+			}
+		}
+	}
 	for k, el := range r.routeItems {
 		ent := el.Value.(*routeCacheEntry)
-		if (normHost != "" && k == normHost) || (normEP != "" && ent.resolved.EndpointID == normEP) {
-			if normEP == "" {
+		if routeMatchesInvalidationHost(k, normHost) || (normEP != "" && ent.resolved.EndpointID == normEP) {
+			if normEP == "" && ent.resolved.EndpointID != "" {
 				normEP = ent.resolved.EndpointID
 			}
 			r.routeLRU.Remove(el)
@@ -594,6 +647,10 @@ func (r *MultiTenantResolver) Invalidate(endpointID, host string) int {
 			evicted++
 		}
 		r.poolMu.Unlock()
+
+		r.metricsMu.Lock()
+		delete(r.metrics, normEP)
+		r.metricsMu.Unlock()
 	}
 	if poolToClose != nil {
 		_ = poolToClose.Close()
@@ -606,16 +663,51 @@ func (r *MultiTenantResolver) recordTraffic(endpointID string, status int, bytes
 		return
 	}
 	if endpointID == "" {
-		endpointID = "unknown"
+		endpointID = unresolvedMetricsBucket
 	}
+	maxMetrics := r.routeCap
+	if maxMetrics < 64 {
+		maxMetrics = 64
+	}
+
 	r.metricsMu.RLock()
 	ctr, ok := r.metrics[endpointID]
 	r.metricsMu.RUnlock()
 	if !ok {
+		// Snapshot active pool IDs before taking metricsMu so we never nest poolMu inside metricsMu.
+		var activePools map[string]struct{}
+		r.poolMu.Lock()
+		if len(r.poolItems) > 0 {
+			activePools = make(map[string]struct{}, len(r.poolItems))
+			for ep := range r.poolItems {
+				activePools[ep] = struct{}{}
+			}
+		}
+		r.poolMu.Unlock()
+
 		r.metricsMu.Lock()
 		if ctr, ok = r.metrics[endpointID]; !ok {
-			ctr = &endpointTrafficCounters{}
-			r.metrics[endpointID] = ctr
+			if len(r.metrics) >= maxMetrics && endpointID != unresolvedMetricsBucket {
+				evictedOne := false
+				for ep := range r.metrics {
+					if ep == unresolvedMetricsBucket {
+						continue
+					}
+					if _, isActive := activePools[ep]; !isActive {
+						delete(r.metrics, ep)
+						evictedOne = true
+						break
+					}
+				}
+				if !evictedOne {
+					endpointID = unresolvedMetricsBucket
+					ctr, ok = r.metrics[endpointID]
+				}
+			}
+			if !ok {
+				ctr = &endpointTrafficCounters{}
+				r.metrics[endpointID] = ctr
+			}
 		}
 		r.metricsMu.Unlock()
 	}
@@ -637,13 +729,16 @@ func (r *MultiTenantResolver) handleInvalidateHTTP(w http.ResponseWriter, req *h
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
 		return
 	}
-	if r.cfg.Token != "" {
-		expected := "Bearer " + r.cfg.Token
-		got := strings.TrimSpace(req.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
-			writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "invalid resolver admin token", false)
-			return
-		}
+	expectedToken := strings.TrimSpace(r.cfg.Token)
+	if expectedToken == "" {
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "resolver admin token is not configured", false)
+		return
+	}
+	expected := "Bearer " + expectedToken
+	got := strings.TrimSpace(req.Header.Get("Authorization"))
+	if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, "invalid resolver admin token", false)
+		return
 	}
 	var body struct {
 		EndpointID string `json:"endpoint_id"`
@@ -685,23 +780,20 @@ func (r *MultiTenantResolver) RenderMetrics() string {
 	sb.WriteString("# TYPE lunadb_api_requests_total counter\n")
 	for _, ep := range eps {
 		c := r.metrics[ep]
-		safeEP := strings.ReplaceAll(strings.ReplaceAll(ep, `\`, `\\`), `"`, `\"`)
-		fmt.Fprintf(&sb, "lunadb_api_requests_total{endpoint_id=%q,outcome=\"ok\"} %d\n", safeEP, c.requestsOK.Load())
-		fmt.Fprintf(&sb, "lunadb_api_requests_total{endpoint_id=%q,outcome=\"error\"} %d\n", safeEP, c.requestsErr.Load())
+		fmt.Fprintf(&sb, "lunadb_api_requests_total{endpoint_id=%q,outcome=\"ok\"} %d\n", ep, c.requestsOK.Load())
+		fmt.Fprintf(&sb, "lunadb_api_requests_total{endpoint_id=%q,outcome=\"error\"} %d\n", ep, c.requestsErr.Load())
 	}
 	sb.WriteString("# HELP lunadb_api_bytes_in_total Total HTTP request body bytes received per endpoint.\n")
 	sb.WriteString("# TYPE lunadb_api_bytes_in_total counter\n")
 	for _, ep := range eps {
 		c := r.metrics[ep]
-		safeEP := strings.ReplaceAll(strings.ReplaceAll(ep, `\`, `\\`), `"`, `\"`)
-		fmt.Fprintf(&sb, "lunadb_api_bytes_in_total{endpoint_id=%q} %d\n", safeEP, c.bytesIn.Load())
+		fmt.Fprintf(&sb, "lunadb_api_bytes_in_total{endpoint_id=%q} %d\n", ep, c.bytesIn.Load())
 	}
 	sb.WriteString("# HELP lunadb_api_bytes_out_total Total HTTP response payload bytes sent per endpoint (egress).\n")
 	sb.WriteString("# TYPE lunadb_api_bytes_out_total counter\n")
 	for _, ep := range eps {
 		c := r.metrics[ep]
-		safeEP := strings.ReplaceAll(strings.ReplaceAll(ep, `\`, `\\`), `"`, `\"`)
-		fmt.Fprintf(&sb, "lunadb_api_bytes_out_total{endpoint_id=%q} %d\n", safeEP, c.bytesOut.Load())
+		fmt.Fprintf(&sb, "lunadb_api_bytes_out_total{endpoint_id=%q} %d\n", ep, c.bytesOut.Load())
 	}
 	r.metricsMu.RUnlock()
 	return sb.String()
@@ -734,6 +826,13 @@ type meteringResponseWriter struct {
 	status      int
 	wroteHeader bool
 	bytesOut    int64
+	endpointID  string
+}
+
+func setMeteredEndpointID(w http.ResponseWriter, endpointID string) {
+	if mrw, ok := w.(*meteringResponseWriter); ok {
+		mrw.endpointID = endpointID
+	}
 }
 
 func (m *meteringResponseWriter) WriteHeader(code int) {

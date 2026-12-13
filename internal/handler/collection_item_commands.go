@@ -48,6 +48,15 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		return
 	}
 
+	if h.CollectionManager.CollectionExists(collectionName) {
+		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, value, colSchema); err != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+				return
+			}
+		}
+	}
+
 	var data bson.M
 	if err := bson.Unmarshal(value, &data); err != nil || data == nil {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid value. Must be a BSON object.", nil)
@@ -151,6 +160,15 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 		return
 	}
 
+	if h.CollectionManager.CollectionExists(collectionName) {
+		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, patchValue, colSchema); err != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+				return
+			}
+		}
+	}
+
 	var patchData bson.M
 	if err := bson.Unmarshal(patchValue, &patchData); err != nil || patchData == nil {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid patch BSON format.", nil)
@@ -192,7 +210,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 			OpType:     store.OpTypeUpdate,
 		}
 		if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-			h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
 			return
 		}
 		h.writeResponse(conn, protocol.StatusOk, "OK: Update operation queued in transaction.", nil)
@@ -249,6 +267,15 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		return
 	}
 
+	if h.CollectionManager.CollectionExists(collectionName) {
+		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, value, colSchema); err != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+				return
+			}
+		}
+	}
+
 	var payload struct {
 		Array []updateManyPayload `bson:"array"`
 	}
@@ -263,7 +290,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	now := time.Now().UTC()
-	itemsToUpdate := make(map[string][]byte)
+	patchesByID := make(map[string][]bson.M, len(payload.Array))
 	var failedKeys []string
 	queuedInTx := 0
 
@@ -301,28 +328,14 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 			}
 			op := store.WriteOperation{Collection: collectionName, Key: p.ID, Value: finalValue, OpType: store.OpTypeUpdate}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), nil)
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
 				return
 			}
 			queuedInTx++
 			continue
 		}
 
-		baseVal, found := itemsToUpdate[p.ID]
-		if !found {
-			baseVal, found = colStore.Get(p.ID)
-		}
-		if !found {
-			failedKeys = append(failedKeys, p.ID)
-			continue
-		}
-
-		updatedValue, err := applyBSONPatchFast(baseVal, p.Patch, now)
-		if err != nil {
-			failedKeys = append(failedKeys, p.ID)
-			continue
-		}
-		itemsToUpdate[p.ID] = updatedValue
+		patchesByID[p.ID] = append(patchesByID[p.ID], p.Patch)
 	}
 
 	if h.CurrentTransactionID != "" {
@@ -331,10 +344,25 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	updatedCount := 0
-	if len(itemsToUpdate) > 0 {
+	if len(patchesByID) > 0 {
+		patchFns := make(map[string]func(existing []byte) ([]byte, error), len(patchesByID))
+		for id, patchList := range patchesByID {
+			pList := patchList
+			patchFns[id] = func(existing []byte) ([]byte, error) {
+				cur := existing
+				for _, pMap := range pList {
+					var pErr error
+					cur, pErr = applyBSONPatchFast(cur, pMap, now)
+					if pErr != nil {
+						return nil, pErr
+					}
+				}
+				return cur, nil
+			}
+		}
 		var diskFailedKeys []string
 		var updateErr error
-		updatedCount, diskFailedKeys, updateErr = colStore.UpdateMany(itemsToUpdate)
+		updatedCount, diskFailedKeys, updateErr = colStore.PatchMany(patchFns)
 		failedKeys = append(failedKeys, diskFailedKeys...)
 		if updateErr != nil {
 			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk update failed: %v", updateErr), updateErr)
@@ -545,6 +573,11 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		return
 	}
 
+	var colSchema *store.CollectionSchema
+	if h.CollectionManager.CollectionExists(collectionName) {
+		colSchema = h.CollectionManager.GetCollection(collectionName).GetSchema()
+	}
+
 	var processedCount, duplicateCount, batchDuplicates, invalidCount int
 	now := time.Now().UTC()
 	itemsToSet := make(map[string][]byte, len(elements))
@@ -560,6 +593,12 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		if err := doc.Validate(); err != nil {
 			invalidCount++
 			continue
+		}
+		if colSchema != nil {
+			if dupErr := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, doc, colSchema); dupErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", dupErr), dupErr)
+				return
+			}
 		}
 
 		var key string
@@ -589,7 +628,7 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 			seenInTxBatch[key] = struct{}{}
 			op := store.WriteOperation{Collection: collectionName, Key: key, Value: newDocBytes, OpType: store.OpTypeSet}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record in transaction: "+err.Error(), nil)
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record in transaction: "+err.Error(), err)
 				return
 			}
 			processedCount++
@@ -654,7 +693,7 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 		for _, key := range keys {
 			op := store.WriteOperation{Collection: collectionName, Key: key, OpType: store.OpTypeDelete}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record delete in transaction: "+err.Error(), nil)
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record delete in transaction: "+err.Error(), err)
 				return
 			}
 		}
@@ -751,6 +790,13 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		return
 	}
 
+	if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+		if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, patchBSON, colSchema); err != nil {
+			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+			return
+		}
+	}
+
 	var patchData bson.M
 	if err := bson.Unmarshal(patchBSON, &patchData); err != nil || patchData == nil {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid patch format", nil)
@@ -760,7 +806,7 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 	if h.CurrentTransactionID != "" {
 		keys, qErr := h.executeQueryForKeys(collectionName, query)
 		if qErr != nil {
-			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("Failed to execute query: %v", qErr), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to execute query: %v", qErr), qErr)
 			return
 		}
 		if len(keys) == 0 {
@@ -791,7 +837,7 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 			}
 			op := store.WriteOperation{Collection: collectionName, Key: key, Value: finalValue, OpType: store.OpTypeUpdate}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), nil)
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
 				return
 			}
 			queued++
@@ -809,33 +855,20 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 
 	streamErr := h.streamMatchingKeys(collectionName, query, chunkSize, func(chunkKeys []string) error {
 		matchedAny = true
-		chunkItemsToUpdate := make(map[string][]byte, len(chunkKeys))
-		var chunkFailed []string
-
+		patchFns := make(map[string]func(existing []byte) ([]byte, error), len(chunkKeys))
 		for _, key := range chunkKeys {
-			existingValue, found := colStore.Get(key)
-			if !found {
-				chunkFailed = append(chunkFailed, key)
-				continue
+			patchFns[key] = func(existing []byte) ([]byte, error) {
+				return applyBSONPatchFast(existing, patchData, now)
 			}
-
-			updatedValue, pErr := applyBSONPatchFast(existingValue, patchData, now)
-			if pErr != nil {
-				chunkFailed = append(chunkFailed, key)
-				continue
-			}
-			chunkItemsToUpdate[key] = updatedValue
 		}
-
-		if len(chunkItemsToUpdate) > 0 {
-			updatedCount, diskFailedKeys, upErr := colStore.UpdateMany(chunkItemsToUpdate)
+		if len(patchFns) > 0 {
+			updatedCount, diskFailedKeys, upErr := colStore.PatchMany(patchFns)
 			totalUpdated += updatedCount
 			failedKeys = append(failedKeys, diskFailedKeys...)
 			if upErr != nil {
 				return upErr
 			}
 		}
-		failedKeys = append(failedKeys, chunkFailed...)
 		return nil
 	})
 	if streamErr != nil {
@@ -901,7 +934,7 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 		for _, key := range keys {
 			op := store.WriteOperation{Collection: collectionName, Key: key, OpType: store.OpTypeDelete}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeResponse(conn, protocol.StatusError, "ERROR: Failed to record delete in transaction: "+err.Error(), nil)
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record delete in transaction: "+err.Error(), err)
 				return
 			}
 		}
@@ -936,31 +969,80 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: %d items deleted.", totalDeleted), nil)
 }
 
-// enrichBSONForInsertFast fuerza siempre _id == id (string) e inyecta timestamps verificando errores de BSON.
+func deduplicateBSONValueFast(rv bson.RawValue) (any, error) {
+	switch rv.Type {
+	case bsontype.EmbeddedDocument:
+		subEls, err := rv.Document().Elements()
+		if err != nil {
+			return nil, err
+		}
+		subDoc := make(bson.D, 0, len(subEls))
+		seen := make(map[string]struct{}, len(subEls))
+		for _, el := range subEls {
+			k := el.Key()
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			val, vErr := deduplicateBSONValueFast(el.Value())
+			if vErr != nil {
+				return nil, vErr
+			}
+			subDoc = append(subDoc, bson.E{Key: k, Value: val})
+		}
+		return subDoc, nil
+	case bsontype.Array:
+		arrVals, err := rv.Array().Values()
+		if err != nil {
+			return nil, err
+		}
+		out := make(bson.A, 0, len(arrVals))
+		for _, elem := range arrVals {
+			val, vErr := deduplicateBSONValueFast(elem)
+			if vErr != nil {
+				return nil, vErr
+			}
+			out = append(out, val)
+		}
+		return out, nil
+	default:
+		return rv, nil
+	}
+}
+
+// enrichBSONForInsertFast fuerza siempre _id == id (string), deduplica claves BSON (conservando la primera
+// ocurrencia consistente con bson.Raw.LookupErr) e inyecta timestamps verificando errores de BSON.
 func enrichBSONForInsertFast(rawDoc bson.Raw, id string, now time.Time) ([]byte, error) {
 	elements, err := rawDoc.Elements()
 	if err != nil {
 		return nil, err
 	}
 	newDoc := make(bson.D, 0, len(elements)+3)
+	seen := make(map[string]struct{}, len(elements)+3)
 
 	hasCreated, hasUpdated := false, false
 
 	// Always pin _id to the exact string key to guarantee 1:1 identity with the physical Pebble document key.
 	newDoc = append(newDoc, bson.E{Key: globalconst.ID, Value: id})
+	seen[globalconst.ID] = struct{}{}
 
 	for _, elem := range elements {
 		key := elem.Key()
-		if key == globalconst.ID {
+		if _, dup := seen[key]; dup {
 			continue
 		}
+		seen[key] = struct{}{}
 		if key == globalconst.CREATED_AT {
 			hasCreated = true
 		}
 		if key == globalconst.UPDATED_AT {
 			hasUpdated = true
 		}
-		newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
+		cleanVal, vErr := deduplicateBSONValueFast(elem.Value())
+		if vErr != nil {
+			return nil, vErr
+		}
+		newDoc = append(newDoc, bson.E{Key: key, Value: cleanVal})
 	}
 
 	if !hasCreated {

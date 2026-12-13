@@ -118,6 +118,32 @@ func BootstrapDefaultUsers(cm *store.CollectionManager, cfg config.Config) error
 		}
 	}
 
+	if cfg.ReplUser != "" && cfg.ReplPassword != "" && cfg.ReplUser != "root" && cfg.ReplUser != "admin" {
+		if err := handler.ValidateUsername(cfg.ReplUser); err == nil {
+			replKey := globalconst.UserPrefix + cfg.ReplUser
+			if _, found := systemCollection.Get(replKey); !found {
+				slog.Info("Dedicated replication user not found, creating...", "user", cfg.ReplUser)
+				hashedReplPass, hErr := handler.HashPassword(cfg.ReplPassword)
+				if hErr != nil {
+					return fmt.Errorf("failed to hash replication user password: %w", hErr)
+				}
+				replUserInfo := handler.UserInfo{
+					Username:     cfg.ReplUser,
+					PasswordHash: hashedReplPass,
+					IsRoot:       false,
+					Permissions:  map[string]string{globalconst.SystemCollectionName: globalconst.PermissionWrite},
+				}
+				replBytes, mErr := bson.Marshal(replUserInfo)
+				if mErr != nil {
+					return fmt.Errorf("failed to marshal replication user: %w", mErr)
+				}
+				if err := systemCollection.Set(replKey, replBytes); err != nil {
+					return fmt.Errorf("failed to persist replication user: %w", err)
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -423,18 +449,33 @@ func runServerHealthcheck() int {
 		return 1
 	}
 
-	// Fallback: probe TLS + CmdHello on loopback TCP port.
+	// Fallback: probe TLS + CmdHello on loopback TCP port (sending PROXY v2 LOCAL header first if loopback is in TrustedProxyCIDRs).
 	target := rewriteServerLoopback(cfg.Port, "5876")
 	dialer := &net.Dialer{Timeout: 2 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // Loopback self-probe inside container
-	})
+	rawConn, err := dialer.Dial("tcp", target)
 	if err != nil {
 		return 1
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	if trustedCIDRs, cErr := proxyproto.ParseTrustedCIDRs(cfg.TrustedProxyCIDRs); cErr == nil && len(trustedCIDRs) > 0 {
+		if proxyproto.IsTrustedAddr(rawConn.LocalAddr(), trustedCIDRs) {
+			if hdr, hErr := proxyproto.BuildV2Header(true, nil, nil); hErr == nil {
+				if _, wErr := rawConn.Write(hdr); wErr != nil {
+					return 1
+				}
+			}
+		}
+	}
+
+	conn := tls.Client(rawConn, &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, // Loopback self-probe inside container
+	})
+	if err := conn.Handshake(); err != nil {
+		return 1
+	}
 	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2})
 	if err := protocol.WriteHelloCommand(conn, helloBytes); err != nil {
 		return 1
@@ -446,6 +487,17 @@ func runServerHealthcheck() int {
 	return 0
 }
 
+func resolveRuntimeSubdir(dataDir, explicitOverride, subName string) string {
+	if strings.TrimSpace(explicitOverride) != "" {
+		return strings.TrimSpace(explicitOverride)
+	}
+	cleanData := filepath.Clean(dataDir)
+	if cleanData == filepath.FromSlash("/data/data") {
+		return filepath.FromSlash("/data/" + subName)
+	}
+	return filepath.Join(cleanData, subName)
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(runServerHealthcheck())
@@ -454,15 +506,26 @@ func main() {
 	_ = godotenv.Load()
 	cfg := config.LoadConfig()
 
-	if err := os.MkdirAll("logs", 0750); err != nil {
-		slog.Error("Failed to create log directory", "error", err)
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	if err := os.MkdirAll(dataDir, 0750); err != nil {
+		slog.Error("Fatal: failed to create data directory", "dir", dataDir, "error", err)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll("json", 0750); err != nil {
-		slog.Error("Failed to create json directory", "error", err)
+
+	logDir := resolveRuntimeSubdir(dataDir, cfg.LogDir, "logs")
+	jsonDir := resolveRuntimeSubdir(dataDir, "", "json")
+	if err := os.MkdirAll(logDir, 0750); err != nil {
+		slog.Error("Failed to create log directory", "dir", logDir, "error", err)
 		os.Exit(1)
 	}
-	logWriter, err := obs.NewRotatingFileWriter("logs/lunadb.log", cfg.LogMaxSizeMB<<20, cfg.LogMaxBackups)
+	if err := os.MkdirAll(jsonDir, 0750); err != nil {
+		slog.Error("Failed to create json directory", "dir", jsonDir, "error", err)
+		os.Exit(1)
+	}
+	logWriter, err := obs.NewRotatingFileWriter(filepath.Join(logDir, "lunadb.log"), cfg.LogMaxSizeMB<<20, cfg.LogMaxBackups)
 	if err != nil {
 		slog.Error("Failed to open rotating log file", "error", err)
 		os.Exit(1)
@@ -476,7 +539,7 @@ func main() {
 		AddSource: true,
 		Level:     cfg.LogLevel,
 	})))
-	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "version", "2.1.0")
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "log_dir", logDir, "version", "2.1.0")
 
 	trustedCIDRs, err := proxyproto.ParseTrustedCIDRs(cfg.TrustedProxyCIDRs)
 	if err != nil {
@@ -489,14 +552,6 @@ func main() {
 	handler.SetDisableRemoteRoot(cfg.DisableRemoteRoot)
 
 	// --- 2. Initialize Pebble v2 LSM Storage Engine ---
-	dataDir := cfg.DataDir
-	if dataDir == "" {
-		dataDir = "data"
-	}
-	if err := os.MkdirAll(dataDir, 0750); err != nil {
-		slog.Error("Fatal: failed to create data directory", "dir", dataDir, "error", err)
-		os.Exit(1)
-	}
 
 	encKey, err := objstore.ParseEncryptionKey(cfg.BackupEncryptionKey)
 	if err != nil {
@@ -632,6 +687,7 @@ func main() {
 		slog.Error("Fatal error initializing collections from disk", "error", err)
 		os.Exit(1)
 	}
+	handler.SyncAuthGenerationFromDisk()
 	collectionManager.StartTTLWorker(30 * time.Second)
 	defer collectionManager.StopTTLWorker()
 
@@ -639,6 +695,7 @@ func main() {
 	transactionManager.StartGC(5*time.Minute, 1*time.Minute)
 
 	// --- 3. Default Users (Primary) or Streaming Pull Loop (Replica) ---
+	var replicaMu sync.Mutex
 	var replicaClient *repl.ReplicaClient
 	if store.NodeRole(cfg.Role) == store.RoleReplica {
 		if cfg.PrimaryAddr != "" {
@@ -651,7 +708,6 @@ func main() {
 				OnAuthInvalidated:  handler.BumpAuthGeneration,
 			}, collectionManager)
 			replicaClient.Start()
-			defer replicaClient.Close()
 		} else {
 			slog.Warn("Node started in replica role without LUNADB_PRIMARY_ADDR configured")
 		}
@@ -699,7 +755,6 @@ func main() {
 	srv.Start()
 
 	// --- 4b. Optional Local Open Core Control Socket (LUNADB_ADMIN_SOCKET, 0600 UDS) ---
-	var replicaMu sync.Mutex
 	adminCtrl, err := admin.StartControlServer(admin.ControlConfig{
 		SocketPath:        cfg.AdminSocket,
 		CheckpointBaseDir: cfg.CheckpointBaseDir,
@@ -810,11 +865,18 @@ func main() {
 	close(shutdownChan)
 	bgWG.Wait()
 
+	if adminCtrl != nil {
+		_ = adminCtrl.Close()
+	}
 	if adminSrv != nil {
 		_ = adminSrv.Close()
 	}
-	if replicaClient != nil {
-		replicaClient.Close()
+	replicaMu.Lock()
+	rc := replicaClient
+	replicaClient = nil
+	replicaMu.Unlock()
+	if rc != nil {
+		rc.Close()
 	}
 	replMgr.Close()
 

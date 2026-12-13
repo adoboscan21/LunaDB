@@ -34,20 +34,28 @@ func defaultConnectionTimeouts() ConnectionTimeouts {
 	}
 }
 
-// wireReader envuelve net.Conn renovando el ReadDeadline en cada lectura de payload y registrando
-// cualquier error de red/framing para que HandleConnection cierre el socket y evite desincronización TCP.
+const (
+	defaultPreAuthTimeout = 10 * time.Second
+	maxPreAuthCommands    = 8
+)
+
+// wireReader wraps net.Conn enforcing a single per-command absolute ReadDeadline (preventing Slowloris
+// drip-feeding across multiple Read calls) and tracking framing errors so HandleConnection closes desynced sockets.
 type wireReader struct {
-	conn        net.Conn
-	readTimeout time.Duration
-	err         error
+	conn net.Conn
+	err  error
+}
+
+func newWireReader(conn net.Conn, readTimeout time.Duration) *wireReader {
+	if conn != nil && readTimeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	}
+	return &wireReader{conn: conn}
 }
 
 func (wr *wireReader) Read(p []byte) (int, error) {
 	if wr.err != nil {
 		return 0, wr.err
-	}
-	if wr.readTimeout > 0 {
-		_ = wr.conn.SetReadDeadline(time.Now().Add(wr.readTimeout))
 	}
 	n, err := wr.conn.Read(p)
 	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
@@ -75,6 +83,7 @@ type ConnectionHandler struct {
 	IsAuthenticated      bool
 	AuthenticatedUser    string
 	AuthGeneration       uint64
+	TokenExpiresAt       time.Time
 	IsLocalhostConn      bool
 	IsRoot               bool
 	Permissions          map[string]string
@@ -104,6 +113,7 @@ func (h *ConnectionHandler) Reset() {
 	h.IsAuthenticated = false
 	h.AuthenticatedUser = ""
 	h.AuthGeneration = 0
+	h.TokenExpiresAt = time.Time{}
 	h.IsLocalhostConn = false
 	h.IsRoot = false
 	if h.Permissions == nil {
@@ -209,10 +219,17 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 	if idleWait <= 0 {
 		idleWait = h.Timeouts.ReadTimeout
 	}
+	preAuthCmdCount := 0
 
 	for {
-		if idleWait > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(idleWait))
+		wait := idleWait
+		if !h.IsAuthenticated {
+			if wait <= 0 || wait > defaultPreAuthTimeout {
+				wait = defaultPreAuthTimeout
+			}
+		}
+		if wait > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(wait))
 		}
 
 		cmdType, err := protocol.ReadCommandType(conn)
@@ -238,18 +255,40 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		obs.Global.TotalCommands.Add(1)
 
 		// Pre-Auth Barrier: ONLY CmdHello, CmdAuthenticate, and CmdAuthToken are permitted before authentication.
-		if !h.IsAuthenticated && cmdType != protocol.CmdAuthenticate && cmdType != protocol.CmdAuthToken && cmdType != protocol.CmdHello {
-			slog.Warn("Closing connection on pre-authentication command attempt", "remote_addr", remoteAddr, "command_type", cmdType)
-			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Please authenticate first.", nil)
-			return
+		if !h.IsAuthenticated {
+			if cmdType != protocol.CmdAuthenticate && cmdType != protocol.CmdAuthToken && cmdType != protocol.CmdHello {
+				slog.Warn("Closing connection on pre-authentication command attempt", "remote_addr", remoteAddr, "command_type", cmdType)
+				h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Please authenticate first.", nil)
+				return
+			}
+			preAuthCmdCount++
+			if preAuthCmdCount > maxPreAuthCommands {
+				slog.Warn("Closing connection due to excessive pre-authentication commands", "remote_addr", remoteAddr, "count", preAuthCmdCount)
+				h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Too many pre-authentication commands.", nil)
+				return
+			}
 		}
 
-		wr := &wireReader{
-			conn:        conn,
-			readTimeout: h.Timeouts.ReadTimeout,
+		cmdReadTimeout := h.Timeouts.ReadTimeout
+		if !h.IsAuthenticated && (cmdReadTimeout <= 0 || cmdReadTimeout > defaultPreAuthTimeout) {
+			cmdReadTimeout = defaultPreAuthTimeout
 		}
+		wr := newWireReader(conn, cmdReadTimeout)
 
 		if cmdType == protocol.CmdHello {
+			if eng := store.GetEngine(); eng != nil {
+				if rlErr := eng.CheckRateLimit(); rlErr != nil {
+					if dErr := protocol.DiscardCommandPayload(wr, cmdType); dErr != nil {
+						slog.Warn("Closing connection due to HELLO read error during rate limit", "remote_addr", remoteAddr, "error", dErr)
+						return
+					}
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", rlErr), rlErr)
+					if !h.IsAuthenticated {
+						return
+					}
+					continue
+				}
+			}
 			h.handleHello(wr, conn)
 			if wr.err != nil {
 				slog.Warn("Closing connection after malformed HELLO payload", "remote_addr", remoteAddr, "error", wr.err)
@@ -277,6 +316,9 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 				slog.Warn("Closing connection after malformed AUTH payload", "remote_addr", remoteAddr, "error", wr.err)
 				return
 			}
+			if h.IsAuthenticated {
+				preAuthCmdCount = 0
+			}
 			continue
 		}
 
@@ -285,6 +327,9 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			if wr.err != nil {
 				slog.Warn("Closing connection after malformed AUTH_TOKEN payload", "remote_addr", remoteAddr, "error", wr.err)
 				return
+			}
+			if h.IsAuthenticated {
+				preAuthCmdCount = 0
 			}
 			continue
 		}

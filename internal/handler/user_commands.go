@@ -81,11 +81,11 @@ func (h *ConnectionHandler) HandleUserCreate(r io.Reader, conn net.Conn) {
 	if err := sysCol.Insert(userKey, userBytes); err != nil {
 		if errors.Is(err, store.ErrKeyExists) {
 			slog.Warn("User creation failed: user already exists", "username", username, "admin_user", h.AuthenticatedUser)
-			h.writeResponse(conn, protocol.StatusError, fmt.Sprintf("User '%s' already exists", username), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("User '%s' already exists", username), err)
 			return
 		}
 		slog.Error("Failed to persist new user", "username", username, "error", err)
-		h.writeResponse(conn, protocol.StatusError, "Failed to save user data", nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, "Failed to save user data", err)
 		return
 	}
 
@@ -151,7 +151,7 @@ func (h *ConnectionHandler) HandleUserUpdate(r io.Reader, conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusUnauthorized, "Cannot modify root user's permissions via this command.", nil)
 		default:
 			slog.Error("Failed to persist updated user permissions", "username", username, "error", patchErr)
-			h.writeResponse(conn, protocol.StatusError, "Failed to update user data", nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, "Failed to update user data", patchErr)
 		}
 		return
 	}
@@ -217,7 +217,7 @@ func (h *ConnectionHandler) HandleUserDelete(r io.Reader, conn net.Conn) {
 			return
 		}
 		slog.Error("Failed to delete user from disk", "username", username, "error", err)
-		h.writeResponse(conn, protocol.StatusError, "Failed to delete user", nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, "Failed to delete user", err)
 		return
 	}
 

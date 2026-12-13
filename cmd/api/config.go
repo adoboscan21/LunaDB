@@ -130,8 +130,8 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 			cfg.UpstreamPort = p
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("LUNADB_API_UPSTREAM_CA")); v != "" {
-		cfg.UpstreamCAPath = v
+	if v, ok := os.LookupEnv("LUNADB_API_UPSTREAM_CA"); ok {
+		cfg.UpstreamCAPath = strings.TrimSpace(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_API_UPSTREAM_SERVER_NAME")); v != "" {
 		cfg.UpstreamSvrName = v

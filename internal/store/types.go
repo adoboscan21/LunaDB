@@ -132,6 +132,7 @@ type DataStore interface {
 	GetMany(keys []string) map[string][]byte
 	Update(key string, newValue []byte) error
 	Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error)
+	PatchMany(patches map[string]func(existing []byte) ([]byte, error)) (int, []string, error)
 	UpdateMany(patches map[string][]byte) (int, []string, error)
 	Delete(key string) error
 	DeleteMany(keys []string) (int, error)
@@ -164,13 +165,19 @@ type DataStore interface {
 
 	// Index Lookups & Ordered Scans
 	Lookup(field string, value any) ([]string, bool)
+	LookupContext(ctx context.Context, field string, value any) ([]string, bool, error)
 	LookupCapped(field string, value any, maxKeys int) ([]string, bool, bool)
+	LookupCappedContext(ctx context.Context, field string, value any, maxKeys int) ([]string, bool, bool, error)
 	LookupRange(field string, low, high any, lowInclusive, highInclusive bool) ([]string, bool)
+	LookupRangeContext(ctx context.Context, field string, low, high any, lowInclusive, highInclusive bool) ([]string, bool, error)
 	LookupPrefixCI(field string, prefix string) ([]string, bool)
 	LookupPrefixCICapped(field string, prefix string, maxKeys int) ([]string, bool, bool)
+	LookupPrefixCICappedContext(ctx context.Context, field string, prefix string, maxKeys int) ([]string, bool, bool, error)
 	LookupComposite(ctx context.Context, spec IndexSpec, eqPrefix []any, low, high any, lowInc, highInc bool, maxKeys int) ([]IndexScanRow, bool, error)
 	StreamByIndex(field string, descending bool, callback func(key string) bool) bool
+	StreamByIndexContext(ctx context.Context, field string, descending bool, callback func(key string) bool) (bool, error)
 	StreamByIndexRange(field string, low, high any, lowInclusive, highInclusive bool, descending bool, callback func(key string) bool) bool
+	StreamByIndexRangeContext(ctx context.Context, field string, low, high any, lowInclusive, highInclusive bool, descending bool, callback func(key string) bool) (bool, error)
 	StreamByIndexEx(ctx context.Context, spec IndexSpec, eqPrefix []any, low, high any, lowInc, highInc bool, descending bool, afterKey []byte, callback func(row IndexScanRow) bool) error
 
 	// Index-Only Aggregations & Optimizer Cardinality Estimates

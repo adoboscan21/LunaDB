@@ -56,19 +56,43 @@ func (w *RotatingFileWriter) openExistingOrNew() error {
 
 func (w *RotatingFileWriter) rotateLocked() error {
 	if w.file != nil {
-		_ = w.file.Close()
+		if err := w.file.Close(); err != nil {
+			w.file = nil
+			return err
+		}
 		w.file = nil
 	}
 	// Shift .N-1 -> .N ... .1 -> .2, base -> .1
 	for i := w.maxBackups - 1; i >= 1; i-- {
 		src := fmt.Sprintf("%s.%d", w.path, i)
+		if _, err := os.Stat(src); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			_ = w.openExistingOrNew()
+			return err
+		}
 		dst := fmt.Sprintf("%s.%d", w.path, i+1)
-		_ = os.Remove(dst)
-		_ = os.Rename(src, dst)
+		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+			_ = w.openExistingOrNew()
+			return fmt.Errorf("failed removing old rotated log %s: %w", dst, err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			_ = w.openExistingOrNew()
+			return fmt.Errorf("failed rotating log %s -> %s: %w", src, dst, err)
+		}
 	}
-	dst1 := fmt.Sprintf("%s.1", w.path)
-	_ = os.Remove(dst1)
-	_ = os.Rename(w.path, dst1)
+	if _, err := os.Stat(w.path); err == nil {
+		dst1 := fmt.Sprintf("%s.1", w.path)
+		if err := os.Remove(dst1); err != nil && !os.IsNotExist(err) {
+			_ = w.openExistingOrNew()
+			return fmt.Errorf("failed removing rotated log target %s: %w", dst1, err)
+		}
+		if err := os.Rename(w.path, dst1); err != nil {
+			_ = w.openExistingOrNew()
+			return fmt.Errorf("failed rotating active log %s -> %s: %w", w.path, dst1, err)
+		}
+	}
 
 	return w.openExistingOrNew()
 }

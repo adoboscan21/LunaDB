@@ -984,6 +984,9 @@ func ExtractAndVerifyTarZstd(r io.Reader, destDir string) (*BackupManifest, erro
 			manifest = &m
 			continue
 		}
+		if _, dup := actualHashes[cleanName]; dup {
+			return nil, fmt.Errorf("%w: duplicate entry '%s' in backup archive", ErrCorruptedData, cleanName)
+		}
 		outPath := filepath.Join(destDir, cleanName)
 		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
@@ -1009,6 +1012,9 @@ func ExtractAndVerifyTarZstd(r io.Reader, destDir string) (*BackupManifest, erro
 	}
 	if len(manifest.Files) == 0 {
 		return nil, fmt.Errorf("%w: backup manifest lists zero files", ErrCorruptedData)
+	}
+	if len(actualHashes) != len(manifest.Files) {
+		return nil, fmt.Errorf("%w: backup file count mismatch (extracted %d, manifest expects %d)", ErrCorruptedData, len(actualHashes), len(manifest.Files))
 	}
 	for fname, expectedHash := range manifest.Files {
 		gotHash, ok := actualHashes[fname]

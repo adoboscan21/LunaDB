@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 
+	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
 )
 
@@ -19,7 +20,7 @@ func (h *ConnectionHandler) handleBegin(_ io.Reader, conn net.Conn) {
 	txID, err := h.TransactionManager.Begin()
 	if err != nil {
 		slog.Error("Failed to begin new transaction", "error", err, "remote_addr", remoteAddrString(conn))
-		h.writeResponse(conn, protocol.StatusError, "ERROR: Could not start a new transaction.", nil)
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Could not start a new transaction: %v", err), err)
 		return
 	}
 
@@ -28,7 +29,7 @@ func (h *ConnectionHandler) handleBegin(_ io.Reader, conn net.Conn) {
 	h.writeResponse(conn, protocol.StatusOk, "OK: Transaction started.", []byte(txID))
 }
 
-// HandleCommit commits the current connection's transaction via the 2PC coordinator WAL.
+// HandleCommit commits the current connection's MVCC Snapshot Isolation transaction after re-validating write RBAC.
 func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 	if h.CurrentTransactionID == "" {
 		h.writeResponse(conn, protocol.StatusError, "ERROR: No transaction in progress to commit.", nil)
@@ -37,6 +38,15 @@ func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 
 	txID := h.CurrentTransactionID
 	h.CurrentTransactionID = ""
+
+	for _, col := range h.TransactionManager.WriteSetCollections(txID) {
+		if !h.hasPermission(col, globalconst.PermissionWrite) {
+			_ = h.TransactionManager.Rollback(txID)
+			slog.Warn("Transaction commit rejected due to revoked write permission", "txID", txID, "user", h.AuthenticatedUser, "collection", col)
+			h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No write permission for '%s'", col), nil)
+			return
+		}
+	}
 
 	if err := h.TransactionManager.Commit(txID); err != nil {
 		slog.Error("Transaction failed to commit and was rolled back", "txID", txID, "error", err, "user", h.AuthenticatedUser)

@@ -336,19 +336,49 @@ func bsonToJson(bsonData []byte) ([]byte, error) {
 	return stdjson.MarshalIndent(doc, "  ", "  ")
 }
 
-// getCommandAndRawArgs parses user input into a command and its arguments.
+// getCommandAndRawArgs parses user input into a command and its arguments,
+// collapsing arbitrary whitespace between multi-word command tokens while preserving raw arguments verbatim.
 func (c *cli) getCommandAndRawArgs(input string) (string, string) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return "", ""
+	}
 	for _, mwCmd := range c.multiWordCommands {
-		if strings.HasPrefix(input, mwCmd+" ") || input == mwCmd {
-			return mwCmd, strings.TrimSpace(input[len(mwCmd):])
+		mwTokens := strings.Fields(mwCmd)
+		if len(mwTokens) == 0 {
+			continue
+		}
+		rest := trimmed
+		matched := true
+		for i, tok := range mwTokens {
+			rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+			if !strings.HasPrefix(rest, tok) {
+				matched = false
+				break
+			}
+			after := rest[len(tok):]
+			if after != "" {
+				r, _ := utf8.DecodeRuneInString(after)
+				if !unicode.IsSpace(r) {
+					matched = false
+					break
+				}
+			} else if i < len(mwTokens)-1 {
+				matched = false
+				break
+			}
+			rest = after
+		}
+		if matched {
+			return mwCmd, strings.TrimSpace(rest)
 		}
 	}
 
-	parts := strings.SplitN(input, " ", 2)
-	if len(parts) == 1 {
-		return parts[0], ""
+	firstSpace := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if firstSpace < 0 {
+		return trimmed, ""
 	}
-	return parts[0], strings.TrimSpace(parts[1])
+	return trimmed[:firstSpace], strings.TrimSpace(trimmed[firstSpace:])
 }
 
 // clearScreen clears the terminal screen.

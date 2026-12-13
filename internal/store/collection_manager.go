@@ -68,6 +68,13 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	}
 	defer it.Close()
 
+	type orphanCleanup struct {
+		meta    CollectionMeta
+		orphans []IndexSpec
+	}
+	var pendingCleanups []orphanCleanup
+	loadedMetas := make([]CollectionMeta, 0, 16)
+
 	for it.First(); it.Valid(); it.Next() {
 		rawBSON, decErr := storage.DecodeCheckedBytes(it.Value())
 		if decErr != nil {
@@ -80,12 +87,75 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 		if meta.Name == "" {
 			continue
 		}
-		ps := newPebbleStoreFromMeta(eng, meta)
-		cm.collections[meta.Name] = ps
-		cm.byID[meta.ID] = ps
+		if !eng.IsReplica() && len(meta.Indexes) > 0 {
+			var orphans []IndexSpec
+			kept := make([]IndexSpec, 0, len(meta.Indexes))
+			for _, idx := range meta.Indexes {
+				if idx.State == IndexStateBuilding && idx.Name != globalconst.ID {
+					orphans = append(orphans, idx)
+				} else {
+					kept = append(kept, idx)
+				}
+			}
+			if len(orphans) > 0 {
+				meta.Indexes = kept
+				pendingCleanups = append(pendingCleanups, orphanCleanup{meta: meta, orphans: orphans})
+			}
+		}
+		loadedMetas = append(loadedMetas, meta)
 	}
 	if err := it.Error(); err != nil {
 		return err
+	}
+	_ = it.Close()
+
+	// Purge orphaned BUILDING indexes left behind by an interrupted crash on primary before exposing stores.
+	if len(pendingCleanups) > 0 && !eng.IsReplica() {
+		tbClean, cErr := eng.NewTrackedBatch(false)
+		if cErr != nil {
+			return cErr
+		}
+		for _, cl := range pendingCleanups {
+			for _, orphan := range cl.orphans {
+				iStart, iEnd := storage.IndexRange(storage.NSIndex, cl.meta.ID, orphan.ID)
+				if err := tbClean.DeleteRange(iStart, iEnd); err != nil {
+					_ = tbClean.Close()
+					return err
+				}
+				if orphan.HasCI {
+					ciStart, ciEnd := storage.IndexRange(storage.NSIndexCI, cl.meta.ID, orphan.ID)
+					if err := tbClean.DeleteRange(ciStart, ciEnd); err != nil {
+						_ = tbClean.Close()
+						return err
+					}
+				}
+				if err := tbClean.Delete(storage.EncodeStatsKey(cl.meta.ID, orphan.ID)); err != nil {
+					_ = tbClean.Close()
+					return err
+				}
+				slog.Warn("Purged orphaned BUILDING index during catalog recovery", "collection", cl.meta.Name, "index", orphan.Name, "idx_id", orphan.ID)
+			}
+			rawMeta, mErr := bson.Marshal(cl.meta)
+			if mErr != nil {
+				_ = tbClean.Close()
+				return mErr
+			}
+			if err := tbClean.Set(storage.EncodeMetaKey(storage.MetaCatalog, []byte(cl.meta.Name)), storage.EncodeCheckedBytes(rawMeta)); err != nil {
+				_ = tbClean.Close()
+				return err
+			}
+		}
+		if err := tbClean.Commit(ctx); err != nil {
+			_ = tbClean.Close()
+			return err
+		}
+		_ = tbClean.Close()
+	}
+
+	for _, meta := range loadedMetas {
+		ps := newPebbleStoreFromMeta(eng, meta)
+		cm.collections[meta.Name] = ps
+		cm.byID[meta.ID] = ps
 	}
 
 	// Single sequential iterator pass over MetaStats ([0x04]['s']) instead of O(Collections * Indexes) point Gets.

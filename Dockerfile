@@ -31,13 +31,18 @@ RUN printf '%s\n' \
     'set -eu' \
     'CERT_FILE="${LUNADB_API_TLS_CERT:-/app/certificates/server.crt}"' \
     'KEY_FILE="${LUNADB_API_TLS_KEY:-/app/certificates/server.key}"' \
+    'CERT_DIR="$(dirname "${CERT_FILE}")"' \
     'if [ "$(id -u)" = "0" ]; then' \
-    '  chown -R 1000:1000 /app /app/logs' \
+    '  [ -w /app ] && chown 1000:1000 /app 2>/dev/null || true' \
+    '  for d in /app/logs "${CERT_DIR}"; do' \
+    '    if [ -e "$d" ] && [ -w "$d" ]; then' \
+    '      chown -R 1000:1000 "$d" 2>/dev/null || true' \
+    '    fi' \
+    '  done' \
     '  exec su-exec lunadb:lunadb "$0" "$@"' \
     'fi' \
     'if [ "${LUNADB_API_TLS_DISABLED:-false}" != "true" ] && { [ ! -f "${CERT_FILE}" ] || [ ! -f "${KEY_FILE}" ]; }; then' \
-    '  CERT_DIR="$(dirname "${CERT_FILE}")"' \
-    '  mkdir -p "${CERT_DIR}"' \
+    '  [ -d "${CERT_DIR}" ] || mkdir -p "${CERT_DIR}"' \
     '  echo "[api-entrypoint] Generating instant ECDSA P-256 self-signed TLS keypair for lunadb-api..."' \
     '  TMP_KEY="$(mktemp "${CERT_DIR}/.api.key.XXXXXX")"' \
     '  TMP_CRT="$(mktemp "${CERT_DIR}/.api.crt.XXXXXX")"' \
@@ -96,10 +101,17 @@ RUN printf '%s\n' \
     'CERT_DIR="/data/certificates"' \
     'CERT_FILE="${CERT_DIR}/server.crt"' \
     'KEY_FILE="${CERT_DIR}/server.key"' \
-    'mkdir -p "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb' \
+    'for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb; do' \
+    '  [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true' \
+    'done' \
     'if [ "$(id -u)" = "0" ]; then' \
-    '  chown -R 1000:1000 /data "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb' \
-    '  chmod 0750 /run/lunadb' \
+    '  [ -w /data ] && chown 1000:1000 /data 2>/dev/null || true' \
+    '  for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb; do' \
+    '    if [ -e "$d" ] && [ -w "$d" ]; then' \
+    '      chown -R 1000:1000 "$d" 2>/dev/null || true' \
+    '    fi' \
+    '  done' \
+    '  [ -w /run/lunadb ] && chmod 0750 /run/lunadb || true' \
     '  exec su-exec lunadb:lunadb "$0" "$@"' \
     'fi' \
     'if [ ! -f "${CERT_FILE}" ] || [ ! -f "${KEY_FILE}" ]; then' \

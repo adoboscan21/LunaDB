@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
+	"lunadb/internal/store"
 )
 
 // HandleCollectionCreate procesa CmdCollectionCreate validando nombres reservados y permisos.
@@ -154,7 +156,11 @@ func (h *ConnectionHandler) HandleCollectionIndexCreate(r io.Reader, conn net.Co
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	if err := colStore.CreateIndex(fieldName); err != nil {
 		slog.Error("Failed to create index", "collection", collectionName, "field", fieldName, "error", err)
-		h.writeResponse(conn, protocol.StatusError, "Failed to create index", nil)
+		if errors.Is(err, store.ErrInvalidIndexField) {
+			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to create index: %v", err), err)
 		return
 	}
 
@@ -197,7 +203,11 @@ func (h *ConnectionHandler) HandleCollectionIndexDelete(r io.Reader, conn net.Co
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	if err := colStore.DeleteIndex(fieldName); err != nil {
 		slog.Error("Failed to delete index", "collection", collectionName, "field", fieldName, "error", err)
-		h.writeResponse(conn, protocol.StatusError, "Failed to delete index", nil)
+		if errors.Is(err, store.ErrInvalidIndexField) {
+			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to delete index: %v", err), err)
 		return
 	}
 

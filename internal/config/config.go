@@ -10,13 +10,14 @@ import (
 
 // Config holds application-wide configuration for LunaDB v2.
 type Config struct {
-	Port                 string
-	DataDir              string
-	ShutdownTimeout      time.Duration
-	ReadTimeout          time.Duration
-	WriteTimeout         time.Duration
-	IdleTimeout          time.Duration
-	TLSHandshakeTimeout  time.Duration
+	Port                     string
+	DataDir                  string
+	LogDir                   string
+	ShutdownTimeout          time.Duration
+	ReadTimeout              time.Duration
+	WriteTimeout             time.Duration
+	IdleTimeout              time.Duration
+	TLSHandshakeTimeout      time.Duration
 	WorkerPoolSize           int
 	DefaultRootPassword      string
 	DefaultAdminPassword     string
@@ -24,9 +25,9 @@ type Config struct {
 	DefaultAdminPasswordHash string
 	MemoryProfile            string
 	RestoreFile              string
-	RestoreTargetTime    string
-	RestoreTargetLSN     uint64
-	LogLevel             slog.Level
+	RestoreTargetTime        string
+	RestoreTargetLSN         uint64
+	LogLevel                 slog.Level
 
 	// Pebble v2 Storage Engine parameters
 	CacheSizeMB    int64
@@ -155,6 +156,9 @@ func applyEnvConfig(cfg *Config) {
 
 	if dataDirEnv := os.Getenv("LUNADB_DATA_DIR"); dataDirEnv != "" {
 		cfg.DataDir = dataDirEnv
+	}
+	if logDirEnv := strings.TrimSpace(os.Getenv("LUNADB_LOG_DIR")); logDirEnv != "" {
+		cfg.LogDir = logDirEnv
 	}
 
 	if rootHashEnv := strings.TrimSpace(os.Getenv("LUNADB_ROOT_PASSWORD_HASH")); rootHashEnv != "" {

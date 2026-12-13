@@ -51,8 +51,7 @@ func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*
 	if eng == nil {
 		return nil, ErrEngineClosed
 	}
-	engStorage, err := eng.Storage()
-	if err != nil {
+	if _, err := eng.Storage(); err != nil {
 		return nil, err
 	}
 	if _, err := os.Stat(destArchivePath); err == nil {
@@ -66,14 +65,18 @@ func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*
 	tmpCkptDir := filepath.Join(tmpParent, fmt.Sprintf("ckpt_%d", time.Now().UnixNano()))
 	defer func() { _ = os.RemoveAll(tmpCkptDir) }()
 
-	baseLSN := eng.LastLSN()
-	term := eng.Term()
-	if _, err := engStorage.Checkpoint(context.Background(), tmpCkptDir); err != nil {
+	_, meta, baseLSN, err := eng.CheckpointConsistent(context.Background(), tmpCkptDir)
+	if err != nil {
 		return nil, fmt.Errorf("checkpoint failed: %w", err)
+	}
+	term := meta.Term
+	clusterID := meta.ClusterID
+	if clusterID == "" {
+		clusterID = eng.ClusterID()
 	}
 
 	if len(encKey) == 0 {
-		manifest, err := storage.ArchiveDirTarZstdWithTerm(tmpCkptDir, destArchivePath, eng.ClusterID(), term, baseLSN)
+		manifest, err := storage.ArchiveDirTarZstdWithTerm(tmpCkptDir, destArchivePath, clusterID, term, baseLSN)
 		if err != nil {
 			return nil, fmt.Errorf("failed to archive backup: %w", err)
 		}
@@ -102,7 +105,7 @@ func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*
 		_ = tmpFile.Close()
 		return nil, err
 	}
-	manifest, err := storage.StreamDirTarZstdWithTerm(tmpCkptDir, ew, eng.ClusterID(), term, baseLSN)
+	manifest, err := storage.StreamDirTarZstdWithTerm(tmpCkptDir, ew, clusterID, term, baseLSN)
 	if err != nil {
 		_ = ew.Close()
 		_ = tmpFile.Close()
@@ -144,8 +147,7 @@ func CreateBackupToS3(ctx context.Context, client *objstore.Client, encKey []byt
 	if eng == nil {
 		return "", nil, ErrEngineClosed
 	}
-	engStorage, err := eng.Storage()
-	if err != nil {
+	if _, err := eng.Storage(); err != nil {
 		return "", nil, err
 	}
 
@@ -157,11 +159,14 @@ func CreateBackupToS3(ctx context.Context, client *objstore.Client, encKey []byt
 	tmpCkptDir := filepath.Join(tmpParent, fmt.Sprintf("ckpt_s3_%d", now.UnixNano()))
 	defer func() { _ = os.RemoveAll(tmpCkptDir) }()
 
-	baseLSN := eng.LastLSN()
-	term := eng.Term()
-	clusterID := eng.ClusterID()
-	if _, err := engStorage.Checkpoint(ctx, tmpCkptDir); err != nil {
+	_, meta, baseLSN, err := eng.CheckpointConsistent(ctx, tmpCkptDir)
+	if err != nil {
 		return "", nil, fmt.Errorf("checkpoint failed: %w", err)
+	}
+	term := meta.Term
+	clusterID := meta.ClusterID
+	if clusterID == "" {
+		clusterID = eng.ClusterID()
 	}
 
 	ext := ".tar.zst"

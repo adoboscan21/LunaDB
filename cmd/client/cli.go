@@ -81,10 +81,16 @@ func resolveHistoryFilePath() string {
 	return ""
 }
 
-// isSensitiveCommand identifica comandos cuyos argumentos incluyen contraseñas que jamás deben persistirse en el historial.
-func isSensitiveCommand(cmd string) bool {
-	switch cmd {
-	case "login", "login token", "user create", "update password":
+// isSensitiveCommand identifica comandos cuyos argumentos incluyen contraseñas/tokens que jamás deben persistirse en el historial,
+// normalizando espacios múltiples (strings.Fields) para impedir bypass por espaciado extra.
+func isSensitiveCommand(cmdOrInput string) bool {
+	norm := strings.ToLower(strings.Join(strings.Fields(cmdOrInput), " "))
+	switch {
+	case norm == "login" || strings.HasPrefix(norm, "login "):
+		return true
+	case norm == "user create" || strings.HasPrefix(norm, "user create "):
+		return true
+	case norm == "update password" || strings.HasPrefix(norm, "update password "):
 		return true
 	default:
 		return false
@@ -180,7 +186,7 @@ func (c *cli) mainLoop() error {
 		}
 
 		cmd, args := c.getCommandAndRawArgs(input)
-		if !isSensitiveCommand(cmd) {
+		if !isSensitiveCommand(cmd) && !isSensitiveCommand(input) {
 			_ = c.rl.SaveHistory(input)
 		}
 

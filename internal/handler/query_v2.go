@@ -86,8 +86,7 @@ func newQueryBudget(parent context.Context, q *Query) *queryBudget {
 	if parent == nil {
 		parent = context.Background()
 	}
-	maxMem := defaultMaxQueryMemoryBytes.Load()
-	maxDur := time.Duration(defaultMaxQueryDurationNs.Load())
+	maxMem, maxDur, _ := GetQueryRuntimeConfig()
 	if q != nil && q.MaxTimeMs > 0 {
 		reqDur := time.Duration(q.MaxTimeMs) * time.Millisecond
 		if maxDur <= 0 || reqDur < maxDur {
@@ -672,6 +671,7 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		matchCount := 0
 		var lastRawKey []byte
 		hasMore := false
+		var memErr error
 
 		scanErr := colStore.StreamByIndexEx(
 			budget.ctx,
@@ -687,6 +687,10 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 				if seenKeys != nil {
 					if _, dup := seenKeys[row.DocID]; dup {
 						return true
+					}
+					if err := budget.AddMem(int64(len(row.DocID) + 32)); err != nil {
+						memErr = err
+						return false
 					}
 					seenKeys[row.DocID] = struct{}{}
 				}
@@ -712,10 +716,17 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 					}
 				}
 				projectedDocs = append(projectedDocs, projDoc)
+				if err := budget.AddMem(int64(len(row.CoveringBSON) + 64)); err != nil {
+					memErr = err
+					return false
+				}
 				lastRawKey = append(lastRawKey[:0], row.RawIndexKey...)
 				return true
 			},
 		)
+		if memErr != nil {
+			return nil, "", true, memErr
+		}
 		if scanErr != nil {
 			if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
 				return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
@@ -744,6 +755,7 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		matchCount := 0
 		var lastRawKey []byte
 		hasMore := false
+		var memErr error
 
 		scanErr := colStore.StreamByIndexEx(
 			budget.ctx,
@@ -760,6 +772,10 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 					if _, dup := seenKeys[row.DocID]; dup {
 						return true
 					}
+					if err := budget.AddMem(int64(len(row.DocID) + 32)); err != nil {
+						memErr = err
+						return false
+					}
 					seenKeys[row.DocID] = struct{}{}
 				}
 				matchCount++
@@ -771,10 +787,17 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 					return false
 				}
 				targetKeys = append(targetKeys, row.DocID)
+				if err := budget.AddMem(int64(len(row.DocID) + 16)); err != nil {
+					memErr = err
+					return false
+				}
 				lastRawKey = append(lastRawKey[:0], row.RawIndexKey...)
 				return true
 			},
 		)
+		if memErr != nil {
+			return nil, "", true, memErr
+		}
 		if scanErr != nil {
 			if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
 				return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
@@ -783,11 +806,14 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		}
 
 		var paginatedRaw []bson.Raw
-		if len(targetKeys) > 0 {
+			if len(targetKeys) > 0 {
 			fetchedDocs := colStore.GetMany(targetKeys)
 			paginatedRaw = make([]bson.Raw, 0, len(targetKeys))
 			for _, k := range targetKeys {
 				if vBytes, found := fetchedDocs[k]; found {
+					if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+						return nil, "", true, err
+					}
 					paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
 				}
 			}
@@ -817,6 +843,7 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 	var lastRawKey []byte
 	hasMore := false
 	done := false
+	var memErr error
 
 	flushPending := func() bool {
 		if len(pending) == 0 {
@@ -846,6 +873,12 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 				pending = pending[:0]
 				return false
 			}
+			if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+				memErr = err
+				done = true
+				pending = pending[:0]
+				return false
+			}
 			paginatedRaw = append(paginatedRaw, rawDoc)
 			lastRawKey = append(lastRawKey[:0], p.rawKey...)
 		}
@@ -868,6 +901,10 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 				if _, dup := seenKeys[row.DocID]; dup {
 					return true
 				}
+				if err := budget.AddMem(int64(len(row.DocID) + 32)); err != nil {
+					memErr = err
+					return false
+				}
 				seenKeys[row.DocID] = struct{}{}
 			}
 			rkCopy := make([]byte, len(row.RawIndexKey))
@@ -879,6 +916,9 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 			return true
 		},
 	)
+	if memErr != nil {
+		return nil, "", true, memErr
+	}
 	if scanErr != nil {
 		if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
 			return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
@@ -887,6 +927,9 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 	}
 	if !done {
 		flushPending()
+		if memErr != nil {
+			return nil, "", true, memErr
+		}
 	}
 	if paginatedRaw == nil {
 		paginatedRaw = []bson.Raw{}
@@ -901,14 +944,21 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 // EXTERNAL K-WAY MERGE SORT (SPILL TO DISK WHEN allow_disk_use=true)
 // =========================================================================
 
+const (
+	maxExternalSortOpenRuns      = 64
+	defaultMaxExternalSpillBytes = 2 << 30 // 2 GiB hard fallback cap when MaxDiskBytes quota is unset
+)
+
 type externalSorter struct {
-	budget   *queryBudget
-	orderBy  []OrderByClause
-	tmpDir   string
-	runID    uint64
-	runFiles []string
-	chunk    []SortItem
-	chunkMem int64
+	budget           *queryBudget
+	orderBy          []OrderByClause
+	tmpDir           string
+	runID            uint64
+	runSeq           int
+	runFiles         []string
+	chunk            []SortItem
+	chunkMem         int64
+	spilledDiskBytes int64
 }
 
 func newExternalSorter(budget *queryBudget, orderBy []OrderByClause) (*externalSorter, error) {
@@ -958,12 +1008,65 @@ func (s *externalSorter) Add(raw bson.Raw) error {
 	return nil
 }
 
+func (s *externalSorter) checkSpillDiskQuota(additionalBytes int64) error {
+	if s.budget != nil {
+		if err := s.budget.CheckCtx(); err != nil {
+			return err
+		}
+	}
+	nextTotal := s.spilledDiskBytes + additionalBytes
+	maxSpill := int64(defaultMaxExternalSpillBytes)
+	if s.budget != nil && s.budget.maxMemBytes > 0 {
+		if scaled := s.budget.maxMemBytes * 32; scaled > 0 && scaled < maxSpill {
+			if scaled < (64 << 20) {
+				scaled = 64 << 20
+			}
+			maxSpill = scaled
+		}
+	}
+	if eng := store.GetEngine(); eng != nil {
+		if st, err := eng.Storage(); err == nil && st != nil {
+			if dErr := st.CheckDiskSpace(); dErr != nil {
+				return dErr
+			}
+		}
+		if q := eng.GetQuota(); q.MaxDiskBytes > 0 {
+			projected := eng.EffectiveDiskBytes() + nextTotal
+			if projected > q.MaxDiskBytes {
+				return &store.QuotaExceededError{
+					Resource: "disk",
+					Reason:   "external_sort_spill_exceeds_max_disk_bytes",
+					Current:  projected,
+					Limit:    q.MaxDiskBytes,
+				}
+			}
+		}
+	}
+	if nextTotal > maxSpill {
+		return fmt.Errorf("%w: external sort disk spill exceeded limit (%d > %d bytes)", store.ErrResourceExhausted, nextTotal, maxSpill)
+	}
+	return nil
+}
+
 func (s *externalSorter) spillChunk() error {
 	if len(s.chunk) == 0 {
 		return nil
 	}
+	var estDiskBytes int64
+	for _, item := range s.chunk {
+		estDiskBytes += int64(len(item.Raw) + 4)
+	}
+	if err := s.checkSpillDiskQuota(estDiskBytes); err != nil {
+		return err
+	}
+	if len(s.runFiles) >= maxExternalSortOpenRuns {
+		if err := s.compactOpenRuns(); err != nil {
+			return err
+		}
+	}
 	sortRawResults(s.chunk, s.orderBy)
-	runPath := filepath.Join(s.tmpDir, fmt.Sprintf("lunadb_extsort_%d_%d.run", s.runID, len(s.runFiles)))
+	runPath := filepath.Join(s.tmpDir, fmt.Sprintf("lunadb_extsort_%d_%d.run", s.runID, s.runSeq))
+	s.runSeq++
 	f, err := os.OpenFile(runPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create external sort spill file: %w", err)
@@ -993,8 +1096,115 @@ func (s *externalSorter) spillChunk() error {
 		return err
 	}
 	s.runFiles = append(s.runFiles, runPath)
+	s.spilledDiskBytes += estDiskBytes
 	s.chunk = s.chunk[:0]
 	s.chunkMem = 0
+	return nil
+}
+
+// compactOpenRuns merges all currently open spill runs into 1 consolidated sorted run so FD usage never exceeds maxExternalSortOpenRuns.
+func (s *externalSorter) compactOpenRuns() error {
+	if len(s.runFiles) <= 1 {
+		return nil
+	}
+	mergedPath := filepath.Join(s.tmpDir, fmt.Sprintf("lunadb_extsort_%d_%d.run", s.runID, s.runSeq))
+	s.runSeq++
+
+	outF, err := os.OpenFile(mergedPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(outF, 64*1024)
+
+	files := make([]*os.File, 0, len(s.runFiles))
+	readers := make([]*bufio.Reader, 0, len(s.runFiles))
+	closeInputs := func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}
+
+	mh := &externalMergeHeap{orderBy: s.orderBy}
+	for idx, p := range s.runFiles {
+		f, oErr := os.Open(p)
+		if oErr != nil {
+			closeInputs()
+			_ = outF.Close()
+			_ = os.Remove(mergedPath)
+			return oErr
+		}
+		files = append(files, f)
+		br := bufio.NewReaderSize(f, 32*1024)
+		readers = append(readers, br)
+		item, ok, rErr := readNextSortItem(br, s.orderBy)
+		if rErr != nil {
+			closeInputs()
+			_ = outF.Close()
+			_ = os.Remove(mergedPath)
+			return rErr
+		}
+		if ok {
+			mh.entries = append(mh.entries, mergeEntry{item: item, runIdx: idx})
+		}
+	}
+	heap.Init(mh)
+
+	var lenBuf [4]byte
+	var mergedBytes int64
+	seen := 0
+	for mh.Len() > 0 {
+		seen++
+		if seen&255 == 0 && s.budget != nil {
+			if err := s.budget.CheckCtx(); err != nil {
+				closeInputs()
+				_ = outF.Close()
+				_ = os.Remove(mergedPath)
+				return err
+			}
+		}
+		top := heap.Pop(mh).(mergeEntry)
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(top.item.Raw)))
+		if _, wErr := bw.Write(lenBuf[:]); wErr != nil {
+			closeInputs()
+			_ = outF.Close()
+			_ = os.Remove(mergedPath)
+			return wErr
+		}
+		if _, wErr := bw.Write(top.item.Raw); wErr != nil {
+			closeInputs()
+			_ = outF.Close()
+			_ = os.Remove(mergedPath)
+			return wErr
+		}
+		mergedBytes += int64(len(top.item.Raw) + 4)
+
+		nextItem, ok, rErr := readNextSortItem(readers[top.runIdx], s.orderBy)
+		if rErr != nil {
+			closeInputs()
+			_ = outF.Close()
+			_ = os.Remove(mergedPath)
+			return rErr
+		}
+		if ok {
+			heap.Push(mh, mergeEntry{item: nextItem, runIdx: top.runIdx})
+		}
+	}
+
+	closeInputs()
+	if err := bw.Flush(); err != nil {
+		_ = outF.Close()
+		_ = os.Remove(mergedPath)
+		return err
+	}
+	if err := outF.Close(); err != nil {
+		_ = os.Remove(mergedPath)
+		return err
+	}
+	for _, oldPath := range s.runFiles {
+		_ = os.Remove(oldPath)
+	}
+	s.runFiles = []string{mergedPath}
+	s.spilledDiskBytes = mergedBytes
 	return nil
 }
 

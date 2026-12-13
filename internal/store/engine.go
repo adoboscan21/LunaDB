@@ -274,11 +274,14 @@ type Engine struct {
 	commitLogCount atomic.Int64
 	activeTxCount  atomic.Int32
 
-	// Replication LSN tracking: replMu is held ONLY for nanoseconds during LSN allocation
-	// and contiguous watermark advancement — NEVER across pebble.Sync fsync — so Pebble's
-	// native lock-free WAL Group Commit coalesces concurrent durable commits at full speed.
+	// Checkpoint quiesce barrier & replication LSN commit serialization:
+	// ckptMu (RLock on Commit, Lock on CheckpointConsistent) guarantees BaseLSN matches hardlinked SSTables 1:1.
+	// replCommitMu serializes LSN + PrevCRC32C assignment across durable replicated commits so failed commits
+	// never advance lastLSN, corrupt lastEncodedReplCRC, or leave out-of-order LSN holes.
+	ckptMu             sync.RWMutex
+	replCommitMu       sync.Mutex
 	replEnabled        atomic.Bool
-	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed or aborted)
+	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed)
 	replMu             sync.Mutex
 	nextAllocLSN       uint64
 	lastEncodedReplCRC uint32
@@ -514,9 +517,22 @@ func (e *Engine) LastLSN() uint64 {
 // ResetLSNToBase aligns the engine's contiguous LSN state to a restored checkpoint's BaseLSN
 // and removes any stray out-of-order NSRepl keys above baseLSN from the restored snapshot.
 func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
+	e.ckptMu.Lock()
+	defer e.ckptMu.Unlock()
+	e.replCommitMu.Lock()
+	defer e.replCommitMu.Unlock()
+
 	s, err := e.Storage()
 	if err != nil {
 		return err
+	}
+	var baseCRC uint32
+	if baseLSN > 0 {
+		if rawRec, found, gErr := s.Get(context.Background(), storage.EncodeReplKey(baseLSN)); gErr == nil && found {
+			if rec, decErr := DecodeReplRecord(rawRec); decErr == nil {
+				baseCRC = rec.CRC32C
+			}
+		}
 	}
 	b := s.NewBatch(false)
 	defer b.Close()
@@ -534,14 +550,36 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	e.replMu.Lock()
 	e.lastLSN.Store(baseLSN)
 	e.nextAllocLSN = baseLSN + 1
-	e.lastEncodedReplCRC = 0
-	e.lastAppliedReplCRC = 0
+	e.lastEncodedReplCRC = baseCRC
+	e.lastAppliedReplCRC = baseCRC
 	clear(e.replDone)
 	e.replMu.Unlock()
 	if baseLSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(baseLSN + 1)
 	}
 	return nil
+}
+
+// CheckpointConsistent briefly quiesces concurrent commits while taking a hardlink Pebble Checkpoint,
+// guaranteeing that the returned EngineMetadata and BaseLSN match the physical checkpoint 1:1.
+func (e *Engine) CheckpointConsistent(ctx context.Context, destDir string) (*storage.CheckpointResult, storage.EngineMetadata, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.ckptMu.Lock()
+	defer e.ckptMu.Unlock()
+
+	s, err := e.Storage()
+	if err != nil {
+		return nil, storage.EngineMetadata{}, 0, err
+	}
+	meta := e.Metadata()
+	baseLSN := e.LastLSN()
+	res, err := s.Checkpoint(ctx, destDir)
+	if err != nil {
+		return nil, storage.EngineMetadata{}, 0, err
+	}
+	return res, meta, baseLSN, nil
 }
 
 // ObjectStore returns the configured zero-dependency S3/R2 client (or nil if local-only).
@@ -578,47 +616,6 @@ func (e *Engine) SetLatestVerifiedBackupLSN(lsn uint64) {
 // LatestVerifiedBackupLSN returns the latest verified backup base LSN (0 if no backup has completed).
 func (e *Engine) LatestVerifiedBackupLSN() uint64 {
 	return e.latestBackupBaseLSN.Load()
-}
-
-func (e *Engine) allocAndEncodeReplRecord(ops []ReplOp) (uint64, []byte) {
-	term := e.Term()
-	nowNano := time.Now().UTC().UnixNano()
-	e.replMu.Lock()
-	lsn := e.nextAllocLSN
-	if lsn == 0 {
-		lsn = e.lastLSN.Load() + 1
-	}
-	e.nextAllocLSN = lsn + 1
-	prevCRC := e.lastEncodedReplCRC
-	recBytes, crc := EncodeReplRecordWithCRC(ReplRecord{
-		Term:          term,
-		LSN:           lsn,
-		TimestampNano: nowNano,
-		PrevCRC32C:    prevCRC,
-		Ops:           ops,
-	})
-	e.lastEncodedReplCRC = crc
-	e.replMu.Unlock()
-	return lsn, recBytes
-}
-
-func (e *Engine) completeReplLSN(lsn uint64) (advanced bool, newLastLSN uint64, hook func(uint64, []byte) error) {
-	e.replMu.Lock()
-	e.replDone[lsn] = true
-	prev := e.lastLSN.Load()
-	cur := prev
-	for e.replDone[cur+1] {
-		delete(e.replDone, cur+1)
-		cur++
-	}
-	if cur > prev {
-		e.lastLSN.Store(cur)
-		advanced = true
-	}
-	newLastLSN = cur
-	hook = e.onReplHook
-	e.replMu.Unlock()
-	return advanced, newLastLSN, hook
 }
 
 func (e *Engine) SetReplicationEnabled(enabled bool) {
@@ -764,13 +761,13 @@ func (e *Engine) GetQuota() RuntimeQuota {
 	return RuntimeQuota{}
 }
 
-// Suspend transitions the engine into suspended state ("billing" -> retryable=false, "scale_to_zero" -> retryable=true).
+// Suspend transitions the engine into suspended state ("admin"/"maintenance"/"billing" -> retryable=false, "scale_to_zero"/"draining" -> retryable=true).
 func (e *Engine) Suspend(reason string) {
 	norm := reason
 	if norm == "" {
 		norm = "scale_to_zero"
 	}
-	retryable := norm != "billing"
+	retryable := norm == "scale_to_zero" || norm == "draining"
 	e.suspendedPtr.Store(&suspendedState{
 		reason:    norm,
 		retryable: retryable,
@@ -939,14 +936,10 @@ func (e *Engine) EndInFlightCommit(seq uint64) {
 	e.inFlightMu.Unlock()
 }
 
-// CaptureSnapshotAndStartSeq atomically acquires a Pebble Snapshot and the conservative startSeq watermark
-// (minInFlight - 1), guaranteeing 0 missed write-write conflicts with concurrent in-flight commits.
+// CaptureSnapshotAndStartSeq atomically computes the conservative startSeq watermark (minInFlight - 1)
+// BEFORE acquiring the Pebble Snapshot, guaranteeing that any write not visible in snap has commitSeq > startSeq.
 func (e *Engine) CaptureSnapshotAndStartSeq(ctx context.Context) (storage.Snapshot, uint64, error) {
 	s, err := e.Storage()
-	if err != nil {
-		return nil, 0, err
-	}
-	snap, err := s.NewSnapshot(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -961,6 +954,10 @@ func (e *Engine) CaptureSnapshotAndStartSeq(ctx context.Context) (storage.Snapsh
 	var startSeq uint64
 	if minSeq > 0 {
 		startSeq = minSeq - 1
+	}
+	snap, err := s.NewSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
 	}
 	return snap, startSeq, nil
 }
@@ -1041,11 +1038,18 @@ func (e *Engine) LastCommitSeqFor(docKey string) uint64 {
 
 // PruneCommitLog evicts entries older than minActiveStartSeq (or clears completely when no TXs are active).
 func (e *Engine) PruneCommitLog(minActiveStartSeq uint64, hasActiveTx bool) int {
+	if !hasActiveTx && e.activeTxCount.Load() > 0 {
+		return 0
+	}
 	pruned := 0
 	for i := range e.commitLog {
 		sh := &e.commitLog[i]
 		sh.mu.Lock()
 		if !hasActiveTx {
+			if e.activeTxCount.Load() > 0 {
+				sh.mu.Unlock()
+				continue
+			}
 			pruned += len(sh.entries)
 			clear(sh.entries)
 		} else {
@@ -1139,40 +1143,76 @@ func (tb *TrackedBatch) Get(key []byte) ([]byte, bool, error) {
 func (tb *TrackedBatch) Count() int { return tb.batch.Count() }
 
 // Commit commits the batch atomically with Pebble SyncDurable.
-// LSN allocation and contiguous watermark advancement take replMu for nanoseconds only,
-// NEVER across pebble.Sync, allowing Pebble's native WAL Group Commit to coalesce
-// concurrent durable commits across all worker goroutines!
+// When replication/PITR is enabled, LSN + PrevCRC32C assignment and durable Pebble commit are serialized
+// so failed commits never advance lastLSN, corrupt PrevCRC32C, or leave LSN gaps.
 func (tb *TrackedBatch) Commit(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	estBytes := int64(tb.batch.EstimatedBytes())
+
+	tb.engine.ckptMu.RLock()
 	if !tb.track || len(tb.replOps) == 0 {
-		if err := tb.batch.Commit(ctx, storage.SyncDurable); err != nil {
+		err := tb.batch.Commit(ctx, storage.SyncDurable)
+		tb.engine.ckptMu.RUnlock()
+		if err != nil {
 			return err
 		}
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
 	}
 
-	lsn, recBytes := tb.engine.allocAndEncodeReplRecord(tb.replOps)
+	tb.engine.replCommitMu.Lock()
+	term := tb.engine.Term()
+	nowNano := time.Now().UTC().UnixNano()
+	tb.engine.replMu.Lock()
+	lsn := tb.engine.lastLSN.Load() + 1
+	prevCRC := tb.engine.lastEncodedReplCRC
+	tb.engine.replMu.Unlock()
+
+	recBytes, crc := EncodeReplRecordWithCRC(ReplRecord{
+		Term:          term,
+		LSN:           lsn,
+		TimestampNano: nowNano,
+		PrevCRC32C:    prevCRC,
+		Ops:           tb.replOps,
+	})
 	if err := tb.batch.Set(storage.EncodeReplKey(lsn), recBytes); err != nil {
-		tb.engine.completeReplLSN(lsn)
+		tb.engine.replCommitMu.Unlock()
+		tb.engine.ckptMu.RUnlock()
+		return err
+	}
+	var lsnBuf [8]byte
+	binary.BigEndian.PutUint64(lsnBuf[:], lsn)
+	if err := tb.batch.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:]); err != nil {
+		tb.engine.replCommitMu.Unlock()
+		tb.engine.ckptMu.RUnlock()
 		return err
 	}
 
-	// Execute durable Pebble WAL commit OUTSIDE replMu so Pebble's lock-free group commit pipeline works at full speed!
 	if err := tb.batch.Commit(ctx, storage.SyncDurable); err != nil {
-		tb.engine.completeReplLSN(lsn)
+		tb.engine.replCommitMu.Unlock()
+		tb.engine.ckptMu.RUnlock()
 		return err
 	}
-	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)))
+	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)) + 24)
 
-	_, newLastLSN, hook := tb.engine.completeReplLSN(lsn)
+	tb.engine.replMu.Lock()
+	tb.engine.lastLSN.Store(lsn)
+	tb.engine.nextAllocLSN = lsn + 1
+	tb.engine.lastEncodedReplCRC = crc
+	tb.engine.lastAppliedReplCRC = crc
+	hook := tb.engine.onReplHook
+	tb.engine.replMu.Unlock()
+
+	tb.engine.replCommitMu.Unlock()
+	tb.engine.ckptMu.RUnlock()
+
 	if hook != nil {
-		notifyLSN := lsn
-		if newLastLSN > notifyLSN {
-			notifyLSN = newLastLSN
-		}
-		if err := hook(notifyLSN, recBytes); err != nil {
-			slog.Warn("Replication commit hook returned error (commit already durable locally)", "lsn", notifyLSN, "error", err)
+		if err := hook(lsn, recBytes); err != nil {
+			slog.Warn("Replication commit hook returned error (commit already durable locally)", "lsn", lsn, "error", err)
 		}
 	}
 	return nil
@@ -1199,6 +1239,11 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	if err != nil {
 		return ReplRecord{}, err
 	}
+	e.ckptMu.RLock()
+	defer e.ckptMu.RUnlock()
+	e.replCommitMu.Lock()
+	defer e.replCommitMu.Unlock()
+
 	s, err := e.Storage()
 	if err != nil {
 		return ReplRecord{}, err
@@ -1224,7 +1269,10 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	prevCRC := e.lastAppliedReplCRC
 	e.replMu.Unlock()
 
-	if rec.LSN == prevLSN+1 && prevCRC != 0 && rec.PrevCRC32C != 0 && rec.PrevCRC32C != prevCRC {
+	if rec.LSN != prevLSN+1 {
+		return ReplRecord{}, fmt.Errorf("%w: non-contiguous replication LSN %d (expected %d)", ErrReplDivergence, rec.LSN, prevLSN+1)
+	}
+	if prevCRC != 0 && rec.PrevCRC32C != 0 && rec.PrevCRC32C != prevCRC {
 		return ReplRecord{}, fmt.Errorf("%w: PrevCRC32C mismatch at LSN %d (expected 0x%08x, got 0x%08x)", ErrReplDivergence, rec.LSN, prevCRC, rec.PrevCRC32C)
 	}
 

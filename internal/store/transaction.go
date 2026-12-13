@@ -229,13 +229,17 @@ func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
 		}
 	}
 
+	// Increment activeTxCount BEFORE capturing snapshot + startSeq so any commit finishing concurrently
+	// with or after CaptureSnapshotAndStartSeq records its document keys in commitLog (closing P0-03).
+	eng.activeTxCount.Add(1)
 	snap, startSeq, err := eng.CaptureSnapshotAndStartSeq(context.Background())
 	if err != nil {
+		eng.activeTxCount.Add(-1)
 		return "", err
 	}
 
 	maxBytes := opts.MaxWriteSetSize
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || maxBytes > DefaultMaxTxWriteSetBytes {
 		maxBytes = DefaultMaxTxWriteSetBytes
 	}
 	now := time.Now()
@@ -260,7 +264,6 @@ func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
 	tm.mu.Lock()
 	tm.transactions[txID] = tx
 	tm.mu.Unlock()
-	eng.activeTxCount.Add(1)
 	return txID, nil
 }
 
@@ -312,6 +315,33 @@ func (tm *TransactionManager) RecordWrite(txID string, op WriteOperation) error 
 	tx.WriteSet = append(tx.WriteSet, op)
 	tx.WriteSetBytes += opSize
 	return nil
+}
+
+// WriteSetCollections returns the deduplicated collection names targeted by txID's buffered WriteSet.
+func (tm *TransactionManager) WriteSetCollections(txID string) []string {
+	tm.mu.RLock()
+	tx, exists := tm.transactions[txID]
+	tm.mu.RUnlock()
+	if !exists {
+		return nil
+	}
+	tx.mu.RLock()
+	defer tx.mu.RUnlock()
+	if len(tx.WriteSet) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tx.WriteSet))
+	cols := make([]string, 0, len(tx.WriteSet))
+	for _, op := range tx.WriteSet {
+		if op.Collection == "" {
+			continue
+		}
+		if _, ok := seen[op.Collection]; !ok {
+			seen[op.Collection] = struct{}{}
+			cols = append(cols, op.Collection)
+		}
+	}
+	return cols
 }
 
 // GetEffectiveValue reads from the transaction's uncommitted WriteSet (RYW) first, then from its
@@ -444,8 +474,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 	// Ensure target collections exist and group operations chronologically per (collection, key).
 	groupLookup := make(map[colKey]*txKeyOpsGroup, len(writeSet))
 	groups := make([]*txKeyOpsGroup, 0, len(writeSet))
-	colSpecs := make(map[string][]IndexSpec)
-	colSchemas := make(map[string]*CollectionSchema)
+	storesByCol := make(map[string]*PebbleStore)
 
 	for _, op := range writeSet {
 		if op.Collection == "" {
@@ -454,19 +483,19 @@ func (tm *TransactionManager) Commit(txID string) error {
 		if op.Key == "" || len(op.Key) > MaxKeySize {
 			return ErrInvalidKey
 		}
-		ps, ok := tm.cm.GetPebbleStore(op.Collection)
+		ps, ok := storesByCol[op.Collection]
 		if !ok {
-			if _, cErr := tm.cm.CreateCollection(op.Collection); cErr != nil {
-				return cErr
-			}
 			ps, ok = tm.cm.GetPebbleStore(op.Collection)
 			if !ok {
-				return fmt.Errorf("%w: collection '%s' missing", ErrInvalidCollection, op.Collection)
+				if _, cErr := tm.cm.CreateCollection(op.Collection); cErr != nil {
+					return cErr
+				}
+				ps, ok = tm.cm.GetPebbleStore(op.Collection)
+				if !ok {
+					return fmt.Errorf("%w: collection '%s' missing", ErrInvalidCollection, op.Collection)
+				}
 			}
-		}
-		if _, cached := colSpecs[op.Collection]; !cached {
-			colSpecs[op.Collection] = ps.snapshotIndexes(true)
-			colSchemas[op.Collection] = ps.currentSchema()
+			storesByCol[op.Collection] = ps
 		}
 		ck := colKey{col: op.Collection, key: op.Key}
 		grp, seen := groupLookup[ck]
@@ -482,235 +511,328 @@ func (tm *TransactionManager) Commit(txID string) error {
 		grp.ops = append(grp.ops, op)
 	}
 
-	// Collect all document keys + candidate UNIQUE keys for deadlock-free sorted striped lock acquisition.
-	lockKeys := make([][]byte, 0, len(groups)*2)
-	for _, grp := range groups {
-		lockKeys = append(lockKeys, grp.docKey)
-		specs := colSpecs[grp.target.col]
-		for _, op := range grp.ops {
-			if op.OpType != OpTypeDelete && len(op.Value) > 0 {
-				lockKeys = append(lockKeys, collectCandidateUniqueKeys(grp.store.colID, grp.target.key, op.Value, specs)...)
-			}
-		}
-	}
-
-	unlock := eng.LockKeys(lockKeys)
-	defer unlock()
-
 	ctx := context.Background()
-	engStorage, err := eng.Storage()
-	if err != nil {
-		return err
-	}
+	var extraLockKeys [][]byte
 
-	// 1. Strict MVCC Write-Write Conflict Detection (double-check: commitLog AND live RecordEnvelope.CommitSeq!)
-	for _, grp := range groups {
-		dkStr := string(grp.docKey)
-		if lastSeq := eng.LastCommitSeqFor(dkStr); lastSeq > startSeq {
-			return fmt.Errorf("%w: key '%s' in '%s' modified concurrently", ErrMVCCConflict, grp.target.key, grp.target.col)
+	// Retry loop handles lock-upgrade when partial OpTypeUpdate merges with live fields to produce
+	// composite UNIQUE index keys whose lock stripes were not predictable from op.Value alone (P1-04).
+	for attempt := 0; attempt < 5; attempt++ {
+		colSpecs := make(map[string][]IndexSpec, len(storesByCol))
+		colSchemas := make(map[string]*CollectionSchema, len(storesByCol))
+		for col, ps := range storesByCol {
+			colSpecs[col] = ps.snapshotIndexes(true)
+			colSchemas[col] = ps.currentSchema()
 		}
-		if liveEnv, found, gErr := engStorage.Get(ctx, grp.docKey); gErr != nil {
-			return gErr
-		} else if found {
-			liveSeq, seqErr := storage.DecodeRecordCommitSeq(liveEnv)
-			if seqErr != nil {
-				return seqErr
-			}
-			if liveSeq > startSeq {
-				return fmt.Errorf("%w: key '%s' in '%s' modified concurrently (seq %d > %d)", ErrMVCCConflict, grp.target.key, grp.target.col, liveSeq, startSeq)
-			}
-		}
-	}
 
-	// 2. Fold RYW WriteSet against live state, validate Schema + UNIQUE, build single atomic TrackedBatch!
-	tb, err := eng.NewTrackedBatch(true)
-	if err != nil {
-		return err
-	}
-	defer tb.Close()
-
-	now := time.Now().UTC()
-	nowNano := now.UnixNano()
-	commitSeq := eng.BeginInFlightCommit()
-	defer func() { eng.EndInFlightCommit(commitSeq) }()
-
-	writtenDocKeys := make([]string, 0, len(groups))
-	docCountDeltas := make(map[*PebbleStore]int64)
-
-	for _, grp := range groups {
-		existingEnv, originallyExisted, gErr := tb.Get(grp.docKey)
-		if gErr != nil {
-			return gErr
-		}
-		var oldPayload []byte
-		var oldCreatedNano int64
-		if originallyExisted {
-			var decErr error
-			oldPayload, oldCreatedNano, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
-			if decErr != nil {
-				return fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, decErr)
+		// Collect all document keys + candidate UNIQUE keys for deadlock-free sorted striped lock acquisition.
+		lockKeys := make([][]byte, 0, len(groups)*2+len(extraLockKeys))
+		lockKeys = append(lockKeys, extraLockKeys...)
+		for _, grp := range groups {
+			lockKeys = append(lockKeys, grp.docKey)
+			specs := colSpecs[grp.target.col]
+			for _, op := range grp.ops {
+				if op.OpType != OpTypeDelete && len(op.Value) > 0 {
+					lockKeys = append(lockKeys, collectCandidateUniqueKeys(grp.store.colID, grp.target.key, op.Value, specs)...)
+				}
 			}
 		}
 
-		currExists := originallyExisted
-		currVal := oldPayload
-		var currDoc bson.M
-		docDirty := false
+		lockedStripes := make(map[uint32]struct{}, len(lockKeys))
+		for _, lk := range lockKeys {
+			lockedStripes[hashKeyStripe(lk)] = struct{}{}
+		}
 
-		for _, op := range grp.ops {
-			switch op.OpType {
-			case OpTypeSet:
-				if currExists {
-					return fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
-				}
-				var data bson.M
-				if err := bson.Unmarshal(op.Value, &data); err != nil || data == nil {
-					return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
-				}
-				data[globalconst.ID] = op.Key
-				data[globalconst.CREATED_AT] = now
-				data[globalconst.UPDATED_AT] = now
-				currDoc = data
-				currVal = nil
-				docDirty = true
-				currExists = true
+		unlock := eng.LockKeys(lockKeys)
 
-			case OpTypeUpdate:
-				if !currExists {
-					return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+		engStorage, err := eng.Storage()
+		if err != nil {
+			unlock()
+			return err
+		}
+
+		// 1. Strict MVCC Write-Write Conflict Detection (double-check: commitLog AND live RecordEnvelope.CommitSeq!)
+		for _, grp := range groups {
+			dkStr := string(grp.docKey)
+			if lastSeq := eng.LastCommitSeqFor(dkStr); lastSeq > startSeq {
+				unlock()
+				return fmt.Errorf("%w: key '%s' in '%s' modified concurrently", ErrMVCCConflict, grp.target.key, grp.target.col)
+			}
+			if liveEnv, found, gErr := engStorage.Get(ctx, grp.docKey); gErr != nil {
+				unlock()
+				return gErr
+			} else if found {
+				liveSeq, seqErr := storage.DecodeRecordCommitSeq(liveEnv)
+				if seqErr != nil {
+					unlock()
+					return seqErr
 				}
-				var patchDoc bson.M
-				if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
-					return fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+				if liveSeq > startSeq {
+					unlock()
+					return fmt.Errorf("%w: key '%s' in '%s' modified concurrently (seq %d > %d)", ErrMVCCConflict, grp.target.key, grp.target.col, liveSeq, startSeq)
 				}
-				if currDoc == nil {
-					if len(currVal) > 0 {
-						if err := bson.Unmarshal(currVal, &currDoc); err != nil || currDoc == nil {
-							return fmt.Errorf("commit failed: corrupted document '%s': %w", op.Key, err)
+			}
+		}
+
+		// 2. Fold RYW WriteSet against live state, validate Schema + UNIQUE, build single atomic TrackedBatch!
+		tb, err := eng.NewTrackedBatch(true)
+		if err != nil {
+			unlock()
+			return err
+		}
+
+		now := time.Now().UTC()
+		nowNano := now.UnixNano()
+		commitSeq := eng.BeginInFlightCommit()
+
+		writtenDocKeys := make([]string, 0, len(groups))
+		docCountDeltas := make(map[*PebbleStore]int64)
+		var missingUniqueKeys [][]byte
+		var foldErr error
+
+		for _, grp := range groups {
+			existingEnv, originallyExisted, gErr := tb.Get(grp.docKey)
+			if gErr != nil {
+				foldErr = gErr
+				break
+			}
+			var oldPayload []byte
+			var oldCreatedNano int64
+			if originallyExisted {
+				var decErr error
+				oldPayload, oldCreatedNano, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
+				if decErr != nil {
+					foldErr = fmt.Errorf("corrupted record '%s' in '%s': %w", grp.target.key, grp.target.col, decErr)
+					break
+				}
+			}
+
+			currExists := originallyExisted
+			currVal := oldPayload
+			var currDoc bson.M
+			docDirty := false
+
+			for _, op := range grp.ops {
+				switch op.OpType {
+				case OpTypeSet:
+					if currExists {
+						foldErr = fmt.Errorf("commit failed: key '%s' already exists in '%s'", op.Key, op.Collection)
+						break
+					}
+					var data bson.M
+					if err := bson.Unmarshal(op.Value, &data); err != nil || data == nil {
+						foldErr = fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+						break
+					}
+					data[globalconst.ID] = op.Key
+					data[globalconst.CREATED_AT] = now
+					data[globalconst.UPDATED_AT] = now
+					currDoc = data
+					currVal = nil
+					docDirty = true
+					currExists = true
+
+				case OpTypeUpdate:
+					if !currExists {
+						foldErr = fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+						break
+					}
+					var patchDoc bson.M
+					if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
+						foldErr = fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
+						break
+					}
+					if currDoc == nil {
+						if len(currVal) > 0 {
+							if err := bson.Unmarshal(currVal, &currDoc); err != nil || currDoc == nil {
+								foldErr = fmt.Errorf("commit failed: corrupted document '%s': %w", op.Key, err)
+								break
+							}
+						} else {
+							currDoc = make(bson.M)
 						}
+					}
+					preservedCreated, hasPreserved := currDoc[globalconst.CREATED_AT]
+					for k, v := range patchDoc {
+						if k != globalconst.ID && k != globalconst.CREATED_AT {
+							currDoc[k] = v
+						}
+					}
+					currDoc[globalconst.ID] = op.Key
+					if hasPreserved && preservedCreated != nil {
+						currDoc[globalconst.CREATED_AT] = preservedCreated
+					} else if originallyExisted && oldCreatedNano != 0 {
+						currDoc[globalconst.CREATED_AT] = time.Unix(0, oldCreatedNano).UTC()
 					} else {
-						currDoc = make(bson.M)
+						currDoc[globalconst.CREATED_AT] = now
+					}
+					currDoc[globalconst.UPDATED_AT] = now
+					docDirty = true
+					currExists = true
+
+				case OpTypeDelete:
+					if !currExists {
+						foldErr = fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+						break
+					}
+					currDoc = nil
+					currVal = nil
+					docDirty = false
+					currExists = false
+				}
+				if foldErr != nil {
+					break
+				}
+			}
+			if foldErr != nil {
+				break
+			}
+
+			if currExists && docDirty {
+				encoded, mErr := bson.Marshal(currDoc)
+				if mErr != nil {
+					foldErr = fmt.Errorf("commit failed: marshal error for key '%s': %w", grp.target.key, mErr)
+					break
+				}
+				currVal = encoded
+			}
+
+			if currExists {
+				if err := ValidateDocumentSchema(grp.target.col, currVal, colSchemas[grp.target.col]); err != nil {
+					foldErr = err
+					break
+				}
+			}
+
+			specs := colSpecs[grp.target.col]
+			switch {
+			case !originallyExisted && !currExists:
+				continue // Set then Delete on a new key -> net no-op
+			case !originallyExisted && currExists:
+				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, nil, false, currVal, true, specs)
+				if pErr != nil {
+					foldErr = pErr
+					break
+				}
+				for _, uc := range plan.UniqueChecks {
+					if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
+						missingUniqueKeys = append(missingUniqueKeys, uc.Key)
 					}
 				}
-				preservedCreated, hasPreserved := currDoc[globalconst.CREATED_AT]
-				for k, v := range patchDoc {
-					if k != globalconst.ID && k != globalconst.CREATED_AT {
-						currDoc[k] = v
+				if len(missingUniqueKeys) > 0 {
+					continue
+				}
+				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+					foldErr = err
+					break
+				}
+				env := storage.EncodeRecordEnvelope(currVal, nowNano, commitSeq)
+				if err := tb.Set(grp.docKey, env); err != nil {
+					foldErr = err
+					break
+				}
+				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
+				docCountDeltas[grp.store]++
+
+			case originallyExisted && currExists:
+				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, currVal, true, specs)
+				if pErr != nil {
+					foldErr = pErr
+					break
+				}
+				for _, uc := range plan.UniqueChecks {
+					if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
+						missingUniqueKeys = append(missingUniqueKeys, uc.Key)
 					}
 				}
-				currDoc[globalconst.ID] = op.Key
-				if hasPreserved && preservedCreated != nil {
-					currDoc[globalconst.CREATED_AT] = preservedCreated
-				} else if originallyExisted && oldCreatedNano != 0 {
-					currDoc[globalconst.CREATED_AT] = time.Unix(0, oldCreatedNano).UTC()
-				} else {
-					currDoc[globalconst.CREATED_AT] = now
+				if len(missingUniqueKeys) > 0 {
+					continue
 				}
-				currDoc[globalconst.UPDATED_AT] = now
-				docDirty = true
-				currExists = true
-
-			case OpTypeDelete:
-				if !currExists {
-					return fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+					foldErr = err
+					break
 				}
-				currDoc = nil
-				currVal = nil
-				docDirty = false
-				currExists = false
-			}
-		}
-
-		if currExists && docDirty {
-			encoded, mErr := bson.Marshal(currDoc)
-			if mErr != nil {
-				return fmt.Errorf("commit failed: marshal error for key '%s': %w", grp.target.key, mErr)
-			}
-			currVal = encoded
-		}
-
-		if currExists {
-			if err := ValidateDocumentSchema(grp.target.col, currVal, colSchemas[grp.target.col]); err != nil {
-				return err
-			}
-		}
-
-		specs := colSpecs[grp.target.col]
-		switch {
-		case !originallyExisted && !currExists:
-			continue // Set then Delete on a new key -> net no-op
-		case !originallyExisted && currExists:
-			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, nil, false, currVal, true, specs)
-			if pErr != nil {
-				return pErr
-			}
-			if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
-				return err
-			}
-			env := storage.EncodeRecordEnvelope(currVal, nowNano, commitSeq)
-			if err := tb.Set(grp.docKey, env); err != nil {
-				return err
-			}
-			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
-			docCountDeltas[grp.store]++
-
-		case originallyExisted && currExists:
-			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, currVal, true, specs)
-			if pErr != nil {
-				return pErr
-			}
-			if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
-				return err
-			}
-			cNano := oldCreatedNano
-			if cNano == 0 {
-				cNano = nowNano
-			}
-			env := storage.EncodeRecordEnvelope(currVal, cNano, commitSeq)
-			if err := tb.Set(grp.docKey, env); err != nil {
-				return err
-			}
-			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
-
-		case originallyExisted && !currExists:
-			plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, nil, false, specs)
-			if pErr != nil {
-				return pErr
-			}
-			for _, delK := range plan.Deletes {
-				if err := tb.Delete(delK); err != nil {
-					return err
+				cNano := oldCreatedNano
+				if cNano == 0 {
+					cNano = nowNano
 				}
-			}
-			if err := tb.Delete(grp.docKey); err != nil {
-				return err
-			}
-			writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
-			docCountDeltas[grp.store]--
-		}
-	}
+				env := storage.EncodeRecordEnvelope(currVal, cNano, commitSeq)
+				if err := tb.Set(grp.docKey, env); err != nil {
+					foldErr = err
+					break
+				}
+				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
 
-	if tb.Count() == 0 {
-		return nil
-	}
-
-	// 3. Single atomic durable Pebble commit (1 fsync across all collections and indexes!)
-	if err := tb.Commit(ctx); err != nil {
-		return err
-	}
-	eng.RecordCommitLog(writtenDocKeys, commitSeq)
-	obs.Global.WriteOps.Add(1)
-	obs.Global.DocsWritten.Add(uint64(len(writtenDocKeys)))
-	for ps, delta := range docCountDeltas {
-		if delta != 0 {
-			ps.approxDocCount.Add(delta)
+			case originallyExisted && !currExists:
+				if len(missingUniqueKeys) > 0 {
+					continue
+				}
+				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, nil, false, specs)
+				if pErr != nil {
+					foldErr = pErr
+					break
+				}
+				for _, delK := range plan.Deletes {
+					if err := tb.Delete(delK); err != nil {
+						foldErr = err
+						break
+					}
+				}
+				if foldErr != nil {
+					break
+				}
+				if err := tb.Delete(grp.docKey); err != nil {
+					foldErr = err
+					break
+				}
+				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
+				docCountDeltas[grp.store]--
+			}
 		}
-		ps.mutCounter.Add(1)
+
+		if foldErr != nil {
+			_ = tb.Close()
+			eng.EndInFlightCommit(commitSeq)
+			unlock()
+			return foldErr
+		}
+
+		if len(missingUniqueKeys) > 0 {
+			_ = tb.Close()
+			eng.EndInFlightCommit(commitSeq)
+			unlock()
+			extraLockKeys = append(extraLockKeys, missingUniqueKeys...)
+			continue
+		}
+
+		if tb.Count() == 0 {
+			_ = tb.Close()
+			eng.EndInFlightCommit(commitSeq)
+			unlock()
+			return nil
+		}
+
+		// 3. Single atomic durable Pebble commit (1 fsync across all collections and indexes!)
+		commitErr := tb.Commit(ctx)
+		_ = tb.Close()
+		if commitErr == nil {
+			eng.RecordCommitLog(writtenDocKeys, commitSeq)
+			obs.Global.WriteOps.Add(1)
+			obs.Global.DocsWritten.Add(uint64(len(writtenDocKeys)))
+			for ps, delta := range docCountDeltas {
+				if delta != 0 {
+					ps.approxDocCount.Add(delta)
+				}
+				ps.mutCounter.Add(1)
+			}
+			if !hasGrowthWrites {
+				eng.RefreshDiskBytes()
+			}
+		}
+		eng.EndInFlightCommit(commitSeq)
+		unlock()
+		return commitErr
 	}
-	if !hasGrowthWrites {
-		eng.RefreshDiskBytes()
-	}
-	return nil
+	return errors.New("exceeded lock-upgrade retry attempts during transaction commit")
 }
 
 // Rollback discards buffered writes and immediately releases the Pebble Snapshot.

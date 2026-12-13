@@ -514,8 +514,12 @@ func TestChaosEndToEndPITRRecovery(t *testing.T) {
 	_, _, _, _ = protocol.ReadResponse(conn)
 	_ = conn.Close()
 
-	// Graceful stop so PITR archiver flushes final .lwal.zst segment
-	_ = cmd.Process.Signal(os.Interrupt)
+	// Graceful stop so PITR archiver flushes final .lwal.zst segment.
+	// On Windows, Process.Signal(os.Interrupt) returns EWINDOWS; wait past the 2s PITR archiver tick and terminate.
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		time.Sleep(2400 * time.Millisecond)
+		_ = cmd.Process.Kill()
+	}
 	_, _ = cmd.Process.Wait()
 
 	// Restart with boot-time PITR restore to targetTime!

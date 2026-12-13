@@ -15,7 +15,6 @@ import (
 	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -179,7 +178,7 @@ func IssueSessionToken(username string, ttlSeconds uint32) (string, time.Time, e
 	exp := now.Add(time.Duration(ttlSeconds) * time.Second)
 	payloadBytes, err := bson.Marshal(sessionTokenPayload{
 		Username: username,
-		Gen:      atomic.LoadUint64(&globalAuthGeneration),
+		Gen:      currentAuthGeneration(),
 		Exp:      exp.Unix(),
 		Iat:      now.Unix(),
 	})
@@ -196,56 +195,63 @@ func IssueSessionToken(username string, ttlSeconds uint32) (string, time.Time, e
 
 // VerifySessionToken validates a signed HMAC-SHA256 token, auth generation, expiry, and RBAC/root constraints.
 func VerifySessionToken(cm *store.CollectionManager, token string, isLocal bool) (*UserInfo, error) {
+	info, _, err := VerifySessionTokenWithExpiry(cm, token, isLocal)
+	return info, err
+}
+
+// VerifySessionTokenWithExpiry validates a signed HMAC-SHA256 token and returns both the UserInfo and token expiration timestamp.
+func VerifySessionTokenWithExpiry(cm *store.CollectionManager, token string, isLocal bool) (*UserInfo, time.Time, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != "v2" {
-		return nil, errors.New("invalid token format")
+		return nil, time.Time{}, errors.New("invalid token format")
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return nil, errors.New("invalid token payload encoding")
+		return nil, time.Time{}, errors.New("invalid token payload encoding")
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return nil, errors.New("invalid token signature encoding")
+		return nil, time.Time{}, errors.New("invalid token signature encoding")
 	}
 	mac := hmac.New(sha256.New, getTokenSecret())
 	mac.Write(payloadBytes)
 	expectedSig := mac.Sum(nil)
 	if !hmac.Equal(sigBytes, expectedSig) {
-		return nil, errors.New("invalid token signature")
+		return nil, time.Time{}, errors.New("invalid token signature")
 	}
 
 	var payload sessionTokenPayload
 	if err := bson.Unmarshal(payloadBytes, &payload); err != nil {
-		return nil, errors.New("malformed token payload")
+		return nil, time.Time{}, errors.New("malformed token payload")
 	}
-	if time.Now().UTC().Unix() > payload.Exp {
-		return nil, errors.New("token expired")
+	expTime := time.Unix(payload.Exp, 0).UTC()
+	if time.Now().UTC().After(expTime) {
+		return nil, time.Time{}, errors.New("token expired")
 	}
-	currGen := atomic.LoadUint64(&globalAuthGeneration)
+	currGen := currentAuthGeneration()
 	if payload.Gen != currGen {
-		return nil, errors.New("token revoked by auth generation change")
+		return nil, time.Time{}, errors.New("token revoked by auth generation change")
 	}
 
 	sysCol := cm.GetCollection(globalconst.SystemCollectionName)
 	if sysCol == nil {
-		return nil, errors.New("system catalog unavailable")
+		return nil, time.Time{}, errors.New("system catalog unavailable")
 	}
 	userDataBytes, found := sysCol.Get(globalconst.UserPrefix + payload.Username)
 	if !found {
-		return nil, errors.New("user no longer exists")
+		return nil, time.Time{}, errors.New("user no longer exists")
 	}
 	var info UserInfo
 	if err := bson.Unmarshal(userDataBytes, &info); err != nil {
-		return nil, errors.New("corrupted user record")
+		return nil, time.Time{}, errors.New("corrupted user record")
 	}
 	if info.IsRoot && (!isLocal || disableRemoteRoot.Load()) {
-		return nil, errors.New("root token restricted or disabled over TCP")
+		return nil, time.Time{}, errors.New("root token restricted or disabled over TCP")
 	}
 	if info.Username == "" {
 		info.Username = payload.Username
 	}
-	return &info, nil
+	return &info, expTime, nil
 }
 
 // VerifyPasswordCredentials validates username/password with (IP, username) rate limiting, LRU bcrypt cache, and anti-timing fallback.
@@ -274,7 +280,7 @@ func VerifyPasswordCredentials(cm *store.CollectionManager, username, password s
 		}
 	}
 
-	currGen := atomic.LoadUint64(&globalAuthGeneration)
+	currGen := currentAuthGeneration()
 	rootRemoteBlocked := userValid && storedUserInfo.IsRoot && (!isLocal || disableRemoteRoot.Load())
 
 	// Fast path: generation-bound HMAC-keyed LRU cache (skips ~60ms bcrypt for valid repeated Edge/serverless logins!)
@@ -663,6 +669,16 @@ func (h *ConnectionHandler) handleBeginEx(r io.Reader, conn net.Conn) {
 			return
 		}
 	}
+	if wireOpts.TimeoutMs < 0 {
+		h.writeResponse(conn, protocol.StatusBadRequest, "BAD REQUEST: timeout_ms cannot be negative", nil)
+		return
+	}
+	if wireOpts.MaxWriteBytes < 0 || wireOpts.MaxWriteBytes > int64(store.DefaultMaxTxWriteSetBytes) {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeResourceExhausted,
+			fmt.Sprintf("BAD REQUEST: max_write_bytes (%d) must be between 0 and %d", wireOpts.MaxWriteBytes, store.DefaultMaxTxWriteSetBytes),
+			false, map[string]any{"max_allowed_bytes": store.DefaultMaxTxWriteSetBytes})
+		return
+	}
 	txOpts := store.TxOptions{
 		ReadOnly:        wireOpts.ReadOnly,
 		TimeoutMs:       wireOpts.TimeoutMs,
@@ -688,13 +704,18 @@ func (h *ConnectionHandler) handleAuthToken(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid AUTH_TOKEN command format", nil)
 		return
 	}
+	// Roll back any active transaction before re-authentication to prevent cross-identity TX inheritance (P1-05).
+	if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+		_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+		h.CurrentTransactionID = ""
+	}
 	now := time.Now()
 	if isAuthRateLimited(clientHost, "_token_", now) {
 		h.writeStructuredError(conn, protocol.StatusUnauthorized, protocol.ErrCodeAuthInvalid,
 			"Authentication failed: Too many failed attempts.", false, nil)
 		return
 	}
-	info, vErr := VerifySessionToken(h.CollectionManager, token, h.IsLocalhostConn)
+	info, expTime, vErr := VerifySessionTokenWithExpiry(h.CollectionManager, token, h.IsLocalhostConn)
 	if vErr != nil {
 		recordAuthFailure(clientHost, "_token_", now)
 		obs.Global.AuthFailures.Add(1)
@@ -708,8 +729,9 @@ func (h *ConnectionHandler) handleAuthToken(r io.Reader, conn net.Conn) {
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = info.Username
 	h.IsRoot = info.IsRoot
+	h.TokenExpiresAt = expTime
 	h.Permissions = copyPermissionsMap(h.Permissions, info.Permissions)
-	h.AuthGeneration = atomic.LoadUint64(&globalAuthGeneration)
+	h.AuthGeneration = currentAuthGeneration()
 	obs.Global.AuthTokenSuccesses.Add(1)
 	slog.Info("User authenticated via Fast-Auth token", "username", info.Username, "remote_addr", remoteAddr)
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Authenticated as '%s' via token.", info.Username), nil)

@@ -38,6 +38,12 @@ func ValidateCollectionSchema(schema *CollectionSchema) error {
 		if !validTypes[t] {
 			return fmt.Errorf("unsupported schema type %q for property '%s'", spec.Type, prop)
 		}
+		if spec.Min != nil && (math.IsNaN(*spec.Min) || math.IsInf(*spec.Min, 0)) {
+			return fmt.Errorf("invalid schema min for property '%s': must be finite", prop)
+		}
+		if spec.Max != nil && (math.IsNaN(*spec.Max) || math.IsInf(*spec.Max, 0)) {
+			return fmt.Errorf("invalid schema max for property '%s': must be finite", prop)
+		}
 		if spec.Min != nil && spec.Max != nil && *spec.Min > *spec.Max {
 			return fmt.Errorf("invalid schema min/max for property '%s': min > max", prop)
 		}
@@ -62,8 +68,69 @@ func ValidateDocumentSchema(colName string, rawBSON []byte, schema *CollectionSc
 	return err
 }
 
+// ValidateNoDuplicateBSONKeysForSchema checks rawBSON for duplicate keys before bson.M unmarshaling
+// could mask them, enforcing strict vs warn schema mode semantics.
+func ValidateNoDuplicateBSONKeysForSchema(colName string, rawBSON []byte, schema *CollectionSchema) error {
+	if schema == nil {
+		return nil
+	}
+	err := checkNoDuplicateBSONKeys(bson.Raw(rawBSON), "")
+	if err == nil {
+		return nil
+	}
+	if strings.EqualFold(schema.Mode, "warn") {
+		slog.Warn("Document contained duplicate BSON keys (warn mode)", "collection", colName, "violation", err.Error())
+		return nil
+	}
+	return err
+}
+
+func checkNoDuplicateBSONKeys(raw bson.Raw, prefix string) error {
+	elements, err := raw.Elements()
+	if err != nil {
+		return &SchemaViolationError{Field: prefix, Rule: "bson", Reason: "malformed BSON document"}
+	}
+	seen := make(map[string]struct{}, len(elements))
+	for _, el := range elements {
+		k := el.Key()
+		fullKey := k
+		if prefix != "" {
+			fullKey = prefix + "." + k
+		}
+		if _, dup := seen[k]; dup {
+			return &SchemaViolationError{
+				Field:  fullKey,
+				Rule:   "bson_duplicate_key",
+				Reason: "duplicate BSON key is not allowed",
+			}
+		}
+		seen[k] = struct{}{}
+		v := el.Value()
+		if v.Type == bsontype.EmbeddedDocument {
+			if err := checkNoDuplicateBSONKeys(v.Document(), fullKey); err != nil {
+				return err
+			}
+		} else if v.Type == bsontype.Array {
+			if arrVals, aErr := v.Array().Values(); aErr == nil {
+				for idx, elem := range arrVals {
+					if elem.Type == bsontype.EmbeddedDocument {
+						elemPrefix := fmt.Sprintf("%s[%d]", fullKey, idx)
+						if err := checkNoDuplicateBSONKeys(elem.Document(), elemPrefix); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func checkDocumentAgainstSchema(rawBSON []byte, schema *CollectionSchema) error {
 	raw := bson.Raw(rawBSON)
+	if err := checkNoDuplicateBSONKeys(raw, ""); err != nil {
+		return err
+	}
 	elements, err := raw.Elements()
 	if err != nil {
 		return &SchemaViolationError{Field: "", Rule: "bson", Reason: "malformed BSON document"}
@@ -118,9 +185,33 @@ func checkDocumentAgainstSchema(rawBSON []byte, schema *CollectionSchema) error 
 					Reason: fmt.Sprintf("expected type '%s', got BSON type '%s'", expectedType, rv.Type.String()),
 				}
 			}
+			if (expectedType == "number" || expectedType == "float") && rv.Type == bsontype.Double {
+				f := rv.Double()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return &SchemaViolationError{
+						Field:  prop,
+						Rule:   "type",
+						Reason: "non-finite float (NaN/Infinity) is not allowed",
+					}
+				}
+			}
 		}
 
 		if rule.Min != nil || rule.Max != nil {
+			if rv.Type == bsontype.Double {
+				f := rv.Double()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					ruleName := "min"
+					if rule.Min == nil {
+						ruleName = "max"
+					}
+					return &SchemaViolationError{
+						Field:  prop,
+						Rule:   ruleName,
+						Reason: "non-finite float (NaN/Infinity) fails numeric range constraint",
+					}
+				}
+			}
 			numVal, isNum := rawNumericValue(rv)
 			if isNum {
 				if rule.Min != nil && numVal < *rule.Min {

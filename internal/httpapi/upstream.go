@@ -122,6 +122,25 @@ type UpstreamResponse struct {
 	Structured *protocol.StructuredError
 }
 
+// UpstreamProtocolError preserves structured v2/v2.1 upstream rejections (e.g. ERR_TENANT_SUSPENDED,
+// ERR_RATE_LIMITED, ERR_FENCED_PRIMARY) encountered during connection auth or token issuance.
+type UpstreamProtocolError struct {
+	Response UpstreamResponse
+}
+
+func (e *UpstreamProtocolError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Response.Structured != nil && e.Response.Structured.Message != "" {
+		return e.Response.Structured.Message
+	}
+	if e.Response.Message != "" {
+		return e.Response.Message
+	}
+	return fmt.Sprintf("upstream protocol error (%v)", e.Response.Status)
+}
+
 type upstreamConn struct {
 	conn     net.Conn
 	authKey  string
@@ -308,6 +327,9 @@ func (p *UpstreamPool) dialRawAndHello(ctx context.Context) (net.Conn, *protocol
 	}
 	if resp.Status != protocol.StatusOk {
 		_ = tlsConn.Close()
+		if resp.Structured != nil && resp.Structured.Code != "" {
+			return nil, nil, &UpstreamProtocolError{Response: resp}
+		}
 		return nil, nil, fmt.Errorf("%w: HELLO rejected (%v): %s", ErrUpstreamUnavailable, resp.Status, resp.Message)
 	}
 	var sh protocol.ServerHello
@@ -348,6 +370,9 @@ func (p *UpstreamPool) dialAndAuth(ctx context.Context, cred AuthCreds) (*upstre
 	}
 	if resp.Status != protocol.StatusOk {
 		_ = conn.Close()
+		if resp.Structured != nil && resp.Structured.Code != "" && resp.Structured.Code != protocol.ErrCodeAuthInvalid {
+			return nil, &UpstreamProtocolError{Response: resp}
+		}
 		msg := resp.Message
 		if msg == "" {
 			msg = "authentication rejected by upstream server"
@@ -622,9 +647,12 @@ func serverWillCloseConn(resp UpstreamResponse) bool {
 	if resp.Status == protocol.StatusBadCommand {
 		return true
 	}
+	if resp.Structured != nil && resp.Structured.Code == protocol.ErrCodeTenantSuspended {
+		return true
+	}
 	if resp.Status == protocol.StatusUnauthorized {
 		low := strings.ToLower(resp.Message)
-		if strings.Contains(low, "session invalidated") || strings.Contains(low, "must authenticate") {
+		if strings.Contains(low, "session invalidated") || strings.Contains(low, "must authenticate") || strings.Contains(low, "please authenticate") {
 			return true
 		}
 	}
@@ -674,10 +702,13 @@ func (p *UpstreamPool) IssueToken(ctx context.Context, username, password string
 		return "", "", time.Time{}, err
 	}
 	if resp.Status != protocol.StatusOk {
+		if resp.Structured != nil && resp.Structured.Code != "" && resp.Structured.Code != protocol.ErrCodeAuthInvalid {
+			return "", "", time.Time{}, &UpstreamProtocolError{Response: resp}
+		}
 		if resp.Status == protocol.StatusUnauthorized {
 			return "", "", time.Time{}, fmt.Errorf("%w: %s", ErrUpstreamAuthFailed, resp.Message)
 		}
-		return "", "", time.Time{}, fmt.Errorf("token issue failed (%v): %s", resp.Status, resp.Message)
+		return "", "", time.Time{}, &UpstreamProtocolError{Response: resp}
 	}
 	var out struct {
 		Token     string    `bson:"token"`

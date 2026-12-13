@@ -178,6 +178,18 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		fmt.Fprintf(w, "# TYPE lunadb_schema_violations_total counter\n")
 		fmt.Fprintf(w, "lunadb_schema_violations_total %d\n", Global.SchemaViolations.Load())
 
+		fmt.Fprintf(w, "# HELP lunadb_replica_writes_blocked_total Total write attempts rejected on read-only replicas.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_replica_writes_blocked_total counter\n")
+		fmt.Fprintf(w, "lunadb_replica_writes_blocked_total %d\n", Global.ReplicaWritesBlocked.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_auth_successes_total Total successful password authentications.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_auth_successes_total counter\n")
+		fmt.Fprintf(w, "lunadb_auth_successes_total %d\n", Global.AuthSuccesses.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_auth_failures_total Total failed authentication attempts.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_auth_failures_total counter\n")
+		fmt.Fprintf(w, "lunadb_auth_failures_total %d\n", Global.AuthFailures.Load())
+
 		fmt.Fprintf(w, "# HELP lunadb_auth_cache_hits_total Total bcrypt LRU verification cache hits.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_auth_cache_hits_total counter\n")
 		fmt.Fprintf(w, "lunadb_auth_cache_hits_total %d\n", Global.AuthCacheHits.Load())
@@ -185,6 +197,42 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		fmt.Fprintf(w, "# HELP lunadb_auth_token_successes_total Total Fast-Auth HMAC token authentications.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_auth_token_successes_total counter\n")
 		fmt.Fprintf(w, "lunadb_auth_token_successes_total %d\n", Global.AuthTokenSuccesses.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_queries_total Total collection queries executed.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_queries_total counter\n")
+		fmt.Fprintf(w, "lunadb_queries_total %d\n", Global.QueryCount.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_query_latency_nanoseconds_total Cumulative query execution time in nanoseconds.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_query_latency_nanoseconds_total counter\n")
+		fmt.Fprintf(w, "lunadb_query_latency_nanoseconds_total %d\n", Global.QueryLatencySumNs.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_repl_records_sent_total Total WAL replication records streamed to replicas.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_repl_records_sent_total counter\n")
+		fmt.Fprintf(w, "lunadb_repl_records_sent_total %d\n", Global.ReplRecordsSent.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_repl_records_applied_total Total WAL replication records applied on replica.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_repl_records_applied_total counter\n")
+		fmt.Fprintf(w, "lunadb_repl_records_applied_total %d\n", Global.ReplRecordsApplied.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_logical_bytes_written_total Cumulative logical batch bytes committed to storage.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_logical_bytes_written_total counter\n")
+		fmt.Fprintf(w, "lunadb_logical_bytes_written_total %d\n", Global.LogicalBytesWritten.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_quota_rejections_total Total operations rejected due to quota enforcement.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_quota_rejections_total counter\n")
+		fmt.Fprintf(w, "lunadb_quota_rejections_total %d\n", Global.QuotaRejections.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_rate_limit_rejections_total Total operations rejected by MaxOpsPerSec token bucket.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_rate_limit_rejections_total counter\n")
+		fmt.Fprintf(w, "lunadb_rate_limit_rejections_total %d\n", Global.RateLimitRejections.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_suspended_rejections_total Total operations rejected while instance is suspended.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_suspended_rejections_total counter\n")
+		fmt.Fprintf(w, "lunadb_suspended_rejections_total %d\n", Global.SuspendedRejections.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_fenced_rejections_total Total writes rejected due to expired or fenced primary lease.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_fenced_rejections_total counter\n")
+		fmt.Fprintf(w, "lunadb_fenced_rejections_total %d\n", Global.FencedRejections.Load())
 
 		fmt.Fprintf(w, "# HELP lunadb_storage_last_lsn Latest committed replication LSN.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_storage_last_lsn gauge\n")

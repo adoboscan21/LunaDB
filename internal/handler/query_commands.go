@@ -412,7 +412,7 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 			return
 		}
-		if errors.Is(err, store.ErrTimeout) || errors.Is(err, store.ErrResourceExhausted) {
+		if errors.Is(err, store.ErrTimeout) || errors.Is(err, store.ErrResourceExhausted) || errors.Is(err, store.ErrQuotaExceeded) || errors.Is(err, store.ErrDiskFull) {
 			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", err), err)
 			return
 		}
@@ -784,17 +784,22 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 					}
 					matchCount := 0
 					stoppedEarly := false
+					var memErr error
 
-					streamFn := func(cb func(string) bool) bool {
+					streamFn := func(cb func(string) bool) (bool, error) {
 						if orderBounds.hasBounds {
-							return colStore.StreamByIndexRange(orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
+							return colStore.StreamByIndexRangeContext(budget.ctx, orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
 						}
-						return colStore.StreamByIndex(orderField, isDesc, cb)
+						return colStore.StreamByIndexContext(budget.ctx, orderField, isDesc, cb)
 					}
 
-					if streamOk := streamFn(func(key string) bool {
+					streamOk, sErr := streamFn(func(key string) bool {
 						if _, seen := seenKeys[key]; seen {
 							return true
+						}
+						if err := budget.AddMem(int64(len(key) + 32)); err != nil {
+							memErr = err
+							return false
 						}
 						seenKeys[key] = struct{}{}
 						matchCount++
@@ -806,12 +811,25 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 							}
 						}
 						return true
-					}); streamOk {
+					})
+					if memErr != nil {
+						return nil, "", memErr
+					}
+					if sErr != nil {
+						if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
+							return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, sErr)
+						}
+						return nil, "", sErr
+					}
+					if streamOk {
 						if len(targetKeys) > 0 {
 							fetchedDocs := colStore.GetMany(targetKeys)
 							paginatedRaw = make([]bson.Raw, 0, len(targetKeys))
 							for _, k := range targetKeys {
 								if vBytes, found := fetchedDocs[k]; found {
+									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+										return nil, "", err
+									}
 									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
 								}
 							}
@@ -825,9 +843,13 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 							paginatedRaw = make([]bson.Raw, 0, safePreallocCap(limit))
 							seenFallback := make(map[string]struct{}, safePreallocCap(offset+limit))
 							liveCount := 0
-							streamFn(func(key string) bool {
+							_, fbErr := streamFn(func(key string) bool {
 								if _, seen := seenFallback[key]; seen {
 									return true
+								}
+								if err := budget.AddMem(int64(len(key) + 32)); err != nil {
+									memErr = err
+									return false
 								}
 								seenFallback[key] = struct{}{}
 								vBytes, found := colStore.Get(key)
@@ -836,6 +858,10 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 								}
 								liveCount++
 								if liveCount > offset {
+									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+										memErr = err
+										return false
+									}
 									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
 									if len(paginatedRaw) >= limit {
 										return false
@@ -843,6 +869,15 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 								}
 								return true
 							})
+							if memErr != nil {
+								return nil, "", memErr
+							}
+							if fbErr != nil {
+								if errors.Is(fbErr, context.DeadlineExceeded) || errors.Is(fbErr, context.Canceled) {
+									return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, fbErr)
+								}
+								return nil, "", fbErr
+							}
 						}
 						usedFastPath = true
 					}
@@ -852,7 +887,12 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 				// Sondeo de 1 sola pasada para filtros simples indexados (=, IS_NULL, LIKE prefijo):
 				// si caben en <= 5000 llaves, evitamos el doble escaneo IndexCount + Lookup.
 				useOrderScan := false
-				if keys, rem, handled, truncated := h.trySinglePassCappedLookup(colStore, query.Filter, 5000); handled {
+				if keys, rem, handled, truncated, lErr := h.trySinglePassCappedLookupContext(budget.ctx, colStore, query.Filter, 5000); lErr != nil {
+					if errors.Is(lErr, context.DeadlineExceeded) || errors.Is(lErr, context.Canceled) {
+						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, lErr)
+					}
+					return nil, "", lErr
+				} else if handled {
 					if truncated {
 						useOrderScan = true
 					} else {
@@ -885,6 +925,7 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 						const fetchChunkSize = 128
 						pendingKeys := make([]string, 0, fetchChunkSize)
 						done := false
+						var memErr error
 
 						flushPending := func() bool {
 							if len(pendingKeys) == 0 {
@@ -902,6 +943,12 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 								}
 								matchCount++
 								if matchCount > offset {
+									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+										memErr = err
+										done = true
+										pendingKeys = pendingKeys[:0]
+										return false
+									}
 									paginatedRaw = append(paginatedRaw, rawDoc)
 									if limit != -1 && len(paginatedRaw) >= limit {
 										done = true
@@ -914,16 +961,20 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 							return true
 						}
 
-						streamFn := func(cb func(string) bool) bool {
+						streamFn := func(cb func(string) bool) (bool, error) {
 							if orderBounds.hasBounds {
-								return colStore.StreamByIndexRange(orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
+								return colStore.StreamByIndexRangeContext(budget.ctx, orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
 							}
-							return colStore.StreamByIndex(orderField, isDesc, cb)
+							return colStore.StreamByIndexContext(budget.ctx, orderField, isDesc, cb)
 						}
 
-						if streamOk := streamFn(func(key string) bool {
+						streamOk, sErr := streamFn(func(key string) bool {
 							if _, seen := seenKeys[key]; seen {
 								return true
+							}
+							if err := budget.AddMem(int64(len(key) + 32)); err != nil {
+								memErr = err
+								return false
 							}
 							seenKeys[key] = struct{}{}
 							pendingKeys = append(pendingKeys, key)
@@ -931,9 +982,22 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 								return flushPending()
 							}
 							return true
-						}); streamOk {
+						})
+						if memErr != nil {
+							return nil, "", memErr
+						}
+						if sErr != nil {
+							if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
+								return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, sErr)
+							}
+							return nil, "", sErr
+						}
+						if streamOk {
 							if !done {
 								flushPending()
+								if memErr != nil {
+									return nil, "", memErr
+								}
 							}
 							usedFastPath = true
 						}
@@ -961,13 +1025,23 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 				usedIndex = false
 				remainingFilter = query.Filter
 			} else {
-				candidateKeys, usedIndex, remainingFilter = h.findCandidateKeysFromFilter(colStore, query.Filter, cardCache)
+				var candErr error
+				candidateKeys, usedIndex, remainingFilter, candErr = h.findCandidateKeysFromFilterContext(budget.ctx, colStore, query.Filter, cardCache)
+				if candErr != nil {
+					if errors.Is(candErr, context.DeadlineExceeded) || errors.Is(candErr, context.Canceled) {
+						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, candErr)
+					}
+					return nil, "", candErr
+				}
 			}
 		}
 
 		compiledEvaluator := h.compileFilter(remainingFilter)
 
 		if usedIndex {
+			if err := budget.AddMem(int64(len(candidateKeys)) * 40); err != nil {
+				return nil, "", err
+			}
 			uniqueKeys := make(map[string]struct{}, len(candidateKeys))
 			dedupedKeys := make([]string, 0, len(candidateKeys))
 			for _, k := range candidateKeys {
@@ -982,6 +1056,62 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 
 			if numKeys == 0 {
 				finalRawResults = []bson.Raw{}
+			} else if query.Count && len(query.Aggregations) == 0 && len(query.GroupBy) == 0 {
+				// Streaming O(1) RAM indexed COUNT(*) without materializing finalRawResults!
+				const batchChunk = 512
+				matchedCount := 0
+				for start := 0; start < numKeys; start += batchChunk {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, "", err
+					}
+					end := min(start+batchChunk, numKeys)
+					chunk := candidateKeys[start:end]
+					if !needFilter {
+						fetched := colStore.GetMany(chunk)
+						matchedCount += len(fetched)
+						continue
+					}
+					fetched := colStore.GetMany(chunk)
+					for _, k := range chunk {
+						if vBytes, found := fetched[k]; found && compiledEvaluator(bson.Raw(vBytes)) {
+							matchedCount++
+						}
+					}
+				}
+				return bson.M{globalconst.AggCount: matchedCount}, "", nil
+			} else if !isAggregationOrCount && len(query.OrderBy) > 0 && !canShortCircuit {
+				// Stream indexed matches directly into externalSorter so allow_disk_use spills early within max_query_memory_mb!
+				sorter, sErr := newExternalSorter(budget, query.OrderBy)
+				if sErr != nil {
+					return nil, "", sErr
+				}
+				defer sorter.Cleanup()
+
+				const batchChunk = 512
+				for start := 0; start < numKeys; start += batchChunk {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, "", err
+					}
+					end := min(start+batchChunk, numKeys)
+					chunk := candidateKeys[start:end]
+					fetched := colStore.GetMany(chunk)
+					for _, k := range chunk {
+						if vBytes, found := fetched[k]; found {
+							rawDoc := bson.Raw(vBytes)
+							if !needFilter || compiledEvaluator(rawDoc) {
+								if err := sorter.Add(rawDoc); err != nil {
+									return nil, "", err
+								}
+							}
+						}
+					}
+				}
+				sortedPage, finErr := sorter.Finalize(query.Offset, query.Limit)
+				if finErr != nil {
+					return nil, "", finErr
+				}
+				paginatedRaw = sortedPage
+				usedFastPath = true
 			} else if !canShortCircuit {
 				const batchChunk = 512
 				initCap := safePreallocCap(numKeys)
@@ -998,10 +1128,8 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 						if vBytes, found := fetched[k]; found {
 							rawDoc := bson.Raw(vBytes)
 							if !needFilter || compiledEvaluator(rawDoc) {
-								if !query.AllowDiskUse && !query.Count {
-									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
-										return nil, "", err
-									}
+								if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+									return nil, "", err
 								}
 								finalRawResults = append(finalRawResults, rawDoc)
 							}
@@ -1024,6 +1152,9 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 						if vBytes, found := fetched[k]; found {
 							rawDoc := bson.Raw(vBytes)
 							if !needFilter || compiledEvaluator(rawDoc) {
+								if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
+									return nil, "", err
+								}
 								finalRawResults = append(finalRawResults, rawDoc)
 								if len(finalRawResults) >= limitTarget {
 									break
@@ -1395,6 +1526,9 @@ func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson
 			fetchedBytes := foreignColStore.GetMany(neededForeignIDs)
 			for tok, fID := range tokenToID {
 				if rawBytes, exists := fetchedBytes[fID]; exists {
+					if err := budget.AddMem(int64(len(rawBytes)*2 + 128)); err != nil {
+						return err
+					}
 					var fDoc bson.M
 					if err := bson.Unmarshal(rawBytes, &fDoc); err == nil && fDoc != nil {
 						tokenToDocs[tok] = []bson.M{fDoc}
@@ -1406,7 +1540,17 @@ func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson
 			tokenToForeignIDs := make(map[string][]string, len(tokenToSampleVal))
 
 			for tok, sampleVal := range tokenToSampleVal {
-				if fKeys, used := foreignColStore.Lookup(lookupSpec.ForeignField, sampleVal); used && len(fKeys) > 0 {
+				fKeys, used, lErr := foreignColStore.LookupContext(budget.ctx, lookupSpec.ForeignField, sampleVal)
+				if lErr != nil {
+					if errors.Is(lErr, context.DeadlineExceeded) || errors.Is(lErr, context.Canceled) {
+						return fmt.Errorf("%w: %v", store.ErrTimeout, lErr)
+					}
+					return lErr
+				}
+				if used && len(fKeys) > 0 {
+					if err := budget.AddMem(int64(len(fKeys)) * 32); err != nil {
+						return err
+					}
 					sort.Strings(fKeys)
 					dedup := make([]string, 0, len(fKeys))
 					for idx, fk := range fKeys {
@@ -1426,6 +1570,9 @@ func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson
 			fetchedBytes := foreignColStore.GetMany(neededIDs)
 			decodedForeign := make(map[string]bson.M, len(fetchedBytes))
 			for id, rawBytes := range fetchedBytes {
+				if err := budget.AddMem(int64(len(rawBytes)*2 + 128)); err != nil {
+					return err
+				}
 				var fDoc bson.M
 				if err := bson.Unmarshal(rawBytes, &fDoc); err == nil && fDoc != nil {
 					decodedForeign[id] = fDoc
@@ -1443,6 +1590,7 @@ func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson
 			}
 		} else {
 			// Hash Join seguro en memoria cuando el campo foráneo no tiene índice secundario.
+			var joinMemErr error
 			scanErr := foreignColStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
 				fVal, ok := getRawValue(bson.Raw(vBytes), lookupSpec.ForeignField)
 				if !ok || fVal == nil {
@@ -1455,12 +1603,19 @@ func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson
 				if _, needed := tokenToSampleVal[tok]; !needed {
 					return true
 				}
+				if err := budget.AddMem(int64(len(vBytes)*2 + 128)); err != nil {
+					joinMemErr = err
+					return false
+				}
 				var fDoc bson.M
 				if err := bson.Unmarshal(vBytes, &fDoc); err == nil && fDoc != nil {
 					tokenToDocs[tok] = append(tokenToDocs[tok], fDoc)
 				}
 				return true
 			})
+			if joinMemErr != nil {
+				return joinMemErr
+			}
 			if scanErr != nil {
 				if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
 					return fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
@@ -1846,20 +2001,30 @@ func (h *ConnectionHandler) trySinglePassCappedLookup(
 	filter map[string]any,
 	maxKeys int,
 ) (keys []string, remainingFilter map[string]any, handled bool, truncated bool) {
+	keys, remainingFilter, handled, truncated, _ = h.trySinglePassCappedLookupContext(context.Background(), colStore, filter, maxKeys)
+	return keys, remainingFilter, handled, truncated
+}
+
+func (h *ConnectionHandler) trySinglePassCappedLookupContext(
+	ctx context.Context,
+	colStore store.DataStore,
+	filter map[string]any,
+	maxKeys int,
+) (keys []string, remainingFilter map[string]any, handled bool, truncated bool, err error) {
 	if len(filter) == 0 {
-		return nil, nil, false, false
+		return nil, nil, false, false, nil
 	}
 	if _, hasAnd := filter[globalconst.OpAnd]; hasAnd {
-		return nil, nil, false, false
+		return nil, nil, false, false, nil
 	}
 	if _, hasOr := filter[globalconst.OpOr]; hasOr {
-		return nil, nil, false, false
+		return nil, nil, false, false, nil
 	}
 	_, hasNot := filter[globalconst.OpNot]
 	field, fieldOk := filter["field"].(string)
 	op, opOk := filter["op"].(string)
 	if !fieldOk || !opOk || !colStore.HasIndex(field) {
-		return nil, nil, false, false
+		return nil, nil, false, false, nil
 	}
 	value := filter["value"]
 
@@ -1871,51 +2036,60 @@ func (h *ConnectionHandler) trySinglePassCappedLookup(
 		} else {
 			lookupVal = value
 		}
-		foundKeys, used, trunc := colStore.LookupCapped(field, lookupVal, maxKeys+1)
+		foundKeys, used, trunc, lErr := colStore.LookupCappedContext(ctx, field, lookupVal, maxKeys+1)
+		if lErr != nil {
+			return nil, nil, false, false, lErr
+		}
 		if !used {
-			return nil, nil, false, false
+			return nil, nil, false, false, nil
 		}
 		if trunc {
-			return nil, nil, true, true
+			return nil, nil, true, true, nil
 		}
 		if hasNot {
-			return foundKeys, filter, true, false
+			return foundKeys, filter, true, false, nil
 		}
-		return foundKeys, nil, true, false
+		return foundKeys, nil, true, false, nil
 
 	case globalconst.OpIsNull:
-		foundKeys, used, trunc := colStore.LookupCapped(field, store.IndexNull(), maxKeys+1)
+		foundKeys, used, trunc, lErr := colStore.LookupCappedContext(ctx, field, store.IndexNull(), maxKeys+1)
+		if lErr != nil {
+			return nil, nil, false, false, lErr
+		}
 		if !used {
-			return nil, nil, false, false
+			return nil, nil, false, false, nil
 		}
 		if trunc {
-			return nil, nil, true, true
+			return nil, nil, true, true, nil
 		}
 		if hasNot {
-			return foundKeys, filter, true, false
+			return foundKeys, filter, true, false, nil
 		}
-		return foundKeys, nil, true, false
+		return foundKeys, nil, true, false, nil
 
 	case globalconst.OpLike:
 		strVal, isStr := value.(string)
 		if !isStr {
-			return nil, nil, false, false
+			return nil, nil, false, false, nil
 		}
 		prefix, _, ok := extractLikePrefix(strVal)
 		if !ok {
-			return nil, nil, false, false
+			return nil, nil, false, false, nil
 		}
-		foundKeys, used, trunc := colStore.LookupPrefixCICapped(field, prefix, maxKeys+1)
+		foundKeys, used, trunc, lErr := colStore.LookupPrefixCICappedContext(ctx, field, prefix, maxKeys+1)
+		if lErr != nil {
+			return nil, nil, false, false, lErr
+		}
 		if !used {
-			return nil, nil, false, false
+			return nil, nil, false, false, nil
 		}
 		if trunc {
-			return nil, nil, true, true
+			return nil, nil, true, true, nil
 		}
-		return foundKeys, filter, true, false
+		return foundKeys, filter, true, false, nil
 	}
 
-	return nil, nil, false, false
+	return nil, nil, false, false, nil
 }
 
 func (h *ConnectionHandler) findCandidateKeysFromFilter(
@@ -1923,8 +2097,23 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 	filter map[string]any,
 	cardCache map[uintptr]int,
 ) (keys []string, usedIndex bool, remainingFilter map[string]any) {
+	keys, usedIndex, remainingFilter, _ = h.findCandidateKeysFromFilterContext(context.Background(), colStore, filter, cardCache)
+	return keys, usedIndex, remainingFilter
+}
+
+func (h *ConnectionHandler) findCandidateKeysFromFilterContext(
+	ctx context.Context,
+	colStore store.DataStore,
+	filter map[string]any,
+	cardCache map[uintptr]int,
+) (keys []string, usedIndex bool, remainingFilter map[string]any, err error) {
+	if ctx != nil {
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, false, filter, cErr
+		}
+	}
 	if len(filter) == 0 {
-		return nil, false, filter
+		return nil, false, filter, nil
 	}
 
 	hasExtraTopKeys := func(allowedKey string) bool {
@@ -1950,7 +2139,10 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 					break
 				}
 				orConditions[i] = condMap
-				subKeys, subIndexUsed, subRemainingFilter := h.findCandidateKeysFromFilter(colStore, condMap, cardCache)
+				subKeys, subIndexUsed, subRemainingFilter, subErr := h.findCandidateKeysFromFilterContext(ctx, colStore, condMap, cardCache)
+				if subErr != nil {
+					return nil, false, filter, subErr
+				}
 				if !subIndexUsed {
 					allConditionsAreIndexable = false
 					break
@@ -1969,9 +2161,9 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 					finalKeys = append(finalKeys, k)
 				}
 				if hasAnyRemainingFilter {
-					return finalKeys, true, filter
+					return finalKeys, true, filter, nil
 				}
-				return finalKeys, true, nil
+				return finalKeys, true, nil, nil
 			}
 		}
 	}
@@ -1998,11 +2190,14 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 
 			if bestIdx != -1 && minCost != maxInt {
 				bestCond, _ := asMap(andConditions[bestIdx])
-				subKeys, subIndexUsed, subRemainingFilter := h.findCandidateKeysFromFilter(colStore, bestCond, cardCache)
+				subKeys, subIndexUsed, subRemainingFilter, subErr := h.findCandidateKeysFromFilterContext(ctx, colStore, bestCond, cardCache)
+				if subErr != nil {
+					return nil, false, filter, subErr
+				}
 
 				if subIndexUsed {
 					if hasExtraTopKeys(globalconst.OpAnd) {
-						return subKeys, true, filter
+						return subKeys, true, filter, nil
 					}
 					nonIndexedConditions := make(bson.A, 0, len(andConditions))
 					if len(subRemainingFilter) > 0 {
@@ -2014,12 +2209,12 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 						}
 					}
 					if len(nonIndexedConditions) == 0 {
-						return subKeys, true, nil
+						return subKeys, true, nil, nil
 					}
-					return subKeys, true, map[string]any{globalconst.OpAnd: nonIndexedConditions}
+					return subKeys, true, map[string]any{globalconst.OpAnd: nonIndexedConditions}, nil
 				}
 			}
-			return nil, false, filter
+			return nil, false, filter, nil
 		}
 	}
 
@@ -2033,18 +2228,19 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 	if fieldOk && opOk && colStore.HasIndex(field) {
 		var foundKeys []string
 		var used bool
+		var lErr error
 		keepFilterForPostCheck := hasNotSibling
 
 		switch op {
 		case globalconst.OpEqual:
 			if value == nil {
-				foundKeys, used = colStore.Lookup(field, store.IndexNull())
+				foundKeys, used, lErr = colStore.LookupContext(ctx, field, store.IndexNull())
 			} else {
-				foundKeys, used = colStore.Lookup(field, value)
+				foundKeys, used, lErr = colStore.LookupContext(ctx, field, value)
 			}
 
 		case globalconst.OpIsNull:
-			foundKeys, used = colStore.Lookup(field, store.IndexNull())
+			foundKeys, used, lErr = colStore.LookupContext(ctx, field, store.IndexNull())
 
 		case globalconst.OpIn:
 			values := asSlice(value)
@@ -2055,9 +2251,12 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 					var lookupKeys []string
 					var ok bool
 					if v == nil {
-						lookupKeys, ok = colStore.Lookup(field, store.IndexNull())
+						lookupKeys, ok, lErr = colStore.LookupContext(ctx, field, store.IndexNull())
 					} else {
-						lookupKeys, ok = colStore.Lookup(field, v)
+						lookupKeys, ok, lErr = colStore.LookupContext(ctx, field, v)
+					}
+					if lErr != nil {
+						return nil, false, filter, lErr
 					}
 					if !ok {
 						allLookupable = false
@@ -2077,45 +2276,46 @@ func (h *ConnectionHandler) findCandidateKeysFromFilter(
 			}
 
 		case globalconst.OpGreaterThan:
-			foundKeys, used = colStore.LookupRange(field, value, nil, false, false)
+			foundKeys, used, lErr = colStore.LookupRangeContext(ctx, field, value, nil, false, false)
 
 		case globalconst.OpGreaterThanOrEqual:
-			foundKeys, used = colStore.LookupRange(field, value, nil, true, false)
+			foundKeys, used, lErr = colStore.LookupRangeContext(ctx, field, value, nil, true, false)
 
 		case globalconst.OpLessThan:
-			foundKeys, used = colStore.LookupRange(field, nil, value, false, false)
+			foundKeys, used, lErr = colStore.LookupRangeContext(ctx, field, nil, value, false, false)
 
 		case globalconst.OpLessThanOrEqual:
-			foundKeys, used = colStore.LookupRange(field, nil, value, false, true)
+			foundKeys, used, lErr = colStore.LookupRangeContext(ctx, field, nil, value, false, true)
 
 		case globalconst.OpBetween:
 			bounds := asSlice(value)
 			if len(bounds) == 2 {
-				foundKeys, used = colStore.LookupRange(field, bounds[0], bounds[1], true, true)
+				foundKeys, used, lErr = colStore.LookupRangeContext(ctx, field, bounds[0], bounds[1], true, true)
 			}
 
 		case globalconst.OpLike:
 			if strVal, isStr := value.(string); isStr {
 				if prefix, _, ok := extractLikePrefix(strVal); ok {
-					foundKeys, used = colStore.LookupPrefixCI(field, prefix)
+					foundKeys, used, _, lErr = colStore.LookupPrefixCICappedContext(ctx, field, prefix, 0)
 					if used {
-						// Post-evaluar el patrón LIKE completo sobre el conjunto exacto del prefijo
-						// (cubre comodines internos '%', exact match sin '%' y exclusión de '\n').
 						keepFilterForPostCheck = true
 					}
 				}
 			}
 		}
 
+		if lErr != nil {
+			return nil, false, filter, lErr
+		}
 		if used {
 			if keepFilterForPostCheck {
-				return foundKeys, true, filter
+				return foundKeys, true, filter, nil
 			}
-			return foundKeys, true, nil
+			return foundKeys, true, nil, nil
 		}
 	}
 
-	return nil, false, filter
+	return nil, false, filter, nil
 }
 
 // =========================================================
@@ -2209,177 +2409,8 @@ func (h *ConnectionHandler) compileFilter(filter map[string]any) func(bson.Raw) 
 	}
 }
 
-func compileLeafCondition(keys []string, op string, value any) func(bson.Raw) bool {
-	switch op {
-	case globalconst.OpIsNull:
-		return func(doc bson.Raw) bool {
-			rawVal, err := doc.LookupErr(keys...)
-			return err != nil || rawVal.Type == bsontype.Null || rawVal.Type == bsontype.Undefined
-		}
-
-	case globalconst.OpIsNotNull:
-		return func(doc bson.Raw) bool {
-			rawVal, err := doc.LookupErr(keys...)
-			return err == nil && rawVal.Type != bsontype.Null && rawVal.Type != bsontype.Undefined
-		}
-
-	case globalconst.OpEqual:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists {
-				return value == nil
-			}
-			if value == nil {
-				return false
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			return comparable && cmp == 0
-		}
-
-	case globalconst.OpNotEqual:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists {
-				return false
-			}
-			if value == nil {
-				return true
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			if !comparable {
-				return true
-			}
-			return cmp != 0
-		}
-
-	case globalconst.OpGreaterThan:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists || value == nil {
-				return false
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			return comparable && cmp > 0
-		}
-
-	case globalconst.OpGreaterThanOrEqual:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists || value == nil {
-				return false
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			return comparable && cmp >= 0
-		}
-
-	case globalconst.OpLessThan:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists || value == nil {
-				return false
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			return comparable && cmp < 0
-		}
-
-	case globalconst.OpLessThanOrEqual:
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists || value == nil {
-				return false
-			}
-			cmp, comparable := compareValuesSameCategory(itemVal, value)
-			return comparable && cmp <= 0
-		}
-
-	case globalconst.OpBetween:
-		bounds := asSlice(value)
-		if len(bounds) != 2 || bounds[0] == nil || bounds[1] == nil {
-			return func(bson.Raw) bool { return false }
-		}
-		b0, b1 := bounds[0], bounds[1]
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists {
-				return false
-			}
-			cLow, okLow := compareValuesSameCategory(itemVal, b0)
-			if !okLow || cLow < 0 {
-				return false
-			}
-			cHigh, okHigh := compareValuesSameCategory(itemVal, b1)
-			return okHigh && cHigh <= 0
-		}
-
-	case globalconst.OpIn:
-		valuesList := asSlice(value)
-		if len(valuesList) == 0 {
-			return func(bson.Raw) bool { return false }
-		}
-		return func(doc bson.Raw) bool {
-			itemVal, exists := lookupTypedRawValue(doc, keys)
-			if !exists {
-				for _, v := range valuesList {
-					if v == nil {
-						return true
-					}
-				}
-				return false
-			}
-			for _, v := range valuesList {
-				if v == nil {
-					continue
-				}
-				if cmp, ok := compareValuesSameCategory(itemVal, v); ok && cmp == 0 {
-					return true
-				}
-			}
-			return false
-		}
-
-	case globalconst.OpLike:
-		pattern, isStrPattern := value.(string)
-		if !isStrPattern {
-			return func(bson.Raw) bool { return false }
-		}
-		// Caminos rápidos sin regex (0 asignaciones en ASCII) con semántica 100% idéntica a (?i)^...$ (incl. exclusión de '\n').
-		if fastMatcher, ok := buildFastLikeMatcher(pattern); ok {
-			return func(doc bson.Raw) bool {
-				rawVal, err := doc.LookupErr(keys...)
-				if err != nil || rawVal.Type != bsontype.String {
-					return false
-				}
-				return fastMatcher(rawVal.StringValue())
-			}
-		}
-		re, err := getCompiledLikeRegex(pattern)
-		if err != nil || re == nil {
-			slog.Warn("Error compiling LIKE regex", "pattern", pattern, "error", err)
-			return func(bson.Raw) bool { return false }
-		}
-		return func(doc bson.Raw) bool {
-			rawVal, err := doc.LookupErr(keys...)
-			if err != nil || rawVal.Type != bsontype.String {
-				return false
-			}
-			return re.MatchString(rawVal.StringValue())
-		}
-
-	default:
-		return func(bson.Raw) bool { return false }
-	}
-}
-
-func (h *ConnectionHandler) matchFilter(itemBSON []byte, filter map[string]any) bool {
-	if len(filter) == 0 {
-		return true
-	}
-	return h.compileFilter(filter)(bson.Raw(itemBSON))
-}
-
-func lookupTypedRawValue(doc bson.Raw, keys []string) (any, bool) {
-	val, err := doc.LookupErr(keys...)
-	if err != nil || val.Type == bsontype.Null || val.Type == bsontype.Undefined {
+func decodeRawValueForPredicate(val bson.RawValue) (any, bool) {
+	if val.Type == bsontype.Null || val.Type == bsontype.Undefined {
 		return nil, false
 	}
 	switch val.Type {
@@ -2396,8 +2427,259 @@ func lookupTypedRawValue(doc bson.Raw, keys []string) (any, bool) {
 	case bsontype.DateTime:
 		return val.Time().UTC(), true
 	default:
-		return val.String(), true
+		// Return bson.RawValue so classifyValue returns catOther (never coercing EmbeddedDocument/Array/Binary to catString).
+		return val, true
 	}
+}
+
+// evalScalarOrMultikey evaluates a scalar predicate against either a scalar BSON field or any element of a BSON Array (Multikey parity).
+func evalScalarOrMultikey(doc bson.Raw, keys []string, matchFn func(itemVal any, exists bool) bool) bool {
+	rawVal, err := doc.LookupErr(keys...)
+	if err != nil || rawVal.Type == bsontype.Null || rawVal.Type == bsontype.Undefined {
+		return matchFn(nil, false)
+	}
+	if rawVal.Type == bsontype.Array {
+		elems, aErr := rawVal.Array().Values()
+		if aErr != nil {
+			return false
+		}
+		if len(elems) == 0 {
+			return matchFn(nil, false)
+		}
+		for _, el := range elems {
+			v, ok := decodeRawValueForPredicate(el)
+			if matchFn(v, ok) {
+				return true
+			}
+		}
+		return false
+	}
+	v, ok := decodeRawValueForPredicate(rawVal)
+	return matchFn(v, ok)
+}
+
+func compileLeafCondition(keys []string, op string, value any) func(bson.Raw) bool {
+	switch op {
+	case globalconst.OpIsNull:
+		return func(doc bson.Raw) bool {
+			rawVal, err := doc.LookupErr(keys...)
+			return err != nil || rawVal.Type == bsontype.Null || rawVal.Type == bsontype.Undefined
+		}
+
+	case globalconst.OpIsNotNull:
+		return func(doc bson.Raw) bool {
+			rawVal, err := doc.LookupErr(keys...)
+			return err == nil && rawVal.Type != bsontype.Null && rawVal.Type != bsontype.Undefined
+		}
+
+	case globalconst.OpEqual:
+		return func(doc bson.Raw) bool {
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return value == nil
+				}
+				if value == nil {
+					return false
+				}
+				cmp, comparable := compareValuesSameCategory(itemVal, value)
+				return comparable && cmp == 0
+			})
+		}
+
+	case globalconst.OpNotEqual:
+		return func(doc bson.Raw) bool {
+			rawVal, err := doc.LookupErr(keys...)
+			if err != nil || rawVal.Type == bsontype.Null || rawVal.Type == bsontype.Undefined {
+				return false
+			}
+			if rawVal.Type == bsontype.Array {
+				elems, aErr := rawVal.Array().Values()
+				if aErr != nil {
+					return false
+				}
+				for _, el := range elems {
+					v, ok := decodeRawValueForPredicate(el)
+					if !ok {
+						if value == nil {
+							return false
+						}
+						continue
+					}
+					if value != nil {
+						if cmp, comparable := compareValuesSameCategory(v, value); comparable && cmp == 0 {
+							return false
+						}
+					}
+				}
+				return true
+			}
+			itemVal, exists := decodeRawValueForPredicate(rawVal)
+			if !exists {
+				return false
+			}
+			if value == nil {
+				return true
+			}
+			cmp, comparable := compareValuesSameCategory(itemVal, value)
+			if !comparable {
+				return true
+			}
+			return cmp != 0
+		}
+
+	case globalconst.OpGreaterThan:
+		return func(doc bson.Raw) bool {
+			if value == nil {
+				return false
+			}
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				cmp, comparable := compareValuesSameCategory(itemVal, value)
+				return comparable && cmp > 0
+			})
+		}
+
+	case globalconst.OpGreaterThanOrEqual:
+		return func(doc bson.Raw) bool {
+			if value == nil {
+				return false
+			}
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				cmp, comparable := compareValuesSameCategory(itemVal, value)
+				return comparable && cmp >= 0
+			})
+		}
+
+	case globalconst.OpLessThan:
+		return func(doc bson.Raw) bool {
+			if value == nil {
+				return false
+			}
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				cmp, comparable := compareValuesSameCategory(itemVal, value)
+				return comparable && cmp < 0
+			})
+		}
+
+	case globalconst.OpLessThanOrEqual:
+		return func(doc bson.Raw) bool {
+			if value == nil {
+				return false
+			}
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				cmp, comparable := compareValuesSameCategory(itemVal, value)
+				return comparable && cmp <= 0
+			})
+		}
+
+	case globalconst.OpBetween:
+		bounds := asSlice(value)
+		if len(bounds) != 2 || bounds[0] == nil || bounds[1] == nil {
+			return func(bson.Raw) bool { return false }
+		}
+		b0, b1 := bounds[0], bounds[1]
+		return func(doc bson.Raw) bool {
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				cLow, okLow := compareValuesSameCategory(itemVal, b0)
+				if !okLow || cLow < 0 {
+					return false
+				}
+				cHigh, okHigh := compareValuesSameCategory(itemVal, b1)
+				return okHigh && cHigh <= 0
+			})
+		}
+
+	case globalconst.OpIn:
+		valuesList := asSlice(value)
+		if len(valuesList) == 0 {
+			return func(bson.Raw) bool { return false }
+		}
+		return func(doc bson.Raw) bool {
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					for _, v := range valuesList {
+						if v == nil {
+							return true
+						}
+					}
+					return false
+				}
+				for _, v := range valuesList {
+					if v == nil {
+						continue
+					}
+					if cmp, ok := compareValuesSameCategory(itemVal, v); ok && cmp == 0 {
+						return true
+					}
+				}
+				return false
+			})
+		}
+
+	case globalconst.OpLike:
+		pattern, isStrPattern := value.(string)
+		if !isStrPattern {
+			return func(bson.Raw) bool { return false }
+		}
+		// Caminos rápidos sin regex (0 asignaciones en ASCII) con semántica 100% idéntica a (?i)^...$ (incl. exclusión de '\n').
+		if fastMatcher, ok := buildFastLikeMatcher(pattern); ok {
+			return func(doc bson.Raw) bool {
+				return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+					if !exists {
+						return false
+					}
+					s, isS := itemVal.(string)
+					return isS && fastMatcher(s)
+				})
+			}
+		}
+		re, err := getCompiledLikeRegex(pattern)
+		if err != nil || re == nil {
+			slog.Warn("Error compiling LIKE regex", "pattern", pattern, "error", err)
+			return func(bson.Raw) bool { return false }
+		}
+		return func(doc bson.Raw) bool {
+			return evalScalarOrMultikey(doc, keys, func(itemVal any, exists bool) bool {
+				if !exists {
+					return false
+				}
+				s, isS := itemVal.(string)
+				return isS && re.MatchString(s)
+			})
+		}
+
+	default:
+		return func(bson.Raw) bool { return false }
+	}
+}
+
+func (h *ConnectionHandler) matchFilter(itemBSON []byte, filter map[string]any) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	return h.compileFilter(filter)(bson.Raw(itemBSON))
+}
+
+func lookupTypedRawValue(doc bson.Raw, keys []string) (any, bool) {
+	val, err := doc.LookupErr(keys...)
+	if err != nil {
+		return nil, false
+	}
+	return decodeRawValueForPredicate(val)
 }
 
 func getRawValue(doc bson.Raw, path string) (any, bool) {
@@ -3342,9 +3624,11 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	if !indexOnlyScan && !isPureAggregation && !isAggregationOrCount {
 		var cursorIdx string
 		if query.AfterCursor != "" {
-			if idx, _, cErr := decodeKeysetCursor(query.AfterCursor); cErr == nil {
-				cursorIdx = idx
+			idx, _, cErr := decodeKeysetCursor(query.AfterCursor)
+			if cErr != nil {
+				return nil, cErr
 			}
+			cursorIdx = idx
 		}
 		if plan, pErr := planCompositeIndexScan(colStore, query, cursorIdx); pErr == nil && plan != nil {
 			indexUsed = plan.Spec.Name
