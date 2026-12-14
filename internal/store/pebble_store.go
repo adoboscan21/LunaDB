@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/globalconst"
@@ -491,6 +492,232 @@ func (s *PebbleStore) Patch(key string, patchFn func(existing []byte) ([]byte, e
 func (s *PebbleStore) Delete(key string) error {
 	_, err := s.execSingleOp(opDelete, key, nil, nil)
 	return err
+}
+
+// Mutate executes an atomic single-RTT conditional update or upsert under striped LockKeys with automatic
+// UNIQUE lock-upgrade, strict schema validation, differential index updates, and exact CommitLSN tracking.
+func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, error) {
+	if opts.Update == nil {
+		return MutateResult{}, fmt.Errorf("%w: missing update plan", ErrInvalidUpdateOp)
+	}
+	if len(key) > MaxKeySize {
+		return MutateResult{}, ErrInvalidKey
+	}
+	if key == "" && !opts.Upsert {
+		return MutateResult{}, ErrInvalidKey
+	}
+	retMode := strings.ToLower(strings.TrimSpace(opts.ReturnDocument))
+	if retMode == "" {
+		retMode = "after"
+	} else if retMode != "after" && retMode != "before" && retMode != "none" {
+		return MutateResult{}, fmt.Errorf("%w: invalid return_document '%s' (must be 'after', 'before', or 'none')", ErrInvalidUpdateOp, opts.ReturnDocument)
+	}
+
+	if err := s.engine.CheckQuotaForGrowth(); err != nil {
+		return MutateResult{}, err
+	}
+
+	candidateKey := key
+	if candidateKey == "" {
+		candidateKey = uuid.New().String()
+	}
+
+	ctx := context.Background()
+	docKey := storage.EncodeDocKey(s.colID, candidateKey)
+	var extraLockKeys [][]byte
+
+	for attempt := 0; attempt < 5; attempt++ {
+		allSpecs := s.snapshotIndexes(true)
+		schema := s.currentSchema()
+
+		lockKeys := make([][]byte, 0, 1+len(extraLockKeys)+4)
+		lockKeys = append(lockKeys, docKey)
+		lockKeys = append(lockKeys, extraLockKeys...)
+
+		unlock := s.engine.LockKeys(lockKeys)
+
+		engStorage, err := s.engine.Storage()
+		if err != nil {
+			unlock()
+			return MutateResult{}, err
+		}
+
+		existingEnv, exists, gErr := engStorage.Get(ctx, docKey)
+		if gErr != nil {
+			unlock()
+			return MutateResult{}, gErr
+		}
+
+		var oldPayload []byte
+		var oldCreatedNano int64
+		if exists {
+			var decErr error
+			oldPayload, oldCreatedNano, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
+			if decErr != nil {
+				unlock()
+				return MutateResult{}, decErr
+			}
+		}
+
+		if len(opts.Condition) > 0 {
+			var condTarget bson.Raw
+			if exists {
+				condTarget = bson.Raw(oldPayload)
+			} else {
+				emptyDoc, _ := bson.Marshal(bson.D{})
+				condTarget = bson.Raw(emptyDoc)
+			}
+			condOK, cErr := MatchesCondition(condTarget, opts.Condition)
+			if cErr != nil {
+				unlock()
+				return MutateResult{}, cErr
+			}
+			if !condOK {
+				unlock()
+				return MutateResult{
+					Matched: false,
+					Exists:  exists,
+					Key:     candidateKey,
+				}, nil
+			}
+		}
+
+		if !exists && !opts.Upsert {
+			unlock()
+			return MutateResult{
+				Matched: false,
+				Exists:  false,
+				Key:     candidateKey,
+			}, nil
+		}
+
+		now := time.Now().UTC()
+		targetVal, diff, applyErr := opts.Update.Apply(oldPayload, candidateKey, now, !exists)
+		if applyErr != nil {
+			unlock()
+			return MutateResult{}, applyErr
+		}
+
+		modified := !exists || !bytes.Equal(oldPayload, targetVal)
+		if !modified {
+			curLSN := s.engine.LastLSN()
+			unlock()
+			var retDoc []byte
+			if retMode == "after" || retMode == "before" {
+				retDoc = oldPayload
+			}
+			return MutateResult{
+				Matched:   true,
+				Modified:  false,
+				Upserted:  false,
+				Exists:    true,
+				Key:       candidateKey,
+				CommitLSN: curLSN,
+				Document:  retDoc,
+				Diff:      diff,
+			}, nil
+		}
+
+		if err := ValidateDocumentSchema(s.colName, targetVal, schema); err != nil {
+			unlock()
+			return MutateResult{}, err
+		}
+
+		plan, pErr := computeIndexPlan(s.colID, candidateKey, oldPayload, exists, targetVal, true, allSpecs)
+		if pErr != nil {
+			unlock()
+			return MutateResult{}, pErr
+		}
+
+		if len(plan.UniqueChecks) > 0 {
+			missing := false
+			lockedStripes := make(map[uint32]struct{}, len(lockKeys))
+			for _, lk := range lockKeys {
+				lockedStripes[hashKeyStripe(lk)] = struct{}{}
+			}
+			var needed [][]byte
+			for _, uc := range plan.UniqueChecks {
+				if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
+					missing = true
+					needed = append(needed, uc.Key)
+				}
+			}
+			if missing {
+				unlock()
+				extraLockKeys = append(extraLockKeys, needed...)
+				continue
+			}
+		}
+
+		createdNano := now.UnixNano()
+		if exists && oldCreatedNano != 0 {
+			createdNano = oldCreatedNano
+		}
+
+		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0)
+		if bErr != nil {
+			unlock()
+			return MutateResult{}, bErr
+		}
+
+		seq := s.engine.BeginInFlightCommit()
+		env := storage.EncodeRecordEnvelope(targetVal, createdNano, seq)
+
+		if err := verifyAndApplyIndexPlan(tb, candidateKey, plan); err != nil {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlock()
+			return MutateResult{}, err
+		}
+		if err := tb.Set(docKey, env); err != nil {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlock()
+			return MutateResult{}, err
+		}
+
+		commitErr := tb.Commit(ctx)
+		assignedLSN := tb.AssignedLSN()
+		_ = tb.Close()
+		if commitErr == nil {
+			s.engine.RecordCommitLog([]string{string(docKey)}, seq)
+			if !exists {
+				s.approxDocCount.Add(1)
+			}
+			s.mutCounter.Add(1)
+			obs.Global.WriteOps.Add(1)
+			obs.Global.DocsWritten.Add(1)
+		}
+		s.engine.EndInFlightCommit(seq)
+		unlock()
+		if commitErr != nil {
+			return MutateResult{}, commitErr
+		}
+
+		var retDoc []byte
+		switch retMode {
+		case "after":
+			retDoc = targetVal
+		case "before":
+			if exists {
+				retDoc = oldPayload
+			}
+		case "none":
+			retDoc = nil
+		}
+
+		return MutateResult{
+			Matched:   exists,
+			Modified:  true,
+			Upserted:  !exists,
+			Exists:    exists,
+			Key:       candidateKey,
+			CommitLSN: assignedLSN,
+			Document:  retDoc,
+			Diff:      diff,
+		}, nil
+	}
+	return MutateResult{}, errors.New("exceeded lock-upgrade retry attempts on mutate")
 }
 
 // =========================================================================

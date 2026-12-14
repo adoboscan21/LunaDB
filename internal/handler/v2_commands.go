@@ -17,7 +17,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 	"golang.org/x/crypto/bcrypt"
 
 	"lunadb/internal/globalconst"
@@ -432,6 +434,21 @@ func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus 
 	case errors.Is(err, store.ErrFencedPrimary):
 		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeFencedPrimary,
 			fmt.Sprintf("ERROR: %v", err), true, nil)
+	case errors.Is(err, store.ErrInvalidUpdateOp):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeInvalidUpdateOp,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrInvalidUpdatePath):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeInvalidUpdatePath,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrTypeMismatch):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeTypeMismatch,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrNumericOverflow):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeNumericOverflow,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrImmutableField):
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeImmutableField,
+			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
 	default:
 		obs.Global.TotalErrors.Add(1)
 		h.writeResponse(conn, fallbackStatus, fallbackMsg, nil)
@@ -883,6 +900,259 @@ func (h *ConnectionHandler) handleReplStream(r io.Reader, conn net.Conn) bool {
 	h.writeResponse(conn, protocol.StatusOk, "OK: Replication stream started.", nil)
 	if sErr := h.ReplStreamer(conn, fromLSN, replicaID); sErr != nil {
 		slog.Warn("Replication stream ended with error", "replica_id", replicaID, "error", sErr)
+	}
+	return true
+}
+
+func currentEngineLSN() uint64 {
+	if eng := store.GetEngine(); eng != nil {
+		return eng.LastLSN()
+	}
+	return 0
+}
+
+func (h *ConnectionHandler) formatMutationMessage(baseMsg string, lsn uint64) string {
+	if lsn == 0 {
+		lsn = currentEngineLSN()
+	}
+	if lsn > 0 && h.HasCapability("atomic_ops") {
+		return fmt.Sprintf("%s [lsn=%d]", baseMsg, lsn)
+	}
+	return baseMsg
+}
+
+func (h *ConnectionHandler) commitLSNDataOrNil(lsn uint64) []byte {
+	if lsn == 0 {
+		lsn = currentEngineLSN()
+	}
+	if lsn > 0 && h.HasCapability("atomic_ops") {
+		b, err := bson.Marshal(bson.M{"commit_lsn": int64(lsn)})
+		if err == nil {
+			return b
+		}
+	}
+	return nil
+}
+
+// HandleCollectionItemMutate (CmdCollectionItemMutate = 38) executes a single-RTT atomic conditional
+// in-place update or upsert (FindOneAndUpdate semantics) with full MVCC TX Read-Your-Own-Writes support.
+func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Conn) {
+	collectionName, key, reqBytes, err := protocol.ReadCollectionItemMutateCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid ITEM_MUTATE command format", nil)
+		return
+	}
+
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if len(key) > store.MaxKeySize || len(reqBytes) == 0 {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid key or empty mutate request payload", nil)
+		return
+	}
+	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No write permission for '%s'", collectionName), nil)
+		return
+	}
+
+	rawReq := bson.Raw(reqBytes)
+	if err := rawReq.Validate(); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid mutate BSON payload", nil)
+		return
+	}
+	if h.CollectionManager.CollectionExists(collectionName) {
+		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, reqBytes, colSchema); err != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+				return
+			}
+		}
+	}
+
+	var updateRaw []byte
+	if updVal, lErr := rawReq.LookupErr("update"); lErr == nil && updVal.Type == bsontype.EmbeddedDocument {
+		updateRaw = updVal.Document()
+	} else if patchVal, pErr := rawReq.LookupErr("patch"); pErr == nil && patchVal.Type == bsontype.EmbeddedDocument {
+		updateRaw = patchVal.Document()
+	}
+	if len(updateRaw) == 0 {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeInvalidUpdateOp,
+			"BAD REQUEST: mutate request requires an 'update' embedded BSON document", false, nil)
+		return
+	}
+
+	var wireOpts struct {
+		Condition      map[string]any `bson:"condition"`
+		Upsert         bool           `bson:"upsert"`
+		ReturnDocument string         `bson:"return_document"`
+	}
+	if err := bson.Unmarshal(reqBytes, &wireOpts); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid mutate options BSON format", nil)
+		return
+	}
+	if key == "" && !wireOpts.Upsert {
+		h.writeResponse(conn, protocol.StatusBadRequest, "Key cannot be empty unless upsert is true", nil)
+		return
+	}
+	retMode := strings.ToLower(strings.TrimSpace(wireOpts.ReturnDocument))
+	if retMode == "" {
+		retMode = "after"
+	} else if retMode != "after" && retMode != "before" && retMode != "none" {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeInvalidUpdateOp,
+			fmt.Sprintf("BAD REQUEST: invalid return_document '%s'", wireOpts.ReturnDocument), false, nil)
+		return
+	}
+
+	uPlan, cErr := store.CompileUpdateSpec(updateRaw)
+	if cErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", cErr), cErr)
+		return
+	}
+
+	writeMutateOK := func(res store.MutateResult) {
+		docMap := bson.D{
+			{Key: "matched", Value: res.Matched},
+			{Key: "modified", Value: res.Modified},
+			{Key: "upserted", Value: res.Upserted},
+			{Key: "exists", Value: res.Exists},
+			{Key: "key", Value: res.Key},
+		}
+		if res.CommitLSN > 0 {
+			docMap = append(docMap, bson.E{Key: "commit_lsn", Value: int64(res.CommitLSN)})
+		}
+		if len(res.Document) > 0 {
+			docMap = append(docMap, bson.E{Key: "document", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: res.Document}})
+		}
+		outBytes, mErr := bson.Marshal(docMap)
+		if mErr != nil {
+			h.writeResponse(conn, protocol.StatusError, "Failed to encode mutate response", nil)
+			return
+		}
+		h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Mutate processed on '%s'", collectionName), res.CommitLSN), outBytes)
+	}
+
+	// Active MVCC Transaction path (Read-Your-Own-Writes)
+	if h.CurrentTransactionID != "" {
+		candidateKey := key
+		if candidateKey == "" {
+			candidateKey = uuid.New().String()
+		}
+		existingVal, exists, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, candidateKey)
+		if effErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: "+effErr.Error(), effErr)
+			return
+		}
+		if len(wireOpts.Condition) > 0 {
+			var condTarget bson.Raw
+			if exists {
+				condTarget = bson.Raw(existingVal)
+			} else {
+				emptyDoc, _ := bson.Marshal(bson.D{})
+				condTarget = bson.Raw(emptyDoc)
+			}
+			condOK, condErr := store.MatchesCondition(condTarget, wireOpts.Condition)
+			if condErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", condErr), condErr)
+				return
+			}
+			if !condOK {
+				writeMutateOK(store.MutateResult{Matched: false, Exists: exists, Key: candidateKey})
+				return
+			}
+		}
+		if !exists && !wireOpts.Upsert {
+			writeMutateOK(store.MutateResult{Matched: false, Exists: false, Key: candidateKey})
+			return
+		}
+
+		now := time.Now().UTC()
+		nextVal, _, applyErr := uPlan.Apply(existingVal, candidateKey, now, !exists)
+		if applyErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
+			return
+		}
+		if h.CollectionManager.CollectionExists(collectionName) {
+			if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+				if sErr := store.ValidateDocumentSchema(collectionName, nextVal, colSchema); sErr != nil {
+					h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", sErr), sErr)
+					return
+				}
+			}
+		}
+
+		var txOp store.WriteOperation
+		if !exists {
+			txOp = store.WriteOperation{
+				Collection: collectionName,
+				Key:        candidateKey,
+				Value:      nextVal,
+				OpType:     store.OpTypeSet,
+			}
+		} else {
+			txOp = store.WriteOperation{
+				Collection: collectionName,
+				Key:        candidateKey,
+				Value:      updateRaw,
+				OpType:     store.OpTypeMutate,
+			}
+		}
+		if rErr := h.TransactionManager.RecordWrite(h.CurrentTransactionID, txOp); rErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record mutate in transaction: "+rErr.Error(), rErr)
+			return
+		}
+
+		var retDoc []byte
+		switch retMode {
+		case "after":
+			retDoc = nextVal
+		case "before":
+			if exists {
+				retDoc = existingVal
+			}
+		}
+		writeMutateOK(store.MutateResult{
+			Matched:  exists,
+			Modified: !exists || !equalBytes(existingVal, nextVal),
+			Upserted: !exists,
+			Exists:   exists,
+			Key:      candidateKey,
+			Document: retDoc,
+		})
+		return
+	}
+
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	if !wireOpts.Upsert && !h.CollectionManager.CollectionExists(collectionName) {
+		writeMutateOK(store.MutateResult{Matched: false, Exists: false, Key: key})
+		return
+	}
+
+	colStore := h.CollectionManager.GetCollection(collectionName)
+	res, mutErr := colStore.Mutate(key, store.MutateOptions{
+		Update:         uPlan,
+		Condition:      wireOpts.Condition,
+		Upsert:         wireOpts.Upsert,
+		ReturnDocument: retMode,
+	})
+	if mutErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Mutate failed on key '%s': %v", key, mutErr), mutErr)
+		return
+	}
+	writeMutateOK(res)
+}
+
+func equalBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
 	}
 	return true
 }

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -165,6 +166,7 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 	mux.HandleFunc("/v1/auth/token", g.handleIssueToken)
 	mux.HandleFunc("/v1/query", g.handleQuery)
 	mux.HandleFunc("/v1/rpc", g.handleRPC)
+	mux.HandleFunc("/v1/collections/", g.handleCollectionsREST)
 
 	g.srv = &http.Server{
 		Handler:           g.withCORS(mux),
@@ -269,8 +271,9 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Add("Vary", "Origin")
 			}
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
+			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 		if r.Method == http.MethodOptions {
@@ -589,7 +592,13 @@ func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
 			writeErrorJSON(w, http.StatusConflict, code, msg, true)
 		case protocol.ErrCodeUniqueViolation, protocol.ErrCodeKeyExists:
 			writeErrorJSON(w, http.StatusConflict, code, msg, retryable)
-		case protocol.ErrCodeSchemaViolation, protocol.ErrCodeReadOnlyTx:
+		case protocol.ErrCodeSchemaViolation,
+			protocol.ErrCodeReadOnlyTx,
+			protocol.ErrCodeInvalidUpdateOp,
+			protocol.ErrCodeInvalidUpdatePath,
+			protocol.ErrCodeTypeMismatch,
+			protocol.ErrCodeNumericOverflow,
+			protocol.ErrCodeImmutableField:
 			writeErrorJSON(w, http.StatusBadRequest, code, msg, retryable)
 		case protocol.ErrCodeReadOnlyReplica:
 			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, retryable)
@@ -872,18 +881,22 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Op         string           `json:"op" bson:"op"`
-		Collection string           `json:"collection" bson:"collection"`
-		Key        string           `json:"key" bson:"key"`
-		Keys       []string         `json:"keys" bson:"keys"`
-		Doc        map[string]any   `json:"doc" bson:"doc"`
-		Docs       []map[string]any `json:"docs" bson:"docs"`
-		Items      []map[string]any `json:"items" bson:"items"`
-		Patch      map[string]any   `json:"patch" bson:"patch"`
-		Field      string           `json:"field" bson:"field"`
-		IndexSpec  map[string]any   `json:"index_spec" bson:"index_spec"`
-		Schema     map[string]any   `json:"schema" bson:"schema"`
-		Query      map[string]any   `json:"query" bson:"query"`
+		Op             string           `json:"op" bson:"op"`
+		Collection     string           `json:"collection" bson:"collection"`
+		Key            string           `json:"key" bson:"key"`
+		Keys           []string         `json:"keys" bson:"keys"`
+		Doc            map[string]any   `json:"doc" bson:"doc"`
+		Docs           []map[string]any `json:"docs" bson:"docs"`
+		Items          []map[string]any `json:"items" bson:"items"`
+		Patch          map[string]any   `json:"patch" bson:"patch"`
+		Update         map[string]any   `json:"update" bson:"update"`
+		Condition      map[string]any   `json:"condition" bson:"condition"`
+		Upsert         bool             `json:"upsert" bson:"upsert"`
+		ReturnDocument string           `json:"return_document" bson:"return_document"`
+		Field          string           `json:"field" bson:"field"`
+		IndexSpec      map[string]any   `json:"index_spec" bson:"index_spec"`
+		Schema         map[string]any   `json:"schema" bson:"schema"`
+		Query          map[string]any   `json:"query" bson:"query"`
 	}
 	if err := g.decodeBody(r, &req); err != nil {
 		writeDecodeError(w, err, "invalid rpc payload")
@@ -1003,7 +1016,9 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 				key = id
 			}
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "key": key, "value": savedDoc})
+		out := map[string]any{"ok": true, "key": key, "value": savedDoc}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "set_many":
 		rawDocs := req.Docs
@@ -1030,14 +1045,20 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+		out := map[string]any{"ok": true, "message": resp.Message}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "update":
-		if req.Patch == nil {
+		patchMap := req.Patch
+		if patchMap == nil {
+			patchMap = req.Update
+		}
+		if patchMap == nil {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "patch is required", false)
 			return
 		}
-		rawPatch, err := bson.Marshal(normalizeMap(req.Patch))
+		rawPatch, err := bson.Marshal(normalizeMap(patchMap))
 		if err != nil {
 			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
 			return
@@ -1057,7 +1078,16 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		if len(resp.Data) > 0 {
 			_ = bson.Unmarshal(resp.Data, &outDoc)
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "value": outDoc})
+		out := map[string]any{"ok": true, "value": outDoc}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
+
+	case "mutate":
+		updMap := req.Update
+		if updMap == nil {
+			updMap = req.Patch
+		}
+		g.executeMutateOverUpstream(w, r, pool, creds, req.Collection, req.Key, updMap, req.Condition, req.Upsert, req.ReturnDocument)
 
 	case "update_many":
 		arr := make([]any, len(req.Items))
@@ -1089,6 +1119,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 				out["failed_keys"] = fk.FailedKeys
 			}
 		}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
 		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "delete":
@@ -1103,7 +1134,9 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+		out := map[string]any{"ok": true}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "delete_many":
 		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
@@ -1117,7 +1150,9 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+		out := map[string]any{"ok": true, "message": resp.Message}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "update_where":
 		qBytes, err := bson.Marshal(normalizeMap(req.Query))
@@ -1141,7 +1176,9 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+		out := map[string]any{"ok": true, "message": resp.Message}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "delete_where":
 		qBytes, err := bson.Marshal(normalizeMap(req.Query))
@@ -1160,7 +1197,9 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "message": resp.Message})
+		out := map[string]any{"ok": true, "message": resp.Message}
+		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
+		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "query":
 		g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
@@ -1309,4 +1348,199 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_OP", fmt.Sprintf("unsupported rpc op '%s'", req.Op), false)
 	}
+}
+
+func extractCommitLSN(resp UpstreamResponse) uint64 {
+	if len(resp.Data) >= 5 {
+		if rv, err := bson.Raw(resp.Data).LookupErr("commit_lsn"); err == nil {
+			switch rv.Type {
+			case bson.TypeInt64:
+				if v := rv.Int64(); v > 0 {
+					return uint64(v)
+				}
+			case bson.TypeInt32:
+				if v := rv.Int32(); v > 0 {
+					return uint64(v)
+				}
+			}
+		}
+	}
+	if idx := strings.LastIndex(resp.Message, "[lsn="); idx >= 0 {
+		tail := resp.Message[idx+5:]
+		if end := strings.IndexByte(tail, ']'); end > 0 {
+			if parsed, err := strconv.ParseUint(tail[:end], 10, 64); err == nil {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func attachCommitLSNHTTP(w http.ResponseWriter, out map[string]any, lsn uint64) {
+	if lsn > 0 {
+		w.Header().Set("X-LunaDB-LSN", strconv.FormatUint(lsn, 10))
+		if out != nil {
+			out["commit_lsn"] = lsn
+		}
+	}
+}
+
+func (g *Gateway) executeMutateOverUpstream(
+	w http.ResponseWriter,
+	r *http.Request,
+	pool *UpstreamPool,
+	creds AuthCreds,
+	collection string,
+	key string,
+	updateMap map[string]any,
+	conditionMap map[string]any,
+	upsert bool,
+	returnDoc string,
+) {
+	if strings.TrimSpace(collection) == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection is required", false)
+		return
+	}
+	if updateMap == nil {
+		writeErrorJSON(w, http.StatusBadRequest, protocol.ErrCodeInvalidUpdateOp, "update is required", false)
+		return
+	}
+	if key == "" && !upsert {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "key is required unless upsert is true", false)
+		return
+	}
+	reqObj := bson.M{
+		"update": normalizeMap(updateMap),
+		"upsert": upsert,
+	}
+	if len(conditionMap) > 0 {
+		reqObj["condition"] = normalizeMap(conditionMap)
+	}
+	if strings.TrimSpace(returnDoc) != "" {
+		reqObj["return_document"] = strings.TrimSpace(returnDoc)
+	}
+	reqBytes, err := bson.Marshal(reqObj)
+	if err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
+		return
+	}
+	resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+		return protocol.WriteCollectionItemMutateCommand(wr, collection, key, reqBytes)
+	})
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return
+	}
+	if resp.Status != protocol.StatusOk {
+		writeUpstreamStatusHTTP(w, resp)
+		return
+	}
+
+	var mutWire struct {
+		Matched   bool   `bson:"matched"`
+		Modified  bool   `bson:"modified"`
+		Upserted  bool   `bson:"upserted"`
+		Exists    bool   `bson:"exists"`
+		Key       string `bson:"key"`
+		CommitLSN int64  `bson:"commit_lsn"`
+		Document  bson.M `bson:"document"`
+	}
+	if len(resp.Data) > 0 {
+		if uErr := bson.Unmarshal(resp.Data, &mutWire); uErr != nil {
+			writeErrorJSON(w, http.StatusBadGateway, "ERR_UPSTREAM_DECODE", "failed to decode mutate response", false)
+			return
+		}
+	}
+	lsn := extractCommitLSN(resp)
+	if lsn == 0 && mutWire.CommitLSN > 0 {
+		lsn = uint64(mutWire.CommitLSN)
+	}
+	out := map[string]any{
+		"ok":       true,
+		"matched":  mutWire.Matched,
+		"modified": mutWire.Modified,
+		"upserted": mutWire.Upserted,
+		"exists":   mutWire.Exists,
+		"key":      mutWire.Key,
+		"value":    mutWire.Document,
+	}
+	attachCommitLSNHTTP(w, out, lsn)
+	writeResponseEncoded(w, r, http.StatusOK, out)
+}
+
+// handleCollectionsREST handles PATCH /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true).
+func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "PATCH required", false)
+		return
+	}
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
+	creds, err := parseAuthHeader(r)
+	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
+			return
+		}
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+		return
+	}
+
+	// Expected path: /v1/collections/{collection}/documents/{key} or /v1/collections/{collection}/documents
+	rel := strings.TrimPrefix(r.URL.Path, "/v1/collections/")
+	parts := strings.SplitN(rel, "/", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] != "documents" {
+		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "expected PATCH /v1/collections/{collection}/documents/{key}", false)
+		return
+	}
+	colName, cErr := url.PathUnescape(parts[0])
+	if cErr != nil || colName == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid collection name in URL path", false)
+		return
+	}
+	var docKey string
+	if len(parts) == 3 && parts[2] != "" {
+		var kErr error
+		docKey, kErr = url.PathUnescape(parts[2])
+		if kErr != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid document key in URL path", false)
+			return
+		}
+	}
+
+	var bodyMap map[string]any
+	if err := g.decodeBody(r, &bodyMap); err != nil {
+		writeDecodeError(w, err, "invalid PATCH payload")
+		return
+	}
+	bodyMap = normalizeMap(bodyMap)
+
+	var updateMap map[string]any
+	var condMap map[string]any
+	var upsert bool
+	var returnDoc string
+
+	if u, ok := bodyMap["update"].(map[string]any); ok {
+		updateMap = u
+		condMap, _ = bodyMap["condition"].(map[string]any)
+		upsert, _ = bodyMap["upsert"].(bool)
+		returnDoc, _ = bodyMap["return_document"].(string)
+	} else if p, ok := bodyMap["patch"].(map[string]any); ok {
+		updateMap = p
+		condMap, _ = bodyMap["condition"].(map[string]any)
+		upsert, _ = bodyMap["upsert"].(bool)
+		returnDoc, _ = bodyMap["return_document"].(string)
+	} else {
+		// Also accept direct operator document (e.g. {"$inc": {"likes": 1}}) as the body for ergonomic REST calls.
+		updateMap = bodyMap
+	}
+
+	pool, ok := g.acquireUpstreamPool(w, r)
+	if !ok {
+		return
+	}
+	g.executeMutateOverUpstream(w, r, pool, creds, colName, docKey, updateMap, condMap, upsert, returnDoc)
 }

@@ -133,6 +133,7 @@ type DataStore interface {
 	Update(key string, newValue []byte) error
 	Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error)
 	PatchMany(patches map[string]func(existing []byte) ([]byte, error)) (int, []string, error)
+	Mutate(key string, opts MutateOptions) (MutateResult, error)
 	UpdateMany(patches map[string][]byte) (int, []string, error)
 	Delete(key string) error
 	DeleteMany(keys []string) (int, error)

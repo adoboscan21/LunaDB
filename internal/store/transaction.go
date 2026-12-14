@@ -30,6 +30,7 @@ const (
 	OpTypeSet TransactionOpType = iota
 	OpTypeUpdate
 	OpTypeDelete
+	OpTypeMutate
 )
 
 // WriteOperation represents a buffered mutation queued inside an active transaction.
@@ -364,34 +365,62 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 		return nil, false, ErrTimeout
 	}
 
-	var touched bool
-	var currentVal []byte
-	var currentExists bool
+	var matchingOps []WriteOperation
 	for _, op := range tx.WriteSet {
 		if op.Collection == collection && op.Key == key {
-			touched = true
-			switch op.OpType {
-			case OpTypeSet, OpTypeUpdate:
-				currentVal = make([]byte, len(op.Value))
-				copy(currentVal, op.Value)
-				currentExists = true
-			case OpTypeDelete:
-				currentVal = nil
-				currentExists = false
-			}
+			matchingOps = append(matchingOps, op)
 		}
 	}
 	snap := tx.Snap
 	tx.mu.RUnlock()
 
-	if touched {
-		return currentVal, currentExists, nil
-	}
 	ps, ok := tm.cm.GetPebbleStore(collection)
-	if !ok || ps == nil {
-		return nil, false, nil
+	if len(matchingOps) == 0 {
+		if !ok || ps == nil {
+			return nil, false, nil
+		}
+		return ps.GetWithSnapshot(snap, key)
 	}
-	return ps.GetWithSnapshot(snap, key)
+
+	var currentVal []byte
+	var currentExists bool
+	// Load base snapshot state if the first buffered op on this key depends on pre-existing state (OpTypeMutate).
+	if matchingOps[0].OpType == OpTypeMutate && ok && ps != nil {
+		baseVal, baseFound, baseErr := ps.GetWithSnapshot(snap, key)
+		if baseErr != nil {
+			return nil, false, baseErr
+		}
+		currentVal = baseVal
+		currentExists = baseFound
+	}
+
+	now := time.Now().UTC()
+	for _, op := range matchingOps {
+		switch op.OpType {
+		case OpTypeSet, OpTypeUpdate:
+			currentVal = make([]byte, len(op.Value))
+			copy(currentVal, op.Value)
+			currentExists = true
+		case OpTypeMutate:
+			if !currentExists {
+				return nil, false, fmt.Errorf("%w: key '%s' does not exist in '%s'", ErrKeyNotFound, key, collection)
+			}
+			plan, cErr := CompileUpdateSpec(op.Value)
+			if cErr != nil {
+				return nil, false, cErr
+			}
+			nextVal, _, aErr := plan.Apply(currentVal, key, now, false)
+			if aErr != nil {
+				return nil, false, aErr
+			}
+			currentVal = nextVal
+			currentExists = true
+		case OpTypeDelete:
+			currentVal = nil
+			currentExists = false
+		}
+	}
+	return currentVal, currentExists, nil
 }
 
 type colKey struct {
@@ -409,17 +438,23 @@ type txKeyOpsGroup struct {
 // Commit validates write-write conflicts (MVCC SI), schema, and UNIQUE constraints, and applies all
 // multi-collection mutations in ONE atomic durable Pebble batch (1 single fsync, 0 2PC overhead!).
 func (tm *TransactionManager) Commit(txID string) error {
+	_, err := tm.CommitWithLSN(txID)
+	return err
+}
+
+// CommitWithLSN commits txID identically to Commit and also returns the durable LSN assigned to the commit batch.
+func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 	eng := GetEngine()
 	if eng == nil {
 		_ = tm.Rollback(txID)
-		return ErrEngineClosed
+		return 0, ErrEngineClosed
 	}
 
 	tm.mu.Lock()
 	tx, exists := tm.transactions[txID]
 	if !exists {
 		tm.mu.Unlock()
-		return fmt.Errorf("transaction %s not found", txID)
+		return 0, fmt.Errorf("transaction %s not found", txID)
 	}
 	delete(tm.transactions, txID)
 	tm.mu.Unlock()
@@ -427,14 +462,14 @@ func (tm *TransactionManager) Commit(txID string) error {
 	tx.mu.Lock()
 	if tx.State != StateActive {
 		tx.mu.Unlock()
-		return errors.New("cannot commit, transaction state is not active")
+		return 0, errors.New("cannot commit, transaction state is not active")
 	}
 	if !tx.Deadline.IsZero() && time.Now().After(tx.Deadline) {
 		tx.State = StateAborted
 		tx.closeSnapshotLocked()
 		tx.mu.Unlock()
 		eng.activeTxCount.Add(-1)
-		return ErrTimeout
+		return 0, ErrTimeout
 	}
 	writeSet := make([]WriteOperation, len(tx.WriteSet))
 	copy(writeSet, tx.WriteSet)
@@ -452,7 +487,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 
 	// Empty or read-only transaction commits cleanly in memory (0 disk I/O).
 	if readOnly || len(writeSet) == 0 {
-		return nil
+		return eng.LastLSN(), nil
 	}
 	hasGrowthWrites := false
 	for _, op := range writeSet {
@@ -463,11 +498,11 @@ func (tm *TransactionManager) Commit(txID string) error {
 	}
 	if hasGrowthWrites {
 		if err := eng.CheckQuotaForGrowth(); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
 		if err := eng.CheckWritable(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
@@ -478,21 +513,21 @@ func (tm *TransactionManager) Commit(txID string) error {
 
 	for _, op := range writeSet {
 		if op.Collection == "" {
-			return ErrInvalidCollection
+			return 0, ErrInvalidCollection
 		}
 		if op.Key == "" || len(op.Key) > MaxKeySize {
-			return ErrInvalidKey
+			return 0, ErrInvalidKey
 		}
 		ps, ok := storesByCol[op.Collection]
 		if !ok {
 			ps, ok = tm.cm.GetPebbleStore(op.Collection)
 			if !ok {
 				if _, cErr := tm.cm.CreateCollection(op.Collection); cErr != nil {
-					return cErr
+					return 0, cErr
 				}
 				ps, ok = tm.cm.GetPebbleStore(op.Collection)
 				if !ok {
-					return fmt.Errorf("%w: collection '%s' missing", ErrInvalidCollection, op.Collection)
+					return 0, fmt.Errorf("%w: collection '%s' missing", ErrInvalidCollection, op.Collection)
 				}
 			}
 			storesByCol[op.Collection] = ps
@@ -547,7 +582,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 		engStorage, err := eng.Storage()
 		if err != nil {
 			unlock()
-			return err
+			return 0, err
 		}
 
 		// 1. Strict MVCC Write-Write Conflict Detection (double-check: commitLog AND live RecordEnvelope.CommitSeq!)
@@ -555,20 +590,20 @@ func (tm *TransactionManager) Commit(txID string) error {
 			dkStr := string(grp.docKey)
 			if lastSeq := eng.LastCommitSeqFor(dkStr); lastSeq > startSeq {
 				unlock()
-				return fmt.Errorf("%w: key '%s' in '%s' modified concurrently", ErrMVCCConflict, grp.target.key, grp.target.col)
+				return 0, fmt.Errorf("%w: key '%s' in '%s' modified concurrently", ErrMVCCConflict, grp.target.key, grp.target.col)
 			}
 			if liveEnv, found, gErr := engStorage.Get(ctx, grp.docKey); gErr != nil {
 				unlock()
-				return gErr
+				return 0, gErr
 			} else if found {
 				liveSeq, seqErr := storage.DecodeRecordCommitSeq(liveEnv)
 				if seqErr != nil {
 					unlock()
-					return seqErr
+					return 0, seqErr
 				}
 				if liveSeq > startSeq {
 					unlock()
-					return fmt.Errorf("%w: key '%s' in '%s' modified concurrently (seq %d > %d)", ErrMVCCConflict, grp.target.key, grp.target.col, liveSeq, startSeq)
+					return 0, fmt.Errorf("%w: key '%s' in '%s' modified concurrently (seq %d > %d)", ErrMVCCConflict, grp.target.key, grp.target.col, liveSeq, startSeq)
 				}
 			}
 		}
@@ -577,7 +612,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 		tb, err := eng.NewTrackedBatch(true)
 		if err != nil {
 			unlock()
-			return err
+			return 0, err
 		}
 
 		now := time.Now().UTC()
@@ -669,6 +704,36 @@ func (tm *TransactionManager) Commit(txID string) error {
 					}
 					currDoc[globalconst.UPDATED_AT] = now
 					docDirty = true
+					currExists = true
+
+				case OpTypeMutate:
+					if !currExists {
+						foldErr = fmt.Errorf("commit failed: %w: key '%s' does not exist in '%s'", ErrKeyNotFound, op.Key, op.Collection)
+						break
+					}
+					if currDoc != nil && docDirty {
+						encoded, mErr := bson.Marshal(currDoc)
+						if mErr != nil {
+							foldErr = fmt.Errorf("commit failed: marshal error for key '%s': %w", op.Key, mErr)
+							break
+						}
+						currVal = encoded
+						currDoc = nil
+						docDirty = false
+					}
+					uPlan, cErr := CompileUpdateSpec(op.Value)
+					if cErr != nil {
+						foldErr = cErr
+						break
+					}
+					nextVal, _, aErr := uPlan.Apply(currVal, op.Key, now, false)
+					if aErr != nil {
+						foldErr = aErr
+						break
+					}
+					currVal = nextVal
+					currDoc = nil
+					docDirty = false
 					currExists = true
 
 				case OpTypeDelete:
@@ -795,7 +860,7 @@ func (tm *TransactionManager) Commit(txID string) error {
 			_ = tb.Close()
 			eng.EndInFlightCommit(commitSeq)
 			unlock()
-			return foldErr
+			return 0, foldErr
 		}
 
 		if len(missingUniqueKeys) > 0 {
@@ -810,11 +875,12 @@ func (tm *TransactionManager) Commit(txID string) error {
 			_ = tb.Close()
 			eng.EndInFlightCommit(commitSeq)
 			unlock()
-			return nil
+			return eng.LastLSN(), nil
 		}
 
 		// 3. Single atomic durable Pebble commit (1 fsync across all collections and indexes!)
 		commitErr := tb.Commit(ctx)
+		assignedLSN := tb.AssignedLSN()
 		_ = tb.Close()
 		if commitErr == nil {
 			eng.RecordCommitLog(writtenDocKeys, commitSeq)
@@ -832,9 +898,9 @@ func (tm *TransactionManager) Commit(txID string) error {
 		}
 		eng.EndInFlightCommit(commitSeq)
 		unlock()
-		return commitErr
+		return assignedLSN, commitErr
 	}
-	return errors.New("exceeded lock-upgrade retry attempts during transaction commit")
+	return 0, errors.New("exceeded lock-upgrade retry attempts during transaction commit")
 }
 
 // Rollback discards buffered writes and immediately releases the Pebble Snapshot.

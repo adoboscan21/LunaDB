@@ -123,7 +123,7 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		if insErr == nil {
 			key = candidateKey
 			slog.Info("Item set in collection", "user", h.AuthenticatedUser, "collection", collectionName, "key", key)
-			h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' set in collection '%s'", key, collectionName), finalValue)
+			h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Key '%s' set in collection '%s'", key, collectionName), 0), finalValue)
 			return
 		}
 		if errors.Is(insErr, store.ErrKeyExists) {
@@ -171,17 +171,17 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 		}
 	}
 
-	var patchData bson.M
-	if err := bson.Unmarshal(patchValue, &patchData); err != nil || patchData == nil {
-		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid patch BSON format.", nil)
+	uPlan, compileErr := store.CompileUpdateSpec(patchValue)
+	if compileErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", compileErr), compileErr)
 		return
 	}
 
-	// Lógica Transaccional con soporte Read-Your-Own-Writes
+	// Lógica Transaccional con soporte Read-Your-Own-Writes (incluye operadores atómicos $)
 	if h.CurrentTransactionID != "" {
 		existingValue, exists, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, key)
 		if effErr != nil {
-			h.writeResponse(conn, protocol.StatusError, "ERROR: "+effErr.Error(), nil)
+			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: "+effErr.Error(), effErr)
 			return
 		}
 		if !exists {
@@ -189,27 +189,16 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 			return
 		}
 
-		var existingData bson.M
-		if err := bson.Unmarshal(existingValue, &existingData); err != nil || existingData == nil {
-			h.writeResponse(conn, protocol.StatusError, "Corrupted existing BSON document.", nil)
-			return
-		}
-		for k, v := range patchData {
-			if k != globalconst.ID && k != globalconst.CREATED_AT {
-				existingData[k] = v
-			}
-		}
-		finalValue, err := bson.Marshal(existingData)
-		if err != nil {
-			h.writeResponse(conn, protocol.StatusError, "Failed to serialize updated document.", nil)
+		if _, _, applyErr := uPlan.Apply(existingValue, key, time.Now().UTC(), false); applyErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
 			return
 		}
 
 		op := store.WriteOperation{
 			Collection: collectionName,
 			Key:        key,
-			Value:      finalValue,
-			OpType:     store.OpTypeUpdate,
+			Value:      patchValue,
+			OpType:     store.OpTypeMutate,
 		}
 		if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
 			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
@@ -232,7 +221,8 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 	now := time.Now().UTC()
 
 	updatedValue, patchErr := colStore.Patch(key, func(existingValue []byte) ([]byte, error) {
-		return applyBSONPatchFast(existingValue, patchData, now)
+		out, _, pErr := uPlan.Apply(existingValue, key, now, false)
+		return out, pErr
 	})
 	if patchErr != nil {
 		if errors.Is(patchErr, store.ErrKeyNotFound) {
@@ -243,12 +233,12 @@ func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Con
 		return
 	}
 
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' updated in '%s'", key, collectionName), updatedValue)
+	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Key '%s' updated in '%s'", key, collectionName), 0), updatedValue)
 }
 
 type updateManyPayload struct {
-	ID    string `bson:"_id"`
-	Patch bson.M `bson:"patch"`
+	ID    string   `bson:"_id"`
+	Patch bson.Raw `bson:"patch"`
 }
 
 // HandleCollectionItemUpdateMany procesa múltiples actualizaciones validando integridad y errores.
@@ -292,7 +282,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	now := time.Now().UTC()
-	patchesByID := make(map[string][]bson.M, len(payload.Array))
+	patchesByID := make(map[string][]*store.UpdatePlan, len(payload.Array))
 	var failedKeys []string
 	queuedInTx := 0
 
@@ -302,9 +292,14 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	for _, p := range payload.Array {
-		if p.ID == "" || len(p.ID) > store.MaxKeySize || p.Patch == nil {
+		if p.ID == "" || len(p.ID) > store.MaxKeySize || len(p.Patch) == 0 {
 			failedKeys = append(failedKeys, p.ID)
 			continue
+		}
+		uPlan, compileErr := store.CompileUpdateSpec([]byte(p.Patch))
+		if compileErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", compileErr), compileErr)
+			return
 		}
 
 		if h.CurrentTransactionID != "" {
@@ -313,22 +308,11 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 				failedKeys = append(failedKeys, p.ID)
 				continue
 			}
-			var existingData bson.M
-			if err := bson.Unmarshal(existingValue, &existingData); err != nil || existingData == nil {
-				failedKeys = append(failedKeys, p.ID)
-				continue
+			if _, _, applyErr := uPlan.Apply(existingValue, p.ID, now, false); applyErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
+				return
 			}
-			for k, v := range p.Patch {
-				if k != globalconst.ID && k != globalconst.CREATED_AT {
-					existingData[k] = v
-				}
-			}
-			finalValue, err := bson.Marshal(existingData)
-			if err != nil {
-				failedKeys = append(failedKeys, p.ID)
-				continue
-			}
-			op := store.WriteOperation{Collection: collectionName, Key: p.ID, Value: finalValue, OpType: store.OpTypeUpdate}
+			op := store.WriteOperation{Collection: collectionName, Key: p.ID, Value: []byte(p.Patch), OpType: store.OpTypeMutate}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
 				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
 				return
@@ -337,7 +321,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 			continue
 		}
 
-		patchesByID[p.ID] = append(patchesByID[p.ID], p.Patch)
+		patchesByID[p.ID] = append(patchesByID[p.ID], uPlan)
 	}
 
 	if h.CurrentTransactionID != "" {
@@ -348,13 +332,14 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	updatedCount := 0
 	if len(patchesByID) > 0 {
 		patchFns := make(map[string]func(existing []byte) ([]byte, error), len(patchesByID))
-		for id, patchList := range patchesByID {
-			pList := patchList
+		for id, planList := range patchesByID {
+			docID := id
+			pList := planList
 			patchFns[id] = func(existing []byte) ([]byte, error) {
 				cur := existing
-				for _, pMap := range pList {
+				for _, pl := range pList {
 					var pErr error
-					cur, pErr = applyBSONPatchFast(cur, pMap, now)
+					cur, _, pErr = pl.Apply(cur, docID, now, false)
 					if pErr != nil {
 						return nil, pErr
 					}
@@ -372,15 +357,22 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		}
 	}
 
-	msg := fmt.Sprintf("OK: %d items updated. %d failed.", updatedCount, len(failedKeys))
+	lsn := currentEngineLSN()
+	msg := h.formatMutationMessage(fmt.Sprintf("OK: %d items updated. %d failed.", updatedCount, len(failedKeys)), lsn)
 	var responseData []byte
 	if len(failedKeys) > 0 {
+		respObj := bson.M{"failed_keys": failedKeys}
+		if lsn > 0 && h.HasCapability("atomic_ops") {
+			respObj["commit_lsn"] = int64(lsn)
+		}
 		var mErr error
-		responseData, mErr = bson.Marshal(bson.M{"failed_keys": failedKeys})
+		responseData, mErr = bson.Marshal(respObj)
 		if mErr != nil {
 			h.writeResponse(conn, protocol.StatusError, "Failed to serialize failed keys response", nil)
 			return
 		}
+	} else {
+		responseData = h.commitLSNDataOrNil(lsn)
 	}
 	h.writeResponse(conn, protocol.StatusOk, msg, responseData)
 }
@@ -486,7 +478,8 @@ func (h *ConnectionHandler) HandleCollectionItemDelete(r io.Reader, conn net.Con
 		return
 	}
 
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' deleted", key), nil)
+	lsn := currentEngineLSN()
+	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Key '%s' deleted", key), lsn), h.commitLSNDataOrNil(lsn))
 }
 
 // handleCollectionItemList procesa CmdCollectionItemList protegiendo el slice de resultados con sync.Mutex (P0-08).
@@ -665,8 +658,9 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		duplicateCount = batchDuplicates
 	}
 
-	msg := fmt.Sprintf("OK: %d items set. %d duplicates skipped. %d invalid.", processedCount, duplicateCount, invalidCount)
-	h.writeResponse(conn, protocol.StatusOk, msg, nil)
+	lsn := currentEngineLSN()
+	msg := h.formatMutationMessage(fmt.Sprintf("OK: %d items set. %d duplicates skipped. %d invalid.", processedCount, duplicateCount, invalidCount), lsn)
+	h.writeResponse(conn, protocol.StatusOk, msg, h.commitLSNDataOrNil(lsn))
 }
 
 // HandleCollectionItemDeleteMany procesa CmdCollectionItemDeleteMany validando permisos y colección existente.
@@ -718,7 +712,8 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 		return
 	}
 
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: %d keys deleted.", deletedCount), nil)
+	lsn := currentEngineLSN()
+	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: %d keys deleted.", deletedCount), lsn), h.commitLSNDataOrNil(lsn))
 }
 
 // applyBSONPatchFast aplica un parche BSON preservando _id y created_at.
@@ -799,9 +794,9 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		}
 	}
 
-	var patchData bson.M
-	if err := bson.Unmarshal(patchBSON, &patchData); err != nil || patchData == nil {
-		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid patch format", nil)
+	uPlan, compileErr := store.CompileUpdateSpec(patchBSON)
+	if compileErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", compileErr), compileErr)
 		return
 	}
 
@@ -816,28 +811,18 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 			return
 		}
 
+		now := time.Now().UTC()
 		queued := 0
 		for _, key := range keys {
 			existingValue, found, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, key)
 			if effErr != nil || !found {
 				continue
 			}
-
-			var existingData bson.M
-			if err := bson.Unmarshal(existingValue, &existingData); err != nil || existingData == nil {
-				continue
-			}
-			for k, v := range patchData {
-				if k != globalconst.ID && k != globalconst.CREATED_AT {
-					existingData[k] = v
-				}
-			}
-			finalValue, err := bson.Marshal(existingData)
-			if err != nil {
-				h.writeResponse(conn, protocol.StatusError, "Failed to serialize patched document", nil)
+			if _, _, applyErr := uPlan.Apply(existingValue, key, now, false); applyErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
 				return
 			}
-			op := store.WriteOperation{Collection: collectionName, Key: key, Value: finalValue, OpType: store.OpTypeUpdate}
+			op := store.WriteOperation{Collection: collectionName, Key: key, Value: patchBSON, OpType: store.OpTypeMutate}
 			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
 				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
 				return
@@ -859,8 +844,10 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		matchedAny = true
 		patchFns := make(map[string]func(existing []byte) ([]byte, error), len(chunkKeys))
 		for _, key := range chunkKeys {
+			docID := key
 			patchFns[key] = func(existing []byte) ([]byte, error) {
-				return applyBSONPatchFast(existing, patchData, now)
+				out, _, pErr := uPlan.Apply(existing, docID, now, false)
+				return out, pErr
 			}
 		}
 		if len(patchFns) > 0 {
@@ -886,8 +873,9 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		return
 	}
 
-	msg := fmt.Sprintf("OK: %d items updated. %d failed.", totalUpdated, len(failedKeys))
-	h.writeResponse(conn, protocol.StatusOk, msg, nil)
+	lsn := currentEngineLSN()
+	msg := h.formatMutationMessage(fmt.Sprintf("OK: %d items updated. %d failed.", totalUpdated, len(failedKeys)), lsn)
+	h.writeResponse(conn, protocol.StatusOk, msg, h.commitLSNDataOrNil(lsn))
 }
 
 // HandleCollectionDeleteWhere procesa CmdCollectionDeleteWhere por lotes acotados.
@@ -968,7 +956,8 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 		return
 	}
 
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: %d items deleted.", totalDeleted), nil)
+	lsn := currentEngineLSN()
+	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: %d items deleted.", totalDeleted), lsn), h.commitLSNDataOrNil(lsn))
 }
 
 func deduplicateBSONValueFast(rv bson.RawValue) (any, error) {

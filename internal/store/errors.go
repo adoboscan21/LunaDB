@@ -16,6 +16,12 @@ const (
 
 	// DefaultMaxMultikeyElements caps scalar elements indexed per array field to prevent index explosion.
 	DefaultMaxMultikeyElements = 10000
+
+	// MaxUpdatePathDepth caps dot-notation nesting depth in atomic update operators ($set, $inc, etc.).
+	MaxUpdatePathDepth = 16
+
+	// MaxArrayElements caps array growth in $push / $addToSet operations (aligned with DefaultMaxMultikeyElements).
+	MaxArrayElements = DefaultMaxMultikeyElements
 )
 
 var (
@@ -42,6 +48,13 @@ var (
 	ErrTenantSuspended   = errors.New("database instance is suspended")
 	ErrFencedPrimary     = errors.New("primary lease expired or fenced")
 	ErrReplDivergence    = errors.New("replication timeline term or PrevCRC32C divergence detected")
+
+	// Atomic update operator errors (v2.2+)
+	ErrInvalidUpdateOp   = errors.New("invalid atomic update operator or conflicting paths")
+	ErrInvalidUpdatePath = errors.New("invalid or non-object intermediate update path")
+	ErrTypeMismatch      = errors.New("BSON type mismatch for update operator")
+	ErrNumericOverflow   = errors.New("numeric overflow in atomic update")
+	ErrImmutableField    = errors.New("cannot mutate immutable system field")
 )
 
 // QuotaExceededError provides structured resource and limit details when an administrative quota rejects an operation.

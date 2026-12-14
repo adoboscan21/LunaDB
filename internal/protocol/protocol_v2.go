@@ -21,6 +21,7 @@ const (
 	CmdAnalyze             CommandType = 35 // ANALYZE collectionName
 	CmdCompact             CommandType = 36 // COMPACT collectionName (empty = full DB)
 	CmdReplStream          CommandType = 37 // REPL_STREAM fromLSN(uint64 LE), replicaID(str)
+	CmdCollectionItemMutate CommandType = 38 // ITEM_MUTATE collectionName, key, mutateReqBSON
 )
 
 const (
@@ -47,9 +48,16 @@ const (
 	ErrCodeTenantSuspended = "ERR_TENANT_SUSPENDED"
 	ErrCodeEndpointWaking  = "ERR_ENDPOINT_WAKING"
 	ErrCodeFencedPrimary   = "ERR_FENCED_PRIMARY"
+
+	// Protocol v2.2 Atomic Update Operator codes
+	ErrCodeInvalidUpdateOp   = "ERR_INVALID_UPDATE_OP"
+	ErrCodeInvalidUpdatePath = "ERR_INVALID_UPDATE_PATH"
+	ErrCodeTypeMismatch      = "ERR_TYPE_MISMATCH"
+	ErrCodeNumericOverflow   = "ERR_NUMERIC_OVERFLOW"
+	ErrCodeImmutableField    = "ERR_IMMUTABLE_FIELD"
 )
 
-// Protocol capabilities advertised by LunaDB v2.1.
+// Protocol capabilities advertised by LunaDB v2.2+.
 var ServerCapabilitiesV2 = []string{
 	"structured_errors",
 	"index_v2",
@@ -61,6 +69,7 @@ var ServerCapabilitiesV2 = []string{
 	"compact",
 	"quota_errors",
 	"timelines",
+	"atomic_ops",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.
@@ -307,7 +316,40 @@ func ReadReplStreamCommand(r io.Reader) (uint64, string, error) {
 	return fromLSN, replicaID, nil
 }
 
-// DiscardCommandPayload consumes and validates the exact wire payload for any command opcode (1..37)
+// --- CmdCollectionItemMutate (38) ---
+
+func WriteCollectionItemMutateCommand(w io.Writer, collectionName, key string, reqBSON []byte) error {
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdCollectionItemMutate))
+	if err := writeStringToBuf(&buf, collectionName); err != nil {
+		return err
+	}
+	if err := writeStringToBuf(&buf, key); err != nil {
+		return err
+	}
+	if err := writeBytesToBuf(&buf, reqBSON); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadCollectionItemMutateCommand(r io.Reader) (string, string, []byte, error) {
+	col, err := ReadString(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	key, err := ReadString(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	reqBytes, err := ReadBytes(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return col, key, reqBytes, nil
+}
+
+// DiscardCommandPayload consumes and validates the exact wire payload for any command opcode (1..38)
 // without executing it, preserving TCP frame synchronization when rejecting a request (e.g., ERR_RATE_LIMITED).
 func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
 	switch cmdType {
@@ -340,6 +382,9 @@ func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
 		return err
 	case CmdReplStream:
 		_, _, err := ReadReplStreamCommand(r)
+		return err
+	case CmdCollectionItemMutate:
+		_, _, _, err := ReadCollectionItemMutateCommand(r)
 		return err
 	default:
 		_, err := ReadCommandPayload(r, cmdType)

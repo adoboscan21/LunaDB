@@ -429,6 +429,8 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			if h.handleReplStream(wr, conn) {
 				return
 			}
+		case protocol.CmdCollectionItemMutate:
+			h.HandleCollectionItemMutate(wr, conn)
 		default:
 			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled command type %d", cmdType), nil)

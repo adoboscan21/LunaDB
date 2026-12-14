@@ -16,7 +16,12 @@ func isExpectedTxCommitError(err error) bool {
 	return errors.Is(err, store.ErrMVCCConflict) ||
 		errors.Is(err, store.ErrKeyExists) ||
 		errors.Is(err, store.ErrUniqueViolation) ||
-		errors.Is(err, store.ErrSchemaViolation)
+		errors.Is(err, store.ErrSchemaViolation) ||
+		errors.Is(err, store.ErrInvalidUpdateOp) ||
+		errors.Is(err, store.ErrInvalidUpdatePath) ||
+		errors.Is(err, store.ErrTypeMismatch) ||
+		errors.Is(err, store.ErrNumericOverflow) ||
+		errors.Is(err, store.ErrImmutableField)
 }
 
 // handleBegin starts a new transaction for the current connection.
@@ -57,7 +62,8 @@ func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 		}
 	}
 
-	if err := h.TransactionManager.Commit(txID); err != nil {
+	commitLSN, err := h.TransactionManager.CommitWithLSN(txID)
+	if err != nil {
 		if isExpectedTxCommitError(err) {
 			slog.Debug("Transaction commit rejected due to expected conflict or constraint", "txID", txID, "error", err, "user", h.AuthenticatedUser)
 		} else {
@@ -67,8 +73,8 @@ func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 		return
 	}
 
-	slog.Info("Transaction committed successfully", "txID", txID, "user", h.AuthenticatedUser)
-	h.writeResponse(conn, protocol.StatusOk, "OK: Transaction committed successfully.", nil)
+	slog.Info("Transaction committed successfully", "txID", txID, "commit_lsn", commitLSN, "user", h.AuthenticatedUser)
+	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage("OK: Transaction committed successfully.", commitLSN), h.commitLSNDataOrNil(commitLSN))
 }
 
 // handleRollback explicitly cancels the current connection's transaction.

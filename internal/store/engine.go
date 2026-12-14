@@ -1081,10 +1081,11 @@ func (e *Engine) CommitLogSize() int64 {
 // atomically appends a ReplRecord ([0x05][LSN]) and last_lsn ([0x04]['r']["last_lsn"])
 // into the exact same durable Pebble commit.
 type TrackedBatch struct {
-	engine  *Engine
-	batch   storage.WriteBatch
-	track   bool
-	replOps []ReplOp
+	engine      *Engine
+	batch       storage.WriteBatch
+	track       bool
+	replOps     []ReplOp
+	assignedLSN uint64
 }
 
 // NewTrackedBatch creates a WriteBatch wired into Engine's replication/PITR staging.
@@ -1142,6 +1143,9 @@ func (tb *TrackedBatch) Get(key []byte) ([]byte, bool, error) {
 
 func (tb *TrackedBatch) Count() int { return tb.batch.Count() }
 
+// AssignedLSN returns the durable replication LSN assigned when this batch committed (or engine LastLSN if non-tracked).
+func (tb *TrackedBatch) AssignedLSN() uint64 { return tb.assignedLSN }
+
 // Commit commits the batch atomically with Pebble SyncDurable.
 // When replication/PITR is enabled, LSN + PrevCRC32C assignment and durable Pebble commit are serialized
 // so failed commits never advance lastLSN, corrupt PrevCRC32C, or leave LSN gaps.
@@ -1156,10 +1160,12 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	tb.engine.ckptMu.RLock()
 	if !tb.track || len(tb.replOps) == 0 {
 		err := tb.batch.Commit(ctx, storage.SyncDurable)
+		curLSN := tb.engine.lastLSN.Load()
 		tb.engine.ckptMu.RUnlock()
 		if err != nil {
 			return err
 		}
+		tb.assignedLSN = curLSN
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
 	}
@@ -1197,6 +1203,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		tb.engine.ckptMu.RUnlock()
 		return err
 	}
+	tb.assignedLSN = lsn
 	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)) + 24)
 
 	tb.engine.replMu.Lock()
