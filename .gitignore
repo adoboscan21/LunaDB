@@ -36,7 +36,10 @@ profile.cov
 # Go workspace file
 go.work
 go.work.sum
-lunadb
+/lunadb
+/lunadb-server
+/lunadb-api
+/lunadb-client
 
 # env file
 .env
