@@ -1522,14 +1522,12 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if maxWorkers <= 0 {
-		maxWorkers = runtime.GOMAXPROCS(0)
-		if maxWorkers < 1 {
-			maxWorkers = 1
-		}
-		if maxWorkers > 16 {
-			maxWorkers = 16
-		}
+	profileCap := storage.ComputeParallelScanWorkers(s.engine.MemoryProfile(), runtime.GOMAXPROCS(0))
+	if maxWorkers <= 0 || maxWorkers > profileCap {
+		maxWorkers = profileCap
+	}
+	if maxWorkers < 1 {
+		maxWorkers = 1
 	}
 
 	engStorage, err := s.engine.Storage()
@@ -1691,16 +1689,17 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 	}
 	defer snap.Close()
 
-	maxWorkers := runtime.GOMAXPROCS(0)
-	if maxWorkers < 2 {
-		maxWorkers = 2
-	}
-	if maxWorkers > 16 {
-		maxWorkers = 16
+	maxWorkers := storage.ComputeParallelScanWorkers(s.engine.MemoryProfile(), runtime.GOMAXPROCS(0))
+	if maxWorkers < 1 {
+		maxWorkers = 1
 	}
 
 	colStart, colEnd := storage.CollectionDataRange(s.colID)
-	intervals, err := partitionCollectionKeyRanges(ctx, snap, colStart, colEnd, maxWorkers*4)
+	targetRanges := maxWorkers * 4
+	if maxWorkers == 1 {
+		targetRanges = 1
+	}
+	intervals, err := partitionCollectionKeyRanges(ctx, snap, colStart, colEnd, targetRanges)
 	if err != nil || len(intervals) == 0 {
 		return err
 	}
@@ -1708,6 +1707,47 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 	numWorkers := maxWorkers
 	if len(intervals) < numWorkers {
 		numWorkers = len(intervals)
+	}
+	if numWorkers == 1 {
+		for _, iv := range intervals {
+			it, itErr := snap.NewIter(ctx, storage.IterOptions{
+				LowerBound: iv.first,
+				UpperBound: inclusiveEndToUpperBound(iv.last),
+			})
+			if itErr != nil {
+				return itErr
+			}
+			rows := 0
+			stopped := false
+			for it.First(); it.Valid(); it.Next() {
+				rows++
+				if rows&255 == 0 && ctx.Err() != nil {
+					_ = it.Close()
+					return ctx.Err()
+				}
+				_, docID, ok := storage.DecodeDocKey(it.Key())
+				if !ok {
+					continue
+				}
+				payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
+				if decErr != nil {
+					continue
+				}
+				if !callback(0, docID, payload) {
+					stopped = true
+					break
+				}
+			}
+			iterErr := it.Error()
+			_ = it.Close()
+			if iterErr != nil {
+				return iterErr
+			}
+			if stopped {
+				break
+			}
+		}
+		return ctx.Err()
 	}
 
 	var nextIdx atomic.Uint32
@@ -1917,8 +1957,15 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	}
 
 	backfillChunkSize := 500
+	if storage.IsLowMemoryProfile(s.engine.MemoryProfile()) {
+		backfillChunkSize = 200
+	}
 	if specType == IndexTypeVector {
-		backfillChunkSize = 128
+		if storage.IsLowMemoryProfile(s.engine.MemoryProfile()) {
+			backfillChunkSize = 64
+		} else {
+			backfillChunkSize = 128
+		}
 	}
 	chunkDocIDs := make([]string, 0, backfillChunkSize)
 

@@ -449,51 +449,52 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 
 // EncodeWALArchiveSegmentBytes serializes a slice of encoded ReplRecords into zstd-compressed .lwal.zst bytes
 // (optionally wrapped in chunked AES-256-GCM "LENC" when encKey is non-empty).
+// Strictly uses low-memory single-threaded zstd (1 MiB window) and guarantees encoder/encryptor Close on all paths.
 func EncodeWALArchiveSegmentBytes(encodedRecords [][]byte, encKey []byte) ([]byte, error) {
 	var rawBuf bytes.Buffer
 	var dst io.Writer = &rawBuf
 	var ew io.WriteCloser
+	ewClosed := false
 	if len(encKey) > 0 {
 		var err error
 		ew, err = objstore.NewEncryptWriter(&rawBuf, encKey, objstore.DefaultChunkSz)
 		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			if ew != nil && !ewClosed {
+				_ = ew.Close()
+			}
+		}()
 		dst = ew
 	}
 
-	zw, err := zstd.NewWriter(dst)
+	zw, err := zstd.NewWriter(dst, storage.ZstdEncoderOptions("low", true)...)
 	if err != nil {
-		if ew != nil {
-			_ = ew.Close()
-		}
 		return nil, err
 	}
+	zwClosed := false
+	defer func() {
+		if !zwClosed {
+			_ = zw.Close()
+		}
+	}()
 	var lenBuf [4]byte
 	for _, rec := range encodedRecords {
 		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(rec)))
 		if _, err := zw.Write(lenBuf[:]); err != nil {
-			_ = zw.Close()
-			if ew != nil {
-				_ = ew.Close()
-			}
 			return nil, err
 		}
 		if _, err := zw.Write(rec); err != nil {
-			_ = zw.Close()
-			if ew != nil {
-				_ = ew.Close()
-			}
 			return nil, err
 		}
 	}
+	zwClosed = true
 	if err := zw.Close(); err != nil {
-		if ew != nil {
-			_ = ew.Close()
-		}
 		return nil, err
 	}
 	if ew != nil {
+		ewClosed = true
 		if err := ew.Close(); err != nil {
 			return nil, err
 		}
@@ -560,7 +561,7 @@ func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string)
 	if err != nil {
 		return nil, fmt.Errorf("%w: failed decrypting WAL segment '%s': %v", ErrCorruptedData, label, err)
 	}
-	zr, err := zstd.NewReader(decSrc)
+	zr, err := zstd.NewReader(decSrc, storage.ZstdDecoderOptions()...)
 	if err != nil {
 		return nil, err
 	}

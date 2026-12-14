@@ -190,7 +190,7 @@ func applyEnvConfig(cfg *Config) {
 		slog.Warn("LUNADB_ADMIN_PASSWORD not set; using default bootstrap password for initial setup")
 	}
 
-	// Optional memory profile preset ("low" / "serverless" / "default") applied BEFORE explicit MiB overrides.
+	// Optional memory profile preset ("low" / "serverless" / "balanced" / "pro" / "high" / "business" / "default") applied BEFORE explicit MiB overrides.
 	if profEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LUNADB_MEMORY_PROFILE"))); profEnv != "" {
 		switch profEnv {
 		case "low", "serverless":
@@ -201,13 +201,13 @@ func applyEnvConfig(cfg *Config) {
 			cfg.MaxQueryMemoryMB = 16
 			cfg.MinFreeDiskMB = 64
 			cfg.ReplHotWindowRecords = 2048
-		case "pro":
-			cfg.MemoryProfile = "pro"
+		case "balanced", "pro":
+			cfg.MemoryProfile = profEnv
 			cfg.CacheSizeMB = 64
 			cfg.MemTableSizeMB = 16
 			cfg.ReplHotWindowRecords = 16384
-		case "business":
-			cfg.MemoryProfile = "business"
+		case "high", "business":
+			cfg.MemoryProfile = profEnv
 			cfg.CacheSizeMB = 256
 			cfg.MemTableSizeMB = 32
 			cfg.ReplHotWindowRecords = 65536

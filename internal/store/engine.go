@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -32,6 +34,7 @@ type EngineOptions struct {
 	MemTableSizeBytes   uint64
 	MaxOpenFiles        int
 	MinFreeDiskBytes    uint64
+	MemoryProfile       string
 	Role                NodeRole
 	ReplicationEnabled  bool
 	LeaseRequired       bool
@@ -49,6 +52,8 @@ type RuntimeQuota struct {
 	MaxQueryMemoryMB int64 `json:"max_query_memory_mb"`
 	MaxWatchStreams  int   `json:"max_watch_streams,omitempty"`
 	ReadOnly         bool  `json:"read_only"`
+	GoMemLimitBytes  int64 `json:"gomemlimit_bytes,omitempty"`
+	GoMaxProcs       int   `json:"gomaxprocs,omitempty"`
 }
 
 type suspendedState struct {
@@ -386,6 +391,7 @@ func InitEngine(opts EngineOptions) error {
 		MemTableSizeBytes: opts.MemTableSizeBytes,
 		MaxOpenFiles:      opts.MaxOpenFiles,
 		MinFreeDiskBytes:  opts.MinFreeDiskBytes,
+		MemoryProfile:     opts.MemoryProfile,
 	}
 	engStorage, err := storage.OpenPebble(pOpts)
 	if err != nil {
@@ -931,10 +937,24 @@ func (e *Engine) IsFenced() bool {
 	return false
 }
 
-// SetQuota atomically hot-reloads runtime resource quotas.
+// MemoryProfile returns the normalized memory profile configured on the engine.
+func (e *Engine) MemoryProfile() string {
+	if e == nil {
+		return "default"
+	}
+	return storage.NormalizeMemoryProfile(e.opts.MemoryProfile)
+}
+
+// SetQuota atomically hot-reloads runtime resource quotas (including live GOMEMLIMIT/GOMAXPROCS adjustments when supplied).
 func (e *Engine) SetQuota(q RuntimeQuota) {
 	cp := q
 	e.quotaPtr.Store(&cp)
+	if cp.GoMemLimitBytes > 0 {
+		debug.SetMemoryLimit(cp.GoMemLimitBytes)
+	}
+	if cp.GoMaxProcs > 0 {
+		runtime.GOMAXPROCS(cp.GoMaxProcs)
+	}
 	e.rateMu.Lock()
 	if cp.MaxOpsPerSec > 0 {
 		e.rateTokens = float64(cp.MaxOpsPerSec)

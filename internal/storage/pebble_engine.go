@@ -78,7 +78,118 @@ type PebbleOptions struct {
 	MemTableSizeBytes uint64
 	MaxOpenFiles      int
 	MinFreeDiskBytes  uint64
+	MemoryProfile     string
 	ReadOnly          bool
+}
+
+var (
+	activeMemoryProfileMu sync.RWMutex
+	activeMemoryProfile   = "default"
+)
+
+// NormalizeMemoryProfile canonicalizes a LUNADB_MEMORY_PROFILE string.
+func NormalizeMemoryProfile(profile string) string {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "low", "serverless":
+		return "low"
+	case "balanced", "pro":
+		return "balanced"
+	case "high", "business":
+		return "high"
+	default:
+		return "default"
+	}
+}
+
+// IsLowMemoryProfile reports whether profile corresponds to constrained serverless/free containers ("low" or "serverless").
+func IsLowMemoryProfile(profile string) bool {
+	return NormalizeMemoryProfile(profile) == "low"
+}
+
+// SetActiveMemoryProfile records the active process memory profile for profile-aware archival helpers.
+func SetActiveMemoryProfile(profile string) {
+	norm := NormalizeMemoryProfile(profile)
+	activeMemoryProfileMu.Lock()
+	activeMemoryProfile = norm
+	activeMemoryProfileMu.Unlock()
+}
+
+// ActiveMemoryProfile returns the current process memory profile.
+func ActiveMemoryProfile() string {
+	activeMemoryProfileMu.RLock()
+	p := activeMemoryProfile
+	activeMemoryProfileMu.RUnlock()
+	return p
+}
+
+// ComputeCompactionConcurrency computes (min, max) Pebble background compaction workers bounded by
+// effCPUs (runtime.GOMAXPROCS(0)) and LUNADB_MEMORY_PROFILE to prevent CFS CPU throttling on small cgroups.
+func ComputeCompactionConcurrency(profile string, effCPUs int) (int, int) {
+	if effCPUs < 1 {
+		effCPUs = 1
+	}
+	switch NormalizeMemoryProfile(profile) {
+	case "low":
+		return 1, 1
+	case "balanced":
+		maxC := min(2, effCPUs)
+		if maxC < 1 {
+			maxC = 1
+		}
+		return 1, maxC
+	default: // "high", "default"
+		maxC := min(4, max(2, effCPUs/2))
+		minC := min(2, maxC)
+		if minC < 1 {
+			minC = 1
+		}
+		return minC, maxC
+	}
+}
+
+// ComputeParallelScanWorkers bounds parallel query/aggregation/scan workers to effCPUs and profile.
+// In "low" / "serverless" profile it strictly returns 1 to avoid CFS throttling on 0.5 vCPU containers.
+func ComputeParallelScanWorkers(profile string, effCPUs int) int {
+	if effCPUs < 1 {
+		effCPUs = 1
+	}
+	switch NormalizeMemoryProfile(profile) {
+	case "low":
+		return 1
+	case "balanced":
+		return min(4, effCPUs)
+	default:
+		return min(16, effCPUs)
+	}
+}
+
+// ZstdEncoderOptions returns strictly memory-bounded zstd encoder options.
+// PITR WAL archiving and "low"/"serverless" containers always use concurrency=1, lower-mem mode, and 1 MiB window
+// so compression cannot spike heap into cgroup OOMKill.
+func ZstdEncoderOptions(profile string, isPITR bool) []zstd.EOption {
+	if isPITR || IsLowMemoryProfile(profile) {
+		return []zstd.EOption{
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithLowerEncoderMem(true),
+			zstd.WithWindowSize(1 << 20),
+		}
+	}
+	conc := min(2, max(1, runtime.GOMAXPROCS(0)))
+	return []zstd.EOption{
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(conc),
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithWindowSize(2 << 20),
+	}
+}
+
+// ZstdDecoderOptions returns memory-bounded zstd decoder options (concurrency=1, lowmem=true).
+func ZstdDecoderOptions() []zstd.DOption {
+	return []zstd.DOption{
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+	}
 }
 
 // DefaultPebbleOptions returns production defaults matching v2_architecture_blueprint.md.
@@ -194,11 +305,9 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		return nil, fmt.Errorf("storage: failed to create pebble dir: %w", err)
 	}
 
+	SetActiveMemoryProfile(opts.MemoryProfile)
 	cache := pebble.NewCache(opts.CacheSizeBytes)
-	maxCompactions := runtime.NumCPU() / 2
-	if maxCompactions < 4 {
-		maxCompactions = 4
-	}
+	minCompactions, maxCompactions := ComputeCompactionConcurrency(opts.MemoryProfile, runtime.GOMAXPROCS(0))
 	pOpts := &pebble.Options{
 		Cache:                       cache,
 		Comparer:                    NewLunaDBComparer(),
@@ -212,7 +321,7 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		WALBytesPerSync:             0,
 		MaxOpenFiles:                opts.MaxOpenFiles,
 		FormatMajorVersion:          pebble.FormatTableFormatV6,
-		CompactionConcurrencyRange:  func() (int, int) { return 2, maxCompactions },
+		CompactionConcurrencyRange:  func() (int, int) { return minCompactions, maxCompactions },
 		ReadOnly:                    opts.ReadOnly,
 		Logger:                      pebbleSlogLogger{},
 	}
@@ -1008,11 +1117,23 @@ func StreamDirTarZstdWithTerm(srcDir string, w io.Writer, clusterID string, term
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
-	zw, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	zw, err := zstd.NewWriter(w, ZstdEncoderOptions(ActiveMemoryProfile(), false)...)
 	if err != nil {
 		return nil, err
 	}
+	zwClosed := false
+	defer func() {
+		if !zwClosed {
+			_ = zw.Close()
+		}
+	}()
 	tw := tar.NewWriter(zw)
+	twClosed := false
+	defer func() {
+		if !twClosed {
+			_ = tw.Close()
+		}
+	}()
 
 	manifest := &BackupManifest{
 		FormatVersion: 2,
@@ -1091,10 +1212,13 @@ func StreamDirTarZstdWithTerm(srcDir string, w io.Writer, clusterID string, term
 		_ = zw.Close()
 		return nil, err
 	}
+	twClosed = true
 	if err := tw.Close(); err != nil {
+		zwClosed = true
 		_ = zw.Close()
 		return nil, err
 	}
+	zwClosed = true
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
@@ -1107,7 +1231,7 @@ func ExtractAndVerifyTarZstd(r io.Reader, destDir string) (*BackupManifest, erro
 	if err := os.MkdirAll(destDir, 0750); err != nil {
 		return nil, err
 	}
-	zr, err := zstd.NewReader(r)
+	zr, err := zstd.NewReader(r, ZstdDecoderOptions()...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid zstd stream: %v", ErrCorruptedData, err)
 	}

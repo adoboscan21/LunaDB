@@ -367,14 +367,17 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 
 		// Framing-safe dynamic ops/sec rate-limiter: consumes the exact command payload before returning
 		// ERR_RATE_LIMITED (retryable=true) so the persistent TLS connection stays 100% synchronized.
-		if eng := store.GetEngine(); eng != nil {
-			if rlErr := eng.CheckRateLimit(); rlErr != nil {
-				if dErr := protocol.DiscardCommandPayload(wr, cmdType); dErr != nil {
-					slog.Warn("Closing connection due to payload read error during rate limit", "remote_addr", remoteAddr, "error", dErr)
-					return
+		// CmdRollback is explicitly exempted so aborting an active transaction can never be blocked by ops/sec quotas.
+		if cmdType != protocol.CmdRollback {
+			if eng := store.GetEngine(); eng != nil {
+				if rlErr := eng.CheckRateLimit(); rlErr != nil {
+					if dErr := protocol.DiscardCommandPayload(wr, cmdType); dErr != nil {
+						slog.Warn("Closing connection due to payload read error during rate limit", "remote_addr", remoteAddr, "error", dErr)
+						return
+					}
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", rlErr), rlErr)
+					continue
 				}
-				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", rlErr), rlErr)
-				continue
 			}
 		}
 

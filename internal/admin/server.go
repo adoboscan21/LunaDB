@@ -88,6 +88,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/health", cs.handleHealth)
 	mux.HandleFunc("/admin/usage", cs.handleUsage)
 	mux.HandleFunc("/admin/quota", cs.handleQuota)
 	mux.HandleFunc("/admin/suspend", cs.handleSuspend)
@@ -179,6 +180,28 @@ func requireMethod(w http.ResponseWriter, r *http.Request, expected string) bool
 	return true
 }
 
+func (cs *ControlServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	susp, suspReason, _ := eng.IsSuspended()
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"cluster_id":     eng.ClusterID(),
+		"role":           string(eng.Role()),
+		"term":           eng.Term(),
+		"last_lsn":       eng.LastLSN(),
+		"fenced":         eng.IsFenced(),
+		"suspended":      susp,
+		"suspend_reason": suspReason,
+	})
+}
+
 func (cs *ControlServer) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
@@ -237,7 +260,7 @@ func (cs *ControlServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
-	if q.MaxDiskBytes < 0 || q.MaxConns < 0 || q.MaxOpsPerSec < 0 || q.MaxQueryMemoryMB < 0 || q.MaxWatchStreams < 0 {
+	if q.MaxDiskBytes < 0 || q.MaxConns < 0 || q.MaxOpsPerSec < 0 || q.MaxQueryMemoryMB < 0 || q.MaxWatchStreams < 0 || q.GoMemLimitBytes < 0 || q.GoMaxProcs < 0 {
 		writeAdminErr(w, http.StatusBadRequest, "quota limits must be non-negative")
 		return
 	}
@@ -249,6 +272,8 @@ func (cs *ControlServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 		"max_query_memory_mb", q.MaxQueryMemoryMB,
 		"max_watch_streams", q.MaxWatchStreams,
 		"read_only", q.ReadOnly,
+		"gomemlimit_bytes", q.GoMemLimitBytes,
+		"gomaxprocs", q.GoMaxProcs,
 	)
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,

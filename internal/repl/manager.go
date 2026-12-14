@@ -509,6 +509,7 @@ func (m *Manager) ArchiveOnce() {
 	term := eng.Term()
 	clusterID := eng.ClusterID()
 	const maxRecordsPerSegment = 4096
+	const maxSegmentRawBytes = 4 << 20 // 4 MiB per archived segment to bound peak memory under low-memory cgroups
 	var lastArchived uint64
 
 	for {
@@ -524,40 +525,57 @@ func (m *Manager) ArchiveOnce() {
 			break
 		}
 		var rawRecords [][]byte
+		var rawBytes int
 		var minLSN, maxLSN uint64
 		for it.First(); it.Valid() && len(rawRecords) < maxRecordsPerSegment; it.Next() {
 			lsn, ok := storage.DecodeReplLSN(it.Key())
 			if !ok {
 				continue
 			}
+			val := it.Value()
+			if len(rawRecords) > 0 && rawBytes+len(val) > maxSegmentRawBytes {
+				break
+			}
 			if minLSN == 0 {
 				minLSN = lsn
 			}
 			maxLSN = lsn
-			rawRecords = append(rawRecords, append([]byte(nil), it.Value()...))
+			rawRecords = append(rawRecords, append([]byte(nil), val...))
+			rawBytes += len(val)
 		}
 		_ = it.Close()
 
 		if len(rawRecords) == 0 {
 			break
 		}
+		segBytes, encErr := store.EncodeWALArchiveSegmentBytes(rawRecords, encKey)
+		if encErr != nil {
+			slog.Warn("PITR WAL segment encoding failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", encErr)
+			break
+		}
+		rawRecords = nil // Release raw record buffers immediately after encoding
+		ext := ".lwal.zst"
+		if len(encKey) > 0 {
+			ext = ".lwal.zst.enc"
+		}
+		var segFileName string
+		if term > 0 {
+			segFileName = fmt.Sprintf("term_%08d_lsn_%016d_%016d%s", term, minLSN, maxLSN, ext)
+		} else {
+			segFileName = fmt.Sprintf("lsn_%016d_%016d%s", minLSN, maxLSN, ext)
+		}
 		if archDir != "" {
-			if _, err := store.WriteWALArchiveSegmentEx(archDir, term, minLSN, maxLSN, rawRecords, encKey); err != nil {
-				slog.Warn("Local PITR WAL archive segment write failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", err)
+			if mkErr := os.MkdirAll(archDir, 0750); mkErr != nil {
+				slog.Warn("Local PITR WAL archive dir creation failed", "archive_dir", archDir, "error", mkErr)
+				break
+			}
+			if wErr := storage.AtomicWriteFile(filepath.Join(archDir, segFileName), segBytes, 0640); wErr != nil {
+				slog.Warn("Local PITR WAL archive segment write failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", wErr)
 				break
 			}
 		}
 		if objClient != nil {
-			segBytes, encErr := store.EncodeWALArchiveSegmentBytes(rawRecords, encKey)
-			if encErr != nil {
-				slog.Warn("S3 PITR WAL segment encoding failed", "min_lsn", minLSN, "max_lsn", maxLSN, "error", encErr)
-				break
-			}
-			ext := ".lwal.zst"
-			if len(encKey) > 0 {
-				ext = ".lwal.zst.enc"
-			}
-			s3Key := objClient.JoinKey(path.Join("wal", clusterID, fmt.Sprintf("term_%08d_lsn_%016d_%016d%s", term, minLSN, maxLSN, ext)))
+			s3Key := objClient.JoinKey(path.Join("wal", clusterID, segFileName))
 			upCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			upErr := objClient.PutObject(upCtx, s3Key, segBytes, "application/octet-stream")
 			cancel()
@@ -568,7 +586,7 @@ func (m *Manager) ArchiveOnce() {
 		}
 		m.archivedLSN.Store(maxLSN)
 		lastArchived = maxLSN
-		if len(rawRecords) < maxRecordsPerSegment {
+		if maxLSN >= durableWatermark {
 			break
 		}
 	}

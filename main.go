@@ -608,6 +608,7 @@ func main() {
 		MemTableSizeBytes:   uint64(cfg.MemTableSizeMB) << 20,
 		MaxOpenFiles:        cfg.MaxOpenFiles,
 		MinFreeDiskBytes:    cfg.MinFreeDiskMB << 20,
+		MemoryProfile:       cfg.MemoryProfile,
 		Role:                store.NodeRole(cfg.Role),
 		ReplicationEnabled:  cfg.ReplEnabled || cfg.WALArchiveDir != "" || s3Client != nil,
 		LeaseRequired:       false, // Armed right before opening the client TCP listener so local pre-listener bootstrap & PITR restores succeed cleanly.

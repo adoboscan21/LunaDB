@@ -1417,13 +1417,11 @@ func (h *ConnectionHandler) streamAggregationsLockFree(budget *queryBudget, colS
 		return nil, err
 	}
 
-	maxWorkers := runtime.GOMAXPROCS(0)
-	if maxWorkers < 1 {
-		maxWorkers = 1
+	memProfile := "default"
+	if eng := store.GetEngine(); eng != nil {
+		memProfile = eng.MemoryProfile()
 	}
-	if maxWorkers > 16 {
-		maxWorkers = 16
-	}
+	maxWorkers := storage.ComputeParallelScanWorkers(memProfile, runtime.GOMAXPROCS(0))
 	// Pre-allocate independent per-worker maps & reusable scratch buffers -> ZERO lock contention and ZERO workerID collision!
 	workerMaps := make([]map[string]*aggAccumulator, maxWorkers)
 	workerBufs := make([][]byte, maxWorkers)
