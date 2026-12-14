@@ -993,7 +993,7 @@ func (e *Engine) addLiveWriteDelta(delta int64) {
 }
 
 // CheckWritable verifies the node can execute mutations (including space-freeing deletes/compactions).
-// Does NOT enforce MaxDiskBytes so tenants over disk quota can still delete records/collections and compact!
+// Does NOT enforce MaxDiskBytes or full growth MinFreeDiskBytes so tenants at disk full can delete records/collections and compact!
 func (e *Engine) CheckWritable() error {
 	if err := e.CheckActive(); err != nil {
 		return err
@@ -1010,16 +1010,22 @@ func (e *Engine) CheckWritable() error {
 		obs.Global.QuotaRejections.Add(1)
 		return &QuotaExceededError{Resource: "write_access", Reason: "read_only_enforced"}
 	}
+	if _, err := e.Storage(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// CheckQuotaForGrowth verifies CheckWritable(), OS MinFreeDiskBytes safety cushion, AND RuntimeQuota.MaxDiskBytes on space-growing writes.
+func (e *Engine) CheckQuotaForGrowth() error {
+	if err := e.CheckWritable(); err != nil {
+		return err
+	}
 	s, err := e.Storage()
 	if err != nil {
 		return err
 	}
-	return s.CheckDiskSpace()
-}
-
-// CheckQuotaForGrowth verifies CheckWritable() AND enforces RuntimeQuota.MaxDiskBytes on space-growing writes.
-func (e *Engine) CheckQuotaForGrowth() error {
-	if err := e.CheckWritable(); err != nil {
+	if err := s.CheckDiskSpace(); err != nil {
 		return err
 	}
 	q := e.GetQuota()

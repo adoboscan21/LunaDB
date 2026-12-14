@@ -499,8 +499,23 @@ func resolveRuntimeSubdir(dataDir, explicitOverride, subName string) string {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(runServerHealthcheck())
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			os.Exit(runServerHealthcheck())
+		case "admin-scrub":
+			os.Exit(runServerAdminScrub())
+		case "admin-usage":
+			os.Exit(runServerAdminUsage())
+		case "verify-pitr":
+			os.Exit(runVerifyLocalPITR(os.Args[2:]))
+		case "local-create-repl-user":
+			os.Exit(runLocalCreateReplUser(os.Args[2:]))
+		case "local-root-backup":
+			os.Exit(runLocalRootBackup())
+		case "local-root-compact":
+			os.Exit(runLocalRootCompact())
+		}
 	}
 	// --- 1. Configuration & Rotating Structured Logger ---
 	_ = godotenv.Load()

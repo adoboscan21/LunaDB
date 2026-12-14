@@ -103,12 +103,13 @@ type pebbleEngine struct {
 	minFreeDiskBytes uint64
 	closed           atomic.Bool
 
-	// Cached disk-space watermark check to avoid calling statfs on every single write.
-	diskCheckMu      sync.Mutex
-	lastDiskCheck    time.Time
-	lastFreeBytes    uint64
-	diskConstrained  atomic.Bool
-	writeOpsCounter  atomic.Uint64
+	// Cached disk-space watermark check to avoid calling statfs on every tiny write while bounding burst drift to <= 256 KiB.
+	diskCheckMu         sync.Mutex
+	lastDiskCheck       time.Time
+	lastFreeBytes       uint64
+	diskConstrained     atomic.Bool
+	writeOpsCounter     atomic.Uint64
+	bytesSinceDiskCheck atomic.Uint64
 }
 
 // OpenPebble opens or creates a v2 Pebble storage engine in opts.DataDir.
@@ -387,13 +388,14 @@ func (e *pebbleEngine) refreshDiskSpace(force bool) uint64 {
 	}
 	e.diskCheckMu.Lock()
 	defer e.diskCheckMu.Unlock()
-	if !force && time.Since(e.lastDiskCheck) < time.Second {
+	if !force && time.Since(e.lastDiskCheck) < 250*time.Millisecond {
 		return e.lastFreeBytes
 	}
 	free, err := FreeDiskBytes(e.dataDir)
 	if err == nil {
 		e.lastFreeBytes = free
 		e.lastDiskCheck = time.Now()
+		e.bytesSinceDiskCheck.Store(0)
 		e.diskConstrained.Store(free < e.minFreeDiskBytes)
 	}
 	return e.lastFreeBytes
@@ -414,13 +416,39 @@ func (e *pebbleEngine) CheckDiskSpace() error {
 		}
 		return nil
 	}
-	if e.writeOpsCounter.Add(1)&511 == 0 {
-		free := e.refreshDiskSpace(false)
+	forceBytes := e.bytesSinceDiskCheck.Load() >= 256*1024
+	if forceBytes || e.writeOpsCounter.Add(1)&31 == 0 {
+		free := e.refreshDiskSpace(forceBytes)
 		if free < e.minFreeDiskBytes {
 			return fmt.Errorf("%w: free=%d bytes < min=%d bytes", ErrDiskFull, free, e.minFreeDiskBytes)
 		}
 	}
 	return nil
+}
+
+func (e *pebbleEngine) checkDiskSpaceForBatch(batchBytes int, hasGrowth bool) error {
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	if e.minFreeDiskBytes == 0 {
+		return nil
+	}
+	if batchBytes > 0 {
+		e.bytesSinceDiskCheck.Add(uint64(batchBytes))
+	}
+	if !hasGrowth {
+		// Space-reclaiming Delete / DeleteRange batches are permitted inside the reserved minFreeDiskBytes cushion
+		// as long as >= 64 KiB of emergency WAL headroom remains so operators can drop collections and compact.
+		const emergencyReclaimFloor = 64 * 1024
+		if e.diskConstrained.Load() {
+			free := e.refreshDiskSpace(true)
+			if free < emergencyReclaimFloor {
+				return fmt.Errorf("%w: free=%d bytes < emergency_reclaim_floor=%d bytes", ErrDiskFull, free, emergencyReclaimFloor)
+			}
+		}
+		return nil
+	}
+	return e.CheckDiskSpace()
 }
 
 func (e *pebbleEngine) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
@@ -710,15 +738,26 @@ func (s *pebbleSnapshot) Close() error {
 // --- WriteBatch wrapper ---
 
 type pebbleBatch struct {
-	engine  *pebbleEngine
-	batch   *pebble.Batch
-	indexed bool
-	closed  atomic.Bool
+	engine    *pebbleEngine
+	batch     *pebble.Batch
+	indexed   bool
+	hasGrowth bool
+	closed    atomic.Bool
+}
+
+func isUserGrowthNamespace(key []byte) bool {
+	if len(key) == 0 {
+		return false
+	}
+	return key[0] != NSMeta && key[0] != NSRepl
 }
 
 func (b *pebbleBatch) Set(key, value []byte) error {
 	if b.batch == nil || b.closed.Load() {
 		return ErrEngineClosed
+	}
+	if isUserGrowthNamespace(key) {
+		b.hasGrowth = true
 	}
 	return b.batch.Set(key, value, nil)
 }
@@ -726,6 +765,9 @@ func (b *pebbleBatch) Set(key, value []byte) error {
 func (b *pebbleBatch) Merge(key, value []byte) error {
 	if b.batch == nil || b.closed.Load() {
 		return ErrEngineClosed
+	}
+	if isUserGrowthNamespace(key) {
+		b.hasGrowth = true
 	}
 	return b.batch.Merge(key, value, nil)
 }
@@ -844,14 +886,21 @@ func (b *pebbleBatch) Commit(ctx context.Context, sync SyncMode) error {
 	if b.batch == nil || b.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := b.engine.CheckDiskSpace(); err != nil {
+	if err := b.engine.checkDiskSpaceForBatch(b.batch.Len(), b.hasGrowth); err != nil {
 		return err
 	}
 	wo := pebble.Sync
 	if sync == SyncNoSync {
 		wo = pebble.NoSync
 	}
-	return b.batch.Commit(wo)
+	if err := b.batch.Commit(wo); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no space left on device") {
+			b.engine.diskConstrained.Store(true)
+			return fmt.Errorf("%w: %v", ErrDiskFull, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (b *pebbleBatch) Close() error {

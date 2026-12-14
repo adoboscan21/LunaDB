@@ -95,6 +95,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 	mux.HandleFunc("/admin/checkpoint", cs.handleCheckpoint)
 	mux.HandleFunc("/admin/promote", cs.handlePromote)
 	mux.HandleFunc("/admin/lease", cs.handleLease)
+	mux.HandleFunc("/admin/scrub", cs.handleScrub)
 
 	cs.srv = &http.Server{
 		Handler:           mux,
@@ -606,4 +607,25 @@ func (cs *ControlServer) handleLease(w http.ResponseWriter, r *http.Request) {
 		"fenced":   eng.IsFenced(),
 		"last_lsn": eng.LastLSN(),
 	})
+}
+
+func (cs *ControlServer) handleScrub(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	rep, err := store.ScrubEngineBijectiveIntegrity(r.Context(), eng)
+	if err != nil {
+		writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("bijective scrub failed: %v", err))
+		return
+	}
+	status := http.StatusOK
+	if !rep.OK {
+		status = http.StatusConflict
+	}
+	writeAdminJSON(w, status, rep)
 }

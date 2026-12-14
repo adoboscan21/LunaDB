@@ -12,6 +12,7 @@ COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-server . && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-client ./cmd/client && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb ./cmd/lunadb && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-api ./cmd/api
 
 # ==============================================================================
@@ -145,6 +146,7 @@ WORKDIR /data
 
 COPY --from=builder /out/lunadb-server /usr/local/bin/lunadb-server
 COPY --from=builder /out/lunadb-client /usr/local/bin/lunadb-client
+COPY --from=builder /out/lunadb /usr/local/bin/lunadb
 
 USER lunadb:lunadb
 
