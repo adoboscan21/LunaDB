@@ -2208,6 +2208,8 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 	ctx := context.Background()
 	unlockStripes := s.engine.LockAllStripes()
 	defer unlockStripes()
+	s.vecMu.Lock()
+	defer s.vecMu.Unlock()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 
@@ -2258,6 +2260,9 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 	}
 	if err := tb.Commit(ctx); err != nil {
 		return err
+	}
+	if spec.EffectiveType() == IndexTypeVector && s.engine.vecCache != nil {
+		s.engine.vecCache.Clear()
 	}
 	s.indexes = candidateIndexes
 	delete(s.statsByIdx, spec.ID)

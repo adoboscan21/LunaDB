@@ -78,12 +78,14 @@ func recordWireError(r io.Reader, err error) {
 
 // ConnectionHandler manages a single client connection, including authentication, permissions, and active TX.
 type ConnectionHandler struct {
-	CollectionManager    *store.CollectionManager
-	ActivityUpdater      ActivityUpdater
-	IsAuthenticated      bool
-	AuthenticatedUser    string
-	AuthGeneration       uint64
-	TokenExpiresAt       time.Time
+	CollectionManager         *store.CollectionManager
+	ActivityUpdater           ActivityUpdater
+	IsAuthenticated           bool
+	AuthenticatedUser         string
+	AuthGeneration            uint64
+	AuthViaToken              bool
+	AuthenticatedPasswordHash string
+	TokenExpiresAt            time.Time
 	IsLocalhostConn      bool
 	IsRoot               bool
 	Permissions          map[string]string
@@ -113,6 +115,8 @@ func (h *ConnectionHandler) Reset() {
 	h.IsAuthenticated = false
 	h.AuthenticatedUser = ""
 	h.AuthGeneration = 0
+	h.AuthViaToken = false
+	h.AuthenticatedPasswordHash = ""
 	h.TokenExpiresAt = time.Time{}
 	h.IsLocalhostConn = false
 	h.IsRoot = false

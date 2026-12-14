@@ -800,7 +800,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 		if isLoopbackHealthHost(hostKey) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"status":  "ok",
-				"version": "2.1.0",
+				"version": "3.0.0",
 				"mode":    "multi_tenant",
 			})
 			return
@@ -817,7 +817,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	version := sh.ServerVersion
 	if version == "" {
-		version = "2.1.0"
+		version = "3.0.0"
 	}
 	role := sh.Role
 	if role == "" {

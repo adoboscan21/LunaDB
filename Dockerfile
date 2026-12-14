@@ -20,6 +20,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-
 # ==============================================================================
 FROM alpine:3.21 AS api
 
+LABEL org.opencontainers.image.title="lunadb-api" \
+      org.opencontainers.image.version="3.0.0" \
+      org.opencontainers.image.licenses="LicenseRef-BSL-1.1"
+
 RUN apk add --no-cache ca-certificates openssl su-exec && \
     addgroup -g 1000 lunadb && \
     adduser -D -u 1000 -G lunadb -h /app -s /sbin/nologin lunadb && \
@@ -50,10 +54,15 @@ RUN printf '%s\n' \
     '  trap '\''rm -f "${TMP_KEY}" "${TMP_CRT}"'\'' EXIT INT TERM' \
     '  OLD_UMASK="$(umask)"' \
     '  umask 077' \
-    '  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \' \
+    '  if ! OPENSSL_ERR="$(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \' \
     '    -keyout "${TMP_KEY}" -out "${TMP_CRT}" \' \
     '    -days 365 -subj "/CN=lunadb-api" \' \
-    '    -addext "subjectAltName = DNS:localhost,DNS:lunadb-api,IP:127.0.0.1,IP:::1" 2>/dev/null' \
+    '    -addext "subjectAltName = DNS:localhost,DNS:lunadb-api,IP:127.0.0.1,IP:::1" 2>&1)"; then' \
+    '    umask "${OLD_UMASK}"' \
+    '    echo "[api-entrypoint] ERROR: openssl failed to generate TLS certificates:" >&2' \
+    '    printf "%s\n" "${OPENSSL_ERR}" >&2' \
+    '    exit 1' \
+    '  fi' \
     '  umask "${OLD_UMASK}"' \
     '  chmod 0600 "${TMP_KEY}"' \
     '  chmod 0644 "${TMP_CRT}"' \
@@ -83,6 +92,10 @@ CMD ["lunadb-api"]
 # Stage 3: Default Hardened Database Server Target (--target server)
 # ==============================================================================
 FROM alpine:3.21 AS server
+
+LABEL org.opencontainers.image.title="lunadb-server" \
+      org.opencontainers.image.version="3.0.0" \
+      org.opencontainers.image.licenses="LicenseRef-BSL-1.1"
 
 RUN apk add --no-cache ca-certificates openssl su-exec && \
     addgroup -g 1000 lunadb && \

@@ -153,8 +153,34 @@ func SyncReplicaAuthState() {
 }
 
 func currentAuthGeneration() uint64 {
-	if eng := store.GetEngine(); eng != nil && lastSyncedAuthEngine.Load() != eng {
-		return SyncAuthGenerationFromDisk()
+	eng := store.GetEngine()
+	if eng != nil {
+		if lastSyncedAuthEngine.Load() != eng {
+			return SyncAuthGenerationFromDisk()
+		}
+		if eng.IsReplica() {
+			if st, err := eng.Storage(); err == nil && st != nil {
+				var diskGen uint64
+				_, _ = st.View(context.Background(), authGenerationMetaKey(), func(val []byte) error {
+					if len(val) == 8 {
+						diskGen = binary.BigEndian.Uint64(val)
+					}
+					return nil
+				})
+				if diskGen > atomic.LoadUint64(&globalAuthGeneration) {
+					for {
+						cur := atomic.LoadUint64(&globalAuthGeneration)
+						if diskGen <= cur {
+							break
+						}
+						if atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, diskGen) {
+							clearAuthVerifyCache()
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	return atomic.LoadUint64(&globalAuthGeneration)
 }
@@ -475,6 +501,15 @@ func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 	if h.AuthGeneration == currGen {
 		return true
 	}
+	// Generation-bound Fast-Auth Bearer tokens are revoked cluster-wide when BumpAuthGeneration() fires!
+	if h.AuthViaToken {
+		h.IsAuthenticated = false
+		h.IsRoot = false
+		h.AuthViaToken = false
+		h.TokenExpiresAt = time.Time{}
+		clear(h.Permissions)
+		return false
+	}
 
 	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
 	userDataBytes, found := sysCol.Get(globalconst.UserPrefix + h.AuthenticatedUser)
@@ -496,6 +531,13 @@ func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 	if storedUserInfo.IsRoot && (!h.IsLocalhostConn || disableRemoteRoot.Load()) {
 		h.IsAuthenticated = false
 		h.IsRoot = false
+		clear(h.Permissions)
+		return false
+	}
+	if h.AuthenticatedPasswordHash != "" && storedUserInfo.PasswordHash != h.AuthenticatedPasswordHash {
+		h.IsAuthenticated = false
+		h.IsRoot = false
+		h.AuthenticatedPasswordHash = ""
 		clear(h.Permissions)
 		return false
 	}
@@ -583,6 +625,8 @@ func (h *ConnectionHandler) handleAuthenticate(r io.Reader, conn net.Conn) {
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = username
 	h.IsRoot = storedUserInfo.IsRoot
+	h.AuthViaToken = false
+	h.AuthenticatedPasswordHash = storedUserInfo.PasswordHash
 	h.TokenExpiresAt = time.Time{}
 	h.Permissions = copyPermissionsMap(h.Permissions, storedUserInfo.Permissions)
 	h.AuthGeneration = currentAuthGeneration()

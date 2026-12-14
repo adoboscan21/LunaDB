@@ -18,7 +18,7 @@ func (c *cli) negotiateHelloQuiet(database string) error {
 	payload, err := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 2,
 		ClientName:      "lunadb-cli",
-		ClientVersion:   "2.1.0",
+		ClientVersion:   "3.0.0",
 		Database:        database,
 		Capabilities:    protocol.ServerCapabilitiesV2,
 	})
@@ -59,7 +59,7 @@ func (c *cli) handleHello(_ string) error {
 	payload, err := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 2,
 		ClientName:      "lunadb-cli",
-		ClientVersion:   "2.1.0",
+		ClientVersion:   "3.0.0",
 		Capabilities:    protocol.ServerCapabilitiesV2,
 	})
 	if err != nil {

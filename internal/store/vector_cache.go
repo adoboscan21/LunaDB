@@ -123,6 +123,11 @@ func (c *vecPageCache) PutOwnedString(keyStr string, ownedVal []byte, commitSeq 
 
 	sh.mu.Lock()
 	if prev, existed := sh.items[keyStr]; existed {
+		// Never overwrite a newer committed MVCC version with a stale snapshot read-fill!
+		if prev.commitSeq > commitSeq {
+			sh.mu.Unlock()
+			return
+		}
 		sh.usedBytes -= int64(len(keyStr) + len(prev.val) + vecCacheEntryOvh)
 		delete(sh.items, keyStr)
 	}
@@ -218,10 +223,14 @@ func (v *vecSnapCachedView) View(ctx context.Context, key []byte, fn func(val []
 	if err != nil || !found {
 		return false, err
 	}
-	// Warm cold cache after restart only when no vector mutation holds s.vecMu, tagging with current nextSeq watermark.
-	if fillCopy != nil && v.store.vecMu.TryLock() {
-		fillSeq := v.store.engine.nextSeq.Load()
-		v.cache.PutOwnedString(string(key), fillCopy, fillSeq)
+	// Warm cold cache after restart ONLY when no vector mutation holds s.vecMu AND no commits have advanced
+	// engine.nextSeq past v.readSeq since v.snap was opened; stamp strictly with v.readSeq (never nextSeq)
+	// so older MVCC snapshots can never poison newer committed HNSW graph pages.
+	if fillCopy != nil && v.readSeq > 0 && v.store.vecMu.TryLock() {
+		curNext := v.store.engine.nextSeq.Load()
+		if v.readSeq+1 >= curNext {
+			v.cache.PutOwnedString(string(key), fillCopy, v.readSeq)
+		}
 		v.store.vecMu.Unlock()
 	}
 	return true, fnErr

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log/slog"
@@ -110,6 +111,18 @@ func run(ctx context.Context, cfg APIConfig) error {
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"h2", "http/1.1"},
 		}
+		if cfg.TLSClientCAPath != "" {
+			caPEM, rErr := os.ReadFile(cfg.TLSClientCAPath)
+			if rErr != nil {
+				return fmt.Errorf("failed to read API client CA '%s': %w", cfg.TLSClientCAPath, rErr)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return fmt.Errorf("failed to parse PEM certificates from API client CA '%s'", cfg.TLSClientCAPath)
+			}
+			tlsCfg.ClientCAs = pool
+			tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		}
 	}
 
 	gw, err := httpapi.StartGateway(httpapi.GatewayConfig{
@@ -151,10 +164,10 @@ func run(ctx context.Context, cfg APIConfig) error {
 		return err
 	}
 	if cfg.ResolverURL != "" {
-		fmt.Printf("LunaDB HTTP/2 Edge API v2.1.0 listening on %s (multi-tenant resolver=%s, tls=%v)\n",
+		fmt.Printf("LunaDB HTTP/2 Edge API v3.0.0 listening on %s (multi-tenant resolver=%s, tls=%v)\n",
 			gw.Addr(), cfg.ResolverURL, !cfg.TLSDisabled)
 	} else {
-		fmt.Printf("LunaDB HTTP/2 Edge API v2.1.0 listening on %s (upstream %s:%d, tls=%v)\n",
+		fmt.Printf("LunaDB HTTP/2 Edge API v3.0.0 listening on %s (upstream %s:%d, tls=%v)\n",
 			gw.Addr(), cfg.UpstreamHost, cfg.UpstreamPort, !cfg.TLSDisabled)
 	}
 

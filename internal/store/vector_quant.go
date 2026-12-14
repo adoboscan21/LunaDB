@@ -103,13 +103,27 @@ func validateAndPrepareVector(vec []float32, dims int, metric, field string) ([]
 	}
 	out := make([]float32, dims)
 	var sumSq float64
+	var minV, maxV float32
 	for i, v := range vec {
 		f64 := float64(v)
 		if math.IsNaN(f64) || math.IsInf(f64, 0) {
 			return nil, fmt.Errorf("%w: vector on '%s' contains non-finite component at [%d]", ErrInvalidIndexField, field, i)
 		}
+		if i == 0 {
+			minV, maxV = v, v
+		} else {
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
 		out[i] = v
 		sumSq += f64 * f64
+	}
+	if math.IsNaN(sumSq) || math.IsInf(sumSq, 0) || math.IsInf(float64(float32(sumSq)), 0) || math.IsInf(float64(maxV-minV), 0) {
+		return nil, fmt.Errorf("%w: vector magnitude on '%s' overflows finite float32 distance arithmetic", ErrInvalidIndexField, field)
 	}
 	if metric == VectorMetricCosine {
 		norm := math.Sqrt(sumSq)

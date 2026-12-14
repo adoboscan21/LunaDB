@@ -125,7 +125,7 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":  "ok",
-			"version": "2.1.0",
+			"version": "3.0.0",
 		})
 	})
 

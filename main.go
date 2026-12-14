@@ -556,7 +556,7 @@ func main() {
 		AddSource: true,
 		Level:     cfg.LogLevel,
 	})))
-	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "log_dir", logDir, "version", "2.1.0")
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "log_dir", logDir, "version", "3.0.0")
 
 	trustedCIDRs, err := proxyproto.ParseTrustedCIDRs(cfg.TrustedProxyCIDRs)
 	if err != nil {
@@ -927,7 +927,7 @@ func main() {
 	// --- 7. Graceful Shutdown ---
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	fmt.Printf("LunaDB v2.1.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
+	fmt.Printf("LunaDB v3.0.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
 	<-sigChan
 
 	slog.Info("Termination signal received. Starting graceful shutdown...")

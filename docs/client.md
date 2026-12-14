@@ -1,6 +1,6 @@
-# LunaDB Interactive CLI Client (`lunadb-cli` — `v2.1.0`)
+# LunaDB Interactive CLI Client (`lunadb-cli` — `v3.0.0`)
 
-The official interactive command-line client for **LunaDB v2.1.0** connects strictly over **TLS 1.2+** (`MinVersion: TLS 1.2`), supports `lunadb://` connection URIs, OS Root CA verification out of the box, automatic Protocol v2.1 capability negotiation (`CmdHello`), Fast-Auth tokens, tab autocompletion, quoted arguments, inline or file-backed JSON payloads, exact `int64 > 2^53` numeric preservation, and automatic history filtering for sensitive authentication commands.
+The official interactive command-line client for **LunaDB v3.0.0** connects strictly over **TLS 1.2+** (`MinVersion: TLS 1.2`), supports `lunadb://` connection URIs, OS Root CA verification out of the box, automatic Protocol v2 capability negotiation (`CmdHello`), Fast-Auth tokens, tab autocompletion, quoted arguments, inline or file-backed JSON payloads, exact `int64 > 2^53` numeric preservation, and automatic history filtering for sensitive authentication commands.
 
 ---
 

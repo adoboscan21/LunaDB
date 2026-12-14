@@ -16,6 +16,7 @@ type APIConfig struct {
 	ListenAddr       string
 	TLSCertPath      string
 	TLSKeyPath       string
+	TLSClientCAPath  string
 	TLSDisabled      bool
 	TLSReloadPoll    time.Duration
 	UpstreamHost     string
@@ -120,6 +121,9 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_API_TLS_KEY")); v != "" {
 		cfg.TLSKeyPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_TLS_CLIENT_CA")); v != "" {
+		cfg.TLSClientCAPath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_API_TLS_DISABLED")); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -245,6 +249,7 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	listen := fs.String("listen", cfg.ListenAddr, "Listen address for HTTP/2 Edge API")
 	tlsCert := fs.String("tls-cert", cfg.TLSCertPath, "TLS certificate file path")
 	tlsKey := fs.String("tls-key", cfg.TLSKeyPath, "TLS private key file path")
+	tlsClientCA := fs.String("tls-client-ca", cfg.TLSClientCAPath, "Optional client CA PEM file path to enforce inbound mTLS on the API listener")
 	tlsDisabled := fs.Bool("tls-disabled", cfg.TLSDisabled, "Disable TLS on the API listener (use behind TLS proxy only)")
 	upHost := fs.String("upstream-host", cfg.UpstreamHost, "Upstream lunadb-server hostname or IP")
 	upPort := fs.Int("upstream-port", cfg.UpstreamPort, "Upstream lunadb-server TCP/TLS port")
@@ -261,6 +266,10 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	logFile := fs.String("log-file", cfg.LogFile, "Optional rotating JSON log file path")
 	resolverURL := fs.String("resolver-url", cfg.ResolverURL, "Optional multi-tenant route resolver base URL")
 	resolverToken := fs.String("resolver-token", cfg.ResolverToken, "Optional Bearer token for route resolver and /internal/invalidate")
+	localHost := fs.String("local-host", cfg.LocalHost, "Optional co-located host_id / node_name bypassing :15877 mesh mTLS")
+	meshCA := fs.String("mesh-ca", cfg.MeshCAPath, "Optional static Mesh Root CA PEM path for outbound :15877 mTLS")
+	meshCert := fs.String("mesh-cert", cfg.MeshCertPath, "Optional static Mesh client certificate PEM path")
+	meshKey := fs.String("mesh-key", cfg.MeshKeyPath, "Optional static Mesh client private key PEM path")
 	resolverTTL := fs.Duration("resolver-cache-ttl", cfg.ResolverCacheTTL, "Route cache TTL for multi-tenant resolver")
 	wakeTimeout := fs.Duration("wake-timeout", cfg.WakeTimeout, "Max wait time for Scale-to-Zero wake-up coalescing")
 	maxTenantPools := fs.Int("max-tenant-pools", cfg.MaxTenantPools, "Maximum concurrent tenant UpstreamPools cached")
@@ -275,6 +284,7 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	cfg.ListenAddr = *listen
 	cfg.TLSCertPath = *tlsCert
 	cfg.TLSKeyPath = *tlsKey
+	cfg.TLSClientCAPath = strings.TrimSpace(*tlsClientCA)
 	cfg.TLSDisabled = *tlsDisabled
 	cfg.UpstreamHost = *upHost
 	cfg.UpstreamPort = *upPort
@@ -290,6 +300,10 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	cfg.LogFile = *logFile
 	cfg.ResolverURL = strings.TrimSpace(*resolverURL)
 	cfg.ResolverToken = strings.TrimSpace(*resolverToken)
+	cfg.LocalHost = strings.TrimSpace(*localHost)
+	cfg.MeshCAPath = strings.TrimSpace(*meshCA)
+	cfg.MeshCertPath = strings.TrimSpace(*meshCert)
+	cfg.MeshKeyPath = strings.TrimSpace(*meshKey)
 	cfg.ResolverCacheTTL = *resolverTTL
 	cfg.WakeTimeout = *wakeTimeout
 	cfg.MaxTenantPools = *maxTenantPools
@@ -304,6 +318,19 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	}
 	if cfg.UpstreamPort <= 0 || cfg.UpstreamPort > 65535 {
 		return APIConfig{}, fmt.Errorf("invalid upstream port %d", cfg.UpstreamPort)
+	}
+	meshFilesSet := 0
+	if cfg.MeshCAPath != "" {
+		meshFilesSet++
+	}
+	if cfg.MeshCertPath != "" {
+		meshFilesSet++
+	}
+	if cfg.MeshKeyPath != "" {
+		meshFilesSet++
+	}
+	if meshFilesSet > 0 && meshFilesSet < 3 {
+		return APIConfig{}, fmt.Errorf("partial Mesh mTLS configuration: LUNADB_API_MESH_CA, LUNADB_API_MESH_CERT, and LUNADB_API_MESH_KEY must all be set together or all omitted")
 	}
 	if cfg.PoolSize <= 0 {
 		return APIConfig{}, fmt.Errorf("pool size must be > 0, got %d", cfg.PoolSize)

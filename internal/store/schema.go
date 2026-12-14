@@ -112,20 +112,45 @@ func checkNoDuplicateBSONKeys(raw bson.Raw, prefix string) error {
 		}
 		seen[k] = struct{}{}
 		v := el.Value()
-		if v.Type == bsontype.EmbeddedDocument {
-			if err := checkNoDuplicateBSONKeys(v.Document(), fullKey); err != nil {
-				return err
+		if err := checkBSONValueIntegrity(v, fullKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateNoDuplicateBSONKeys recursively verifies that rawBSON contains zero duplicate BSON keys
+// (including inside arbitrarily nested arrays) and zero non-finite IEEE-754 floats (NaN / +-Inf).
+func ValidateNoDuplicateBSONKeys(rawBSON []byte) error {
+	return checkNoDuplicateBSONKeys(bson.Raw(rawBSON), "")
+}
+
+func checkBSONValueIntegrity(v bson.RawValue, fullKey string) error {
+	switch v.Type {
+	case bsontype.Double:
+		f := v.Double()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return &SchemaViolationError{
+				Field:  fullKey,
+				Rule:   "type",
+				Reason: "non-finite float (NaN/Infinity) is not allowed",
 			}
-		} else if v.Type == bsontype.Array {
-			if arrVals, aErr := v.Array().Values(); aErr == nil {
-				for idx, elem := range arrVals {
-					if elem.Type == bsontype.EmbeddedDocument {
-						elemPrefix := fmt.Sprintf("%s[%d]", fullKey, idx)
-						if err := checkNoDuplicateBSONKeys(elem.Document(), elemPrefix); err != nil {
-							return err
-						}
-					}
-				}
+		}
+	case bsontype.EmbeddedDocument:
+		return checkNoDuplicateBSONKeys(v.Document(), fullKey)
+	case bsontype.Array:
+		arrVals, aErr := v.Array().Values()
+		if aErr != nil {
+			return &SchemaViolationError{
+				Field:  fullKey,
+				Rule:   "bson",
+				Reason: "malformed BSON array",
+			}
+		}
+		for idx, elem := range arrVals {
+			elemPrefix := fmt.Sprintf("%s[%d]", fullKey, idx)
+			if err := checkBSONValueIntegrity(elem, elemPrefix); err != nil {
+				return err
 			}
 		}
 	}

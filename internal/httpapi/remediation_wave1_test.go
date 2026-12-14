@@ -45,7 +45,7 @@ func newMockSuspendedTLSUpstream(t *testing.T, cert tls.Certificate) (net.Listen
 				_, _ = protocol.ReadHelloCommand(conn)
 				shBytes, _ := bson.Marshal(protocol.ServerHello{
 					ProtocolVersion: 2,
-					ServerVersion:   "2.1.0",
+					ServerVersion:   "3.0.0",
 					Role:            "primary",
 					Capabilities:    protocol.ServerCapabilitiesV2,
 				})

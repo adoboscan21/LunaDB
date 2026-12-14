@@ -169,16 +169,26 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 			sendEndFrame(protocol.ErrCodeAuthInvalid, "session expired or user permissions revoked", false, nil)
 			return true
 		}
+		for _, col := range opts.Collections {
+			if !h.hasPermission(col, globalconst.PermissionRead) {
+				sendEndFrame(protocol.ErrCodeAuthInvalid, fmt.Sprintf("read permission revoked for '%s'", col), false, nil)
+				return true
+			}
+		}
 
-		// 2. Check engine suspension / primary lease fencing
+		// 2. Check engine suspension / primary lease fencing via CheckReadable()
 		if susp, reason, retryable := eng.IsSuspended(); susp {
 			sendEndFrame(protocol.ErrCodeTenantSuspended, fmt.Sprintf("database instance is suspended (%s)", reason), retryable, map[string]any{
 				"reason": reason,
 			})
 			return true
 		}
-		if eng.IsFenced() {
-			sendEndFrame(protocol.ErrCodeFencedPrimary, "primary lease expired or fenced", true, nil)
+		if rErr := eng.CheckReadable(); rErr != nil {
+			if errors.Is(rErr, store.ErrFencedPrimary) {
+				sendEndFrame(protocol.ErrCodeFencedPrimary, "primary lease expired or fenced", true, nil)
+			} else {
+				sendEndFrame(protocol.ErrCodeTenantSuspended, rErr.Error(), true, nil)
+			}
 			return true
 		}
 
@@ -250,14 +260,24 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 				sendEndFrame(protocol.ErrCodeAuthInvalid, "session expired or user permissions revoked", false, nil)
 				return true
 			}
+			for _, col := range opts.Collections {
+				if !h.hasPermission(col, globalconst.PermissionRead) {
+					sendEndFrame(protocol.ErrCodeAuthInvalid, fmt.Sprintf("read permission revoked for '%s'", col), false, nil)
+					return true
+				}
+			}
 			if susp, reason, retryable := eng.IsSuspended(); susp {
 				sendEndFrame(protocol.ErrCodeTenantSuspended, fmt.Sprintf("database instance is suspended (%s)", reason), retryable, map[string]any{
 					"reason": reason,
 				})
 				return true
 			}
-			if eng.IsFenced() {
-				sendEndFrame(protocol.ErrCodeFencedPrimary, "primary lease expired or fenced", true, nil)
+			if rErr := eng.CheckReadable(); rErr != nil {
+				if errors.Is(rErr, store.ErrFencedPrimary) {
+					sendEndFrame(protocol.ErrCodeFencedPrimary, "primary lease expired or fenced", true, nil)
+				} else {
+					sendEndFrame(protocol.ErrCodeTenantSuspended, rErr.Error(), true, nil)
+				}
 				return true
 			}
 			term, lsn := cur.LastTermAndLSN()

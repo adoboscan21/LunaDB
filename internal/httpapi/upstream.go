@@ -335,7 +335,7 @@ func (p *UpstreamPool) dialRawAndHello(ctx context.Context) (net.Conn, *protocol
 	helloPayload, err := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 2,
 		ClientName:      "lunadb-api",
-		ClientVersion:   "2.0.0",
+		ClientVersion:   "3.0.0",
 		Capabilities:    protocol.ServerCapabilitiesV2,
 	})
 	if err != nil {

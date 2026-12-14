@@ -204,10 +204,11 @@ type MultiTenantResolver struct {
 	metricsMu sync.RWMutex
 	metrics   map[string]*endpointTrafficCounters
 
-	meshMu      sync.Mutex
-	meshTLS     *tls.Config
-	meshExpires time.Time
-	replicaRR   atomic.Uint64
+	meshMu       sync.Mutex
+	meshTLS      *tls.Config
+	meshCertPair *tls.Certificate
+	meshExpires  time.Time
+	replicaRR    atomic.Uint64
 
 	adminSrv *http.Server
 	adminLn  net.Listener
@@ -539,7 +540,13 @@ func (r *MultiTenantResolver) getOrFetchMeshClientTLS(ctx context.Context, serve
 	if strings.TrimSpace(serverName) == "" {
 		serverName = "mesh.internal"
 	}
-	if strings.TrimSpace(r.cfg.MeshCAPath) != "" && strings.TrimSpace(r.cfg.MeshCertPath) != "" && strings.TrimSpace(r.cfg.MeshKeyPath) != "" {
+	hasCA := strings.TrimSpace(r.cfg.MeshCAPath) != ""
+	hasCert := strings.TrimSpace(r.cfg.MeshCertPath) != ""
+	hasKey := strings.TrimSpace(r.cfg.MeshKeyPath) != ""
+	if hasCA || hasCert || hasKey {
+		if !hasCA || !hasCert || !hasKey {
+			return nil, errors.New("httpapi: partial static Mesh mTLS config (MeshCAPath, MeshCertPath, and MeshKeyPath must all be provided)")
+		}
 		caB, err := os.ReadFile(r.cfg.MeshCAPath)
 		if err != nil {
 			return nil, err
@@ -555,38 +562,74 @@ func (r *MultiTenantResolver) getOrFetchMeshClientTLS(ctx context.Context, serve
 		return buildGatewayMeshClientTLS(string(caB), string(certB), string(keyB), serverName)
 	}
 
+	if err := r.refreshDynamicMeshIdentity(ctx); err != nil {
+		return nil, err
+	}
+	r.meshMu.Lock()
+	baseRootCAs := r.meshTLS.RootCAs
+	r.meshMu.Unlock()
+
+	return &tls.Config{
+		MinVersion:           tls.VersionTLS12,
+		RootCAs:              baseRootCAs,
+		ServerName:           serverName,
+		GetClientCertificate: r.getDynamicMeshClientCertificate,
+	}, nil
+}
+
+func (r *MultiTenantResolver) getDynamicMeshClientCertificate(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := r.refreshDynamicMeshIdentity(ctx); err != nil {
+		r.meshMu.Lock()
+		fallback := r.meshCertPair
+		exp := r.meshExpires
+		r.meshMu.Unlock()
+		if fallback != nil && time.Now().UTC().Before(exp) {
+			return fallback, nil
+		}
+		return nil, err
+	}
+	r.meshMu.Lock()
+	pair := r.meshCertPair
+	r.meshMu.Unlock()
+	if pair == nil {
+		return nil, errors.New("httpapi: dynamic mesh client certificate unavailable")
+	}
+	return pair, nil
+}
+
+func (r *MultiTenantResolver) refreshDynamicMeshIdentity(ctx context.Context) error {
 	r.meshMu.Lock()
 	defer r.meshMu.Unlock()
 
-	if r.meshTLS != nil && time.Now().UTC().Add(2*time.Hour).Before(r.meshExpires) {
-		cloned := r.meshTLS.Clone()
-		cloned.ServerName = serverName
-		return cloned, nil
+	if r.meshTLS != nil && r.meshCertPair != nil && time.Now().UTC().Add(2*time.Hour).Before(r.meshExpires) {
+		return nil
 	}
 	if strings.TrimSpace(r.cfg.URL) == "" {
-		return nil, errors.New("httpapi: Resolver.URL is required to bootstrap Mesh mTLS identity")
+		return errors.New("httpapi: Resolver.URL is required to bootstrap Mesh mTLS identity")
 	}
 	fCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(fCtx, http.MethodGet, r.cfg.URL+"/internal/mesh/identity?role=api", nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if r.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.cfg.Token)
 	}
 	resp, err := r.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: mesh identity fetch failed: %v", ErrUpstreamUnavailable, err)
+		return fmt.Errorf("%w: mesh identity fetch failed: %v", ErrUpstreamUnavailable, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: mesh identity HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
+		return fmt.Errorf("%w: mesh identity HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
 	}
 	var ident struct {
 		CACertPEM string    `json:"ca_pem"`
@@ -595,17 +638,17 @@ func (r *MultiTenantResolver) getOrFetchMeshClientTLS(ctx context.Context, serve
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 	if err := json.Unmarshal(raw, &ident); err != nil {
-		return nil, err
+		return err
 	}
 	baseCfg, err := buildGatewayMeshClientTLS(ident.CACertPEM, ident.CertPEM, ident.KeyPEM, "mesh.internal")
 	if err != nil {
-		return nil, err
+		return err
 	}
+	pair := baseCfg.Certificates[0]
 	r.meshTLS = baseCfg
+	r.meshCertPair = &pair
 	r.meshExpires = ident.ExpiresAt
-	cloned := baseCfg.Clone()
-	cloned.ServerName = serverName
-	return cloned, nil
+	return nil
 }
 
 func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPool, error) {

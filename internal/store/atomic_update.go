@@ -87,6 +87,9 @@ func CompileUpdateSpec(rawPatch []byte) (*UpdatePlan, error) {
 	}
 	raw := bson.Raw(rawPatch)
 	if err := checkNoDuplicateBSONKeys(raw, ""); err != nil {
+		if svErr, ok := err.(*SchemaViolationError); ok && svErr.Rule == "type" {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidUpdateOp, err)
+		}
 		return nil, err
 	}
 	elems, err := raw.Elements()
@@ -403,7 +406,11 @@ func parsePushOperand(field string, rv bson.RawValue) (eachVals []any, hasSlice 
 					hasSlice = true
 					switch el.Value().Type {
 					case bsontype.Int32:
-						sliceN = int(el.Value().Int32())
+						i32 := int(el.Value().Int32())
+						if i32 > MaxArrayElements || i32 < -MaxArrayElements {
+							return nil, false, 0, fmt.Errorf("%w: $push.$slice on '%s' out of bounds", ErrInvalidUpdateOp, field)
+						}
+						sliceN = i32
 					case bsontype.Int64:
 						i64 := el.Value().Int64()
 						if i64 > int64(MaxArrayElements) || i64 < -int64(MaxArrayElements) {
@@ -718,6 +725,10 @@ func (p *UpdatePlan) Apply(existingRaw []byte, docKey string, now time.Time, isU
 		cp := make([]byte, len(existingRaw))
 		copy(cp, existingRaw)
 		return cp, &UpdateDiff{}, nil
+	}
+
+	if err := validatePostMutationDoc(doc, 0); err != nil {
+		return nil, nil, err
 	}
 
 	encoded, err := bson.Marshal(doc)
@@ -1175,6 +1186,9 @@ func MatchesCondition(raw bson.Raw, cond map[string]any) (bool, error) {
 			}
 			continue
 		}
+		if err := validateConditionFinite(k, v); err != nil {
+			return false, err
+		}
 		// Exact equality (scalar or null)
 		if !MatchesPartialFilter(raw, map[string]any{"field": k, "op": globalconst.OpEqual, "value": v}) {
 			return false, nil
@@ -1203,6 +1217,9 @@ func matchFieldDollarOperators(raw bson.Raw, field string, ops map[string]any) (
 	exists := lErr == nil && rv.Type != bsontype.Undefined
 
 	for op, operand := range ops {
+		if err := validateConditionFinite(field, operand); err != nil {
+			return false, err
+		}
 		switch op {
 		case "$exists":
 			want, ok := operand.(bool)
@@ -1251,14 +1268,117 @@ func matchFieldDollarOperators(raw bson.Raw, field string, ops map[string]any) (
 // ORDERED BSON DOCUMENT & EQUIVALENCE HELPERS
 // =========================================================================
 
+func validateConditionFinite(field string, v any) error {
+	switch val := v.(type) {
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("%w: non-finite float (NaN/Infinity) is not allowed in condition on '%s'", ErrInvalidUpdateOp, field)
+		}
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("%w: non-finite float (NaN/Infinity) is not allowed in condition on '%s'", ErrInvalidUpdateOp, field)
+		}
+	case []any:
+		for _, item := range val {
+			if err := validateConditionFinite(field, item); err != nil {
+				return err
+			}
+		}
+	case bson.A:
+		for _, item := range val {
+			if err := validateConditionFinite(field, item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePostMutationDoc(doc bson.D, depth int) error {
+	if depth > MaxUpdatePathDepth {
+		return fmt.Errorf("%w: document nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+	}
+	for _, kv := range doc {
+		if err := validatePostMutationValue(kv.Key, kv.Value, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePostMutationValue(field string, v any, depth int) error {
+	switch val := v.(type) {
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("%w: non-finite float (NaN/Infinity) is not allowed on '%s'", ErrInvalidUpdateOp, field)
+		}
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("%w: non-finite float (NaN/Infinity) is not allowed on '%s'", ErrInvalidUpdateOp, field)
+		}
+	case bson.D:
+		if depth > MaxUpdatePathDepth {
+			return fmt.Errorf("%w: document nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+		}
+		for _, sub := range val {
+			if err := validatePostMutationValue(sub.Key, sub.Value, depth+1); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		if depth > MaxUpdatePathDepth {
+			return fmt.Errorf("%w: document nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+		}
+		for k, sub := range val {
+			if err := validatePostMutationValue(k, sub, depth+1); err != nil {
+				return err
+			}
+		}
+	case bson.A:
+		if len(val) > MaxArrayElements {
+			return fmt.Errorf("%w: array '%s' length (%d) exceeds maximum (%d)", ErrResourceExhausted, field, len(val), MaxArrayElements)
+		}
+		if depth > MaxUpdatePathDepth {
+			return fmt.Errorf("%w: array nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+		}
+		for _, item := range val {
+			if err := validatePostMutationValue(field, item, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		if len(val) > MaxArrayElements {
+			return fmt.Errorf("%w: array '%s' length (%d) exceeds maximum (%d)", ErrResourceExhausted, field, len(val), MaxArrayElements)
+		}
+		if depth > MaxUpdatePathDepth {
+			return fmt.Errorf("%w: array nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+		}
+		for _, item := range val {
+			if err := validatePostMutationValue(field, item, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func decodeRawDocOrdered(raw bson.Raw) (bson.D, error) {
+	return decodeRawDocOrderedDepth(raw, 1)
+}
+
+func decodeRawDocOrderedDepth(raw bson.Raw, depth int) (bson.D, error) {
+	if depth > MaxUpdatePathDepth {
+		return nil, fmt.Errorf("%w: embedded document depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+	}
 	elems, err := raw.Elements()
 	if err != nil {
 		return nil, err
 	}
 	out := make(bson.D, 0, len(elems))
 	for _, el := range elems {
-		v, dErr := decodeRawValueOrdered(el.Value())
+		v, dErr := decodeRawValueOrderedDepth(el.Value(), depth+1)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -1268,21 +1388,35 @@ func decodeRawDocOrdered(raw bson.Raw) (bson.D, error) {
 }
 
 func decodeRawValueOrdered(rv bson.RawValue) (any, error) {
+	return decodeRawValueOrderedDepth(rv, 1)
+}
+
+func decodeRawValueOrderedDepth(rv bson.RawValue, depth int) (any, error) {
 	switch rv.Type {
 	case bsontype.Double:
-		return rv.Double(), nil
+		f := rv.Double()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%w: non-finite float (NaN/Infinity) is not allowed in update payload", ErrInvalidUpdateOp)
+		}
+		return f, nil
 	case bsontype.String:
 		return rv.StringValue(), nil
 	case bsontype.EmbeddedDocument:
-		return decodeRawDocOrdered(rv.Document())
+		return decodeRawDocOrderedDepth(rv.Document(), depth)
 	case bsontype.Array:
+		if depth > MaxUpdatePathDepth {
+			return nil, fmt.Errorf("%w: array nesting depth (%d) exceeds maximum (%d)", ErrInvalidUpdatePath, depth, MaxUpdatePathDepth)
+		}
 		vals, err := rv.Array().Values()
 		if err != nil {
 			return nil, err
 		}
+		if len(vals) > MaxArrayElements {
+			return nil, fmt.Errorf("%w: array length (%d) exceeds maximum %d elements", ErrResourceExhausted, len(vals), MaxArrayElements)
+		}
 		arr := make(bson.A, 0, len(vals))
 		for _, item := range vals {
-			v, dErr := decodeRawValueOrdered(item)
+			v, dErr := decodeRawValueOrderedDepth(item, depth+1)
 			if dErr != nil {
 				return nil, dErr
 			}

@@ -574,7 +574,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 
 	sh := protocol.ServerHello{
 		ProtocolVersion: 2,
-		ServerVersion:   "2.1.0",
+		ServerVersion:   "3.0.0",
 		Role:            role,
 		ClusterID:       clusterID,
 		Term:            term,
@@ -585,7 +585,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusError, "Failed to marshal ServerHello", nil)
 		return
 	}
-	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v2.1.0 ready", respBytes)
+	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v3.0.0 ready", respBytes)
 }
 
 // HandleIndexCreateEx (CmdIndexCreateEx = 29) creates a v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL).
@@ -791,6 +791,8 @@ func (h *ConnectionHandler) handleAuthToken(r io.Reader, conn net.Conn) {
 	h.IsAuthenticated = true
 	h.AuthenticatedUser = info.Username
 	h.IsRoot = info.IsRoot
+	h.AuthViaToken = true
+	h.AuthenticatedPasswordHash = ""
 	h.TokenExpiresAt = expTime
 	h.Permissions = copyPermissionsMap(h.Permissions, info.Permissions)
 	h.AuthGeneration = currentAuthGeneration()
@@ -1007,13 +1009,9 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid mutate BSON payload", nil)
 		return
 	}
-	if h.CollectionManager.CollectionExists(collectionName) {
-		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
-			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, reqBytes, colSchema); err != nil {
-				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
-				return
-			}
-		}
+	if err := store.ValidateNoDuplicateBSONKeys(reqBytes); err != nil {
+		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
+		return
 	}
 
 	var updateRaw []byte

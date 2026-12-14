@@ -827,7 +827,7 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 	}
 	defer cConn.Close()
 
-	// Verify CmdHello advertises Term = 2 and ServerVersion = 2.1.0
+	// Verify CmdHello advertises Term = 2 and ServerVersion = 3.0.0
 	helloReq, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2, Capabilities: protocol.ServerCapabilitiesV2})
 	_ = protocol.WriteHelloCommand(cConn, helloReq)
 	st, _, hData, err := protocol.ReadResponse(cConn)
@@ -836,8 +836,8 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 	}
 	var sh protocol.ServerHello
 	_ = bson.Unmarshal(hData, &sh)
-	if sh.Term != 2 || sh.ServerVersion != "2.1.0" {
-		t.Fatalf("expected ServerHello Term=2 ServerVersion=2.1.0, got %+v", sh)
+	if sh.Term != 2 || sh.ServerVersion != "3.0.0" {
+		t.Fatalf("expected ServerHello Term=2 ServerVersion=3.0.0, got %+v", sh)
 	}
 
 	// Authenticate and send ReplForceSnapshotLSN (triggered whenever localTerm=1 < primaryTerm=2)

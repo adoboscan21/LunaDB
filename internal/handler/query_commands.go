@@ -377,6 +377,10 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", store.ErrReplicaLagExceeded), store.ErrReplicaLagExceeded)
 				return
 			}
+			if rErr := eng.CheckReadable(); rErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", rErr), rErr)
+				return
+			}
 			if eng.IsReplica() && !h.CollectionManager.CollectionExists(collectionName) {
 				_ = h.CollectionManager.InitializeFromDisk()
 			}

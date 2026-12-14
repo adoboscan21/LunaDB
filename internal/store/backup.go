@@ -25,11 +25,12 @@ import (
 
 // RestoreOptions configures full or Point-in-Time Recovery (PITR) restoration from local and/or S3 WAL archives.
 type RestoreOptions struct {
-	WALArchiveDir string           // Optional local directory containing archived .lwal.zst[.enc] segments
-	ObjectStore   *objstore.Client // Optional S3/R2 client containing archived WAL segments under <prefix>/wal/
-	EncryptionKey []byte           // Optional 32-byte AES-256-GCM key for decrypting .enc backups/segments
-	TargetTime    time.Time        // Optional PITR stop timestamp (UTC); zero = replay all archived segments
-	TargetLSN     uint64           // Optional PITR stop LSN; 0 = ignore LSN ceiling
+	WALArchiveDir    string           // Optional local directory containing archived .lwal.zst[.enc] segments
+	ObjectStore      *objstore.Client // Optional S3/R2 client containing archived WAL segments under <prefix>/wal/
+	EncryptionKey    []byte           // Optional 32-byte AES-256-GCM key for decrypting .enc backups/segments
+	RequireEncrypted bool             // Fail closed if archive lacks LENC header when EncryptionKey is configured
+	TargetTime       time.Time        // Optional PITR stop timestamp (UTC); zero = replay all archived segments
+	TargetLSN        uint64           // Optional PITR stop LSN; 0 = ignore LSN ceiling
 }
 
 // CreateBackup creates a 100% online, non-blocking standalone .tar.zst backup archive with SHA-256 manifest.
@@ -233,11 +234,13 @@ func CreateBackupToS3(ctx context.Context, client *objstore.Client, encKey []byt
 	return s3Key, prRes.manifest, nil
 }
 
-func wrapOptionalDecryptReader(r io.Reader, encKey []byte) (io.Reader, error) {
+func wrapOptionalDecryptReader(r io.Reader, encKey []byte, requireEncrypted bool) (io.Reader, error) {
 	if len(encKey) == 0 {
+		if requireEncrypted {
+			return nil, fmt.Errorf("%w: encrypted archive requires a 32-byte AES-256-GCM decryption key", ErrInvalidBackup)
+		}
 		return r, nil
 	}
-	// Auto-detect "LENC" header so unencrypted archives also work seamlessly if mixed during migration!
 	var magic [4]byte
 	n, err := io.ReadFull(r, magic[:])
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
@@ -246,6 +249,9 @@ func wrapOptionalDecryptReader(r io.Reader, encKey []byte) (io.Reader, error) {
 	combined := io.MultiReader(bytes.NewReader(magic[:n]), r)
 	if n == 4 && string(magic[:]) == "LENC" {
 		return objstore.NewDecryptReader(combined, encKey)
+	}
+	if requireEncrypted {
+		return nil, fmt.Errorf("%w: expected LENC AES-256-GCM header on encrypted stream (plaintext downgrade blocked)", ErrInvalidBackup)
 	}
 	return combined, nil
 }
@@ -267,6 +273,9 @@ func RestoreBackup(archivePath string, opts RestoreOptions) error {
 		}
 	}
 	opts.EncryptionKey = encKey
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(archivePath)), ".enc") {
+		opts.RequireEncrypted = true
+	}
 	return RestoreBackupFromReader(context.Background(), f, opts)
 }
 
@@ -297,6 +306,9 @@ func RestoreBackupFromS3(ctx context.Context, client *objstore.Client, s3Key str
 			opts.EncryptionKey = eng.BackupEncryptionKey()
 		}
 	}
+	if len(opts.EncryptionKey) > 0 || strings.HasSuffix(strings.ToLower(cleanKey), ".enc") {
+		opts.RequireEncrypted = true
+	}
 	return RestoreBackupFromReader(ctx, rc, opts)
 }
 
@@ -312,7 +324,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	savedOpts := eng.opts
 	dataDir := eng.DataDir()
 
-	streamReader, err := wrapOptionalDecryptReader(src, opts.EncryptionKey)
+	streamReader, err := wrapOptionalDecryptReader(src, opts.EncryptionKey, opts.RequireEncrypted)
 	if err != nil {
 		return fmt.Errorf("%w: backup decryption init failed: %v", ErrInvalidBackup, err)
 	}
@@ -330,6 +342,17 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	manifest, err := storage.ExtractAndVerifyTarZstd(streamReader, stagingPebble)
 	if err != nil {
 		return fmt.Errorf("%w: backup verification failed: %v", ErrInvalidBackup, err)
+	}
+	if opts.TargetLSN > 0 && manifest.BaseLSN > opts.TargetLSN {
+		return fmt.Errorf("%w: base backup LSN (%d) exceeds requested PITR TargetLSN (%d)", ErrInvalidBackup, manifest.BaseLSN, opts.TargetLSN)
+	}
+	if opts.TargetLSN > manifest.BaseLSN && opts.ObjectStore == nil {
+		if strings.TrimSpace(opts.WALArchiveDir) == "" {
+			return fmt.Errorf("%w: PITR TargetLSN (%d) > base backup LSN (%d) requires WAL archive source", ErrInvalidBackup, opts.TargetLSN, manifest.BaseLSN)
+		}
+		if _, stErr := os.Stat(opts.WALArchiveDir); stErr != nil {
+			return fmt.Errorf("%w: PITR WAL archive directory unavailable: %v", ErrInvalidBackup, stErr)
+		}
 	}
 
 	restoredTerm := manifest.Term
@@ -403,6 +426,9 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 			return fmt.Errorf("PITR WAL replay failed: %w", replayErr)
 		}
 		slog.Info("PITR WAL replay completed", "base_lsn", manifest.BaseLSN, "records_replayed", replayed, "final_lsn", newEng.LastLSN())
+	}
+	if opts.TargetLSN > 0 && newEng.LastLSN() < opts.TargetLSN {
+		return fmt.Errorf("%w: incomplete PITR WAL chain (replayed up to LSN %d, requested TargetLSN %d)", ErrInvalidBackup, newEng.LastLSN(), opts.TargetLSN)
 	}
 
 	// 5. Reload CollectionManager cleanly
@@ -529,7 +555,8 @@ func ReadWALArchiveSegmentWithKey(segPath string, encKey []byte) ([][]byte, erro
 
 // ReadWALArchiveSegmentFromReader decodes a .lwal.zst[.enc] stream from any io.Reader.
 func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string) ([][]byte, error) {
-	decSrc, err := wrapOptionalDecryptReader(src, encKey)
+	reqEnc := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".enc")
+	decSrc, err := wrapOptionalDecryptReader(src, encKey, reqEnc)
 	if err != nil {
 		return nil, fmt.Errorf("%w: failed decrypting WAL segment '%s': %v", ErrCorruptedData, label, err)
 	}
