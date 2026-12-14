@@ -63,6 +63,7 @@ type Config struct {
 	ReplSyncMode           string
 	ReplSyncTimeout        time.Duration
 	ReplCertPath           string
+	ReplServerName         string
 	ReplInsecureSkipVerify bool
 	ReplHotWindowRecords   int
 	WALArchiveDir          string
@@ -280,6 +281,9 @@ func applyEnvConfig(cfg *Config) {
 	}
 	if v := os.Getenv("LUNADB_REPL_CERT_PATH"); v != "" {
 		cfg.ReplCertPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_REPL_SERVER_NAME")); v != "" {
+		cfg.ReplServerName = v
 	}
 	overrideBool("LUNADB_REPL_INSECURE_SKIP_VERIFY", &cfg.ReplInsecureSkipVerify)
 	overridePositiveInt("LUNADB_REPL_HOT_WINDOW_RECORDS", &cfg.ReplHotWindowRecords)

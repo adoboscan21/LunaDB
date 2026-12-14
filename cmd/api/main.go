@@ -135,6 +135,10 @@ func run(ctx context.Context, cfg APIConfig) error {
 		Resolver: httpapi.ResolverConfig{
 			URL:                 cfg.ResolverURL,
 			Token:               cfg.ResolverToken,
+			LocalHost:           cfg.LocalHost,
+			MeshCAPath:          cfg.MeshCAPath,
+			MeshCertPath:        cfg.MeshCertPath,
+			MeshKeyPath:         cfg.MeshKeyPath,
 			CacheTTL:            cfg.ResolverCacheTTL,
 			WakeTimeout:         cfg.WakeTimeout,
 			MaxTenantPools:      cfg.MaxTenantPools,

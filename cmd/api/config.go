@@ -35,9 +35,13 @@ type APIConfig struct {
 	LogMaxBackups    int
 
 	// Optional Open Core Dynamic Multi-Tenant Resolver settings
-	ResolverURL                 string
-	ResolverToken               string
-	ResolverCacheTTL            time.Duration
+	ResolverURL         string
+	ResolverToken       string
+	LocalHost           string
+	MeshCAPath          string
+	MeshCertPath        string
+	MeshKeyPath         string
+	ResolverCacheTTL    time.Duration
 	WakeTimeout                 time.Duration
 	MaxTenantPools              int
 	TenantIdleTTL               time.Duration
@@ -192,6 +196,18 @@ func LoadAPIConfig(args []string) (APIConfig, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_API_RESOLVER_TOKEN")); v != "" {
 		cfg.ResolverToken = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_LOCAL_HOST")); v != "" {
+		cfg.LocalHost = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_MESH_CA")); v != "" {
+		cfg.MeshCAPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_MESH_CERT")); v != "" {
+		cfg.MeshCertPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_API_MESH_KEY")); v != "" {
+		cfg.MeshKeyPath = v
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_API_RESOLVER_CACHE_TTL")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {

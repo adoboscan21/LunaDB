@@ -42,6 +42,8 @@ type UpstreamConfig struct {
 	ServerName         string
 	InsecureSkipVerify bool
 	TLSConfig          *tls.Config
+	MeshSNI            string      // Optional outer :15877 Mesh mTLS SNI ("ep_<id>.mesh.internal")
+	MeshTLSConfig      *tls.Config // Optional outer :15877 Mesh mTLS client config
 	PoolSize           int
 	DialTimeout        time.Duration
 	RequestTimeout     time.Duration
@@ -162,10 +164,11 @@ func (uc *upstreamConn) close() {
 // UpstreamPool manages persistent, authenticated TLS 1.2+ TCP connections to lunadb-server
 // keyed by hashed caller credentials with LRU eviction and strict context cancellation.
 type UpstreamPool struct {
-	cfg        UpstreamConfig
-	tlsConfig  *tls.Config
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
+	cfg           UpstreamConfig
+	tlsConfig     *tls.Config
+	meshTLSConfig *tls.Config
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
 
 	mu                sync.Mutex
 	closed            bool
@@ -184,13 +187,24 @@ func NewUpstreamPool(cfg UpstreamConfig) (*UpstreamPool, error) {
 	if err != nil {
 		return nil, err
 	}
+	var meshTLSCfg *tls.Config
+	if cfg.MeshTLSConfig != nil {
+		meshTLSCfg = cfg.MeshTLSConfig.Clone()
+		if meshTLSCfg.MinVersion < tls.VersionTLS12 {
+			meshTLSCfg.MinVersion = tls.VersionTLS12
+		}
+		if strings.TrimSpace(cfg.MeshSNI) != "" {
+			meshTLSCfg.ServerName = strings.TrimSpace(cfg.MeshSNI)
+		}
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &UpstreamPool{
-		cfg:        cfg,
-		tlsConfig:  tlsCfg,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		idle:       make([]*upstreamConn, 0, cfg.PoolSize),
+		cfg:           cfg,
+		tlsConfig:     tlsCfg,
+		meshTLSConfig: meshTLSCfg,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
+		idle:          make([]*upstreamConn, 0, cfg.PoolSize),
 	}, nil
 }
 
@@ -301,9 +315,19 @@ func (p *UpstreamPool) dialRawAndHello(ctx context.Context) (net.Conn, *protocol
 		_ = tcpConn.SetNoDelay(true)
 	}
 
-	tlsConn := tls.Client(rawConn, p.tlsConfig.Clone())
+	var transportConn net.Conn = rawConn
+	if p.meshTLSConfig != nil {
+		meshConn := tls.Client(rawConn, p.meshTLSConfig.Clone())
+		if err := meshConn.HandshakeContext(dialCtx); err != nil {
+			_ = rawConn.Close()
+			return nil, nil, fmt.Errorf("%w: mesh :15877 mTLS handshake failed: %v", ErrUpstreamUnavailable, err)
+		}
+		transportConn = meshConn
+	}
+
+	tlsConn := tls.Client(transportConn, p.tlsConfig.Clone())
 	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
-		_ = rawConn.Close()
+		_ = transportConn.Close()
 		return nil, nil, fmt.Errorf("%w: TLS handshake failed: %v", ErrUpstreamUnavailable, err)
 	}
 

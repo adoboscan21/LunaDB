@@ -720,6 +720,7 @@ func main() {
 				Username:           cfg.ReplUser,
 				Password:           cfg.ReplPassword,
 				CertPath:           cfg.ReplCertPath,
+				ServerName:         cfg.ReplServerName,
 				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
 				OnAuthInvalidated:  handler.BumpAuthGeneration,
 			}, collectionManager)

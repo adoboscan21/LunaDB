@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +39,10 @@ var (
 type ResolverConfig struct {
 	URL                 string
 	Token               string
+	LocalHost           string // Optional co-located node_name / host_id for same-host :15877 bypass
+	MeshCAPath          string
+	MeshCertPath        string
+	MeshKeyPath         string
 	CacheTTL            time.Duration
 	WakeTimeout         time.Duration
 	MaxTenantPools      int
@@ -71,16 +78,31 @@ func (rc *ResolverConfig) normalize() {
 	}
 }
 
+// ResolvedReplicaTarget describes an eligible read replica returned inside ResolvedEndpoint for causal read splitting.
+type ResolvedReplicaTarget struct {
+	EndpointID string `json:"endpoint_id"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	ServerName string `json:"server_name,omitempty"`
+	CAPEM      string `json:"ca_pem,omitempty"`
+	LastLSN    uint64 `json:"last_lsn,omitempty"`
+	MeshMTLS   bool   `json:"mesh_mtls,omitempty"`
+	MeshSNI    string `json:"mesh_sni,omitempty"`
+}
+
 // ResolvedEndpoint matches the JSON payload returned by GET <RESOLVER_URL>/v1/resolve?host=<host>.
 type ResolvedEndpoint struct {
-	EndpointID   string `json:"endpoint_id"`
-	Host         string `json:"host"`
-	Port         int    `json:"port"`
-	ServerName   string `json:"server_name"`
-	CAPEM        string `json:"ca_pem"`
-	PoolSize     int    `json:"pool_size"`
-	Status       string `json:"status"` // "ready" | "waking" | "suspended"
-	RetryAfterMs int64  `json:"retry_after_ms"`
+	EndpointID   string                  `json:"endpoint_id"`
+	Host         string                  `json:"host"`
+	Port         int                     `json:"port"`
+	ServerName   string                  `json:"server_name"`
+	CAPEM        string                  `json:"ca_pem"`
+	PoolSize     int                     `json:"pool_size"`
+	Status       string                  `json:"status"` // "ready" | "waking" | "suspended"
+	RetryAfterMs int64                   `json:"retry_after_ms"`
+	MeshMTLS     bool                    `json:"mesh_mtls,omitempty"`
+	MeshSNI      string                  `json:"mesh_sni,omitempty"`
+	Replicas     []ResolvedReplicaTarget `json:"replicas,omitempty"`
 }
 
 // --- Zero-Dependency Singleflight Group (coalesces concurrent Scale-to-Zero wake-up calls per host) ---
@@ -181,6 +203,10 @@ type MultiTenantResolver struct {
 
 	metricsMu sync.RWMutex
 	metrics   map[string]*endpointTrafficCounters
+
+	meshMu      sync.Mutex
+	meshTLS     *tls.Config
+	meshExpires time.Time
 
 	adminSrv *http.Server
 	adminLn  net.Listener
@@ -387,6 +413,9 @@ func (r *MultiTenantResolver) putCachedRoute(hostKey string, resolved ResolvedEn
 
 func (r *MultiTenantResolver) fetchRouteOnce(ctx context.Context, hostKey string) (ResolvedEndpoint, int, error) {
 	u := fmt.Sprintf("%s/v1/resolve?host=%s", r.cfg.URL, url.QueryEscape(hostKey))
+	if lh := strings.TrimSpace(r.cfg.LocalHost); lh != "" {
+		u += "&caller_host=" + url.QueryEscape(lh)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return ResolvedEndpoint{}, 0, err
@@ -485,9 +514,102 @@ func (r *MultiTenantResolver) resolveEndpointWithWake(ctx context.Context, hostK
 	})
 }
 
+func buildGatewayMeshClientTLS(caPEM, certPEM, keyPEM, serverName string) (*tls.Config, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(strings.TrimSpace(caPEM))) {
+		return nil, errors.New("httpapi: invalid Mesh Root CA PEM")
+	}
+	pair, err := tls.X509KeyPair([]byte(strings.TrimSpace(certPEM)), []byte(strings.TrimSpace(keyPEM)))
+	if err != nil {
+		return nil, fmt.Errorf("httpapi: invalid Mesh client X509 keypair: %w", err)
+	}
+	if strings.TrimSpace(serverName) == "" {
+		serverName = "mesh.internal"
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      pool,
+		Certificates: []tls.Certificate{pair},
+		ServerName:   serverName,
+	}, nil
+}
+
+func (r *MultiTenantResolver) getOrFetchMeshClientTLS(ctx context.Context, serverName string) (*tls.Config, error) {
+	if strings.TrimSpace(serverName) == "" {
+		serverName = "mesh.internal"
+	}
+	if strings.TrimSpace(r.cfg.MeshCAPath) != "" && strings.TrimSpace(r.cfg.MeshCertPath) != "" && strings.TrimSpace(r.cfg.MeshKeyPath) != "" {
+		caB, err := os.ReadFile(r.cfg.MeshCAPath)
+		if err != nil {
+			return nil, err
+		}
+		certB, err := os.ReadFile(r.cfg.MeshCertPath)
+		if err != nil {
+			return nil, err
+		}
+		keyB, err := os.ReadFile(r.cfg.MeshKeyPath)
+		if err != nil {
+			return nil, err
+		}
+		return buildGatewayMeshClientTLS(string(caB), string(certB), string(keyB), serverName)
+	}
+
+	r.meshMu.Lock()
+	defer r.meshMu.Unlock()
+
+	if r.meshTLS != nil && time.Now().UTC().Add(2*time.Hour).Before(r.meshExpires) {
+		cloned := r.meshTLS.Clone()
+		cloned.ServerName = serverName
+		return cloned, nil
+	}
+	if strings.TrimSpace(r.cfg.URL) == "" {
+		return nil, errors.New("httpapi: Resolver.URL is required to bootstrap Mesh mTLS identity")
+	}
+	fCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fCtx, http.MethodGet, r.cfg.URL+"/internal/mesh/identity?role=api", nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.cfg.Token)
+	}
+	resp, err := r.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mesh identity fetch failed: %v", ErrUpstreamUnavailable, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: mesh identity HTTP %d", ErrUpstreamUnavailable, resp.StatusCode)
+	}
+	var ident struct {
+		CACertPEM string    `json:"ca_pem"`
+		CertPEM   string    `json:"cert_pem"`
+		KeyPEM    string    `json:"key_pem"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(raw, &ident); err != nil {
+		return nil, err
+	}
+	baseCfg, err := buildGatewayMeshClientTLS(ident.CACertPEM, ident.CertPEM, ident.KeyPEM, "mesh.internal")
+	if err != nil {
+		return nil, err
+	}
+	r.meshTLS = baseCfg
+	r.meshExpires = ident.ExpiresAt
+	cloned := baseCfg.Clone()
+	cloned.ServerName = serverName
+	return cloned, nil
+}
+
 func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPool, error) {
 	caDigest := sha256.Sum256([]byte(res.CAPEM))
-	cfgKey := fmt.Sprintf("%s:%d|%s|%d|%x", res.Host, res.Port, res.ServerName, res.PoolSize, caDigest[:])
+	cfgKey := fmt.Sprintf("%s:%d|%s|%d|%t|%s|%x", res.Host, res.Port, res.ServerName, res.PoolSize, res.MeshMTLS, res.MeshSNI, caDigest[:])
 	nowNS := time.Now().UnixNano()
 
 	r.poolMu.Lock()
@@ -523,6 +645,18 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 	}
 	if res.PoolSize > 0 {
 		upCfg.PoolSize = res.PoolSize
+	}
+	if res.MeshMTLS {
+		meshSNI := strings.TrimSpace(res.MeshSNI)
+		if meshSNI == "" {
+			meshSNI = res.EndpointID + ".mesh.internal"
+		}
+		meshCfg, mErr := r.getOrFetchMeshClientTLS(context.Background(), meshSNI)
+		if mErr != nil {
+			return nil, mErr
+		}
+		upCfg.MeshSNI = meshSNI
+		upCfg.MeshTLSConfig = meshCfg
 	}
 	newPool, err := NewUpstreamPool(upCfg)
 	if err != nil {

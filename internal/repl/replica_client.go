@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,8 @@ type ReplicaClientConfig struct {
 	Password           string
 	ReplicaID          string
 	CertPath           string
+	CertPEM            string
+	ServerName         string
 	InsecureSkipVerify bool
 	UsePlainTCP        bool // Only for local loopback unit/chaos tests without TLS
 	OnAuthInvalidated  func()
@@ -115,26 +118,70 @@ func (rc *ReplicaClient) Start() {
 }
 
 func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
+	rc.connMu.Lock()
+	cfg := rc.cfg
+	rc.connMu.Unlock()
+
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	if rc.cfg.UsePlainTCP {
-		return dialer.Dial("tcp", rc.cfg.PrimaryAddr)
+	network := "tcp"
+	addr := strings.TrimSpace(cfg.PrimaryAddr)
+	if strings.HasPrefix(addr, "unix://") {
+		network = "unix"
+		addr = strings.TrimPrefix(addr, "unix://")
+	}
+	if cfg.UsePlainTCP {
+		return dialer.Dial(network, addr)
+	}
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" && network == "unix" {
+		serverName = "localhost"
+	}
+	if serverName == "" {
+		if h, _, sErr := net.SplitHostPort(addr); sErr == nil && h != "" {
+			serverName = h
+		} else {
+			serverName = "localhost"
+		}
 	}
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: rc.cfg.InsecureSkipVerify,
+		ServerName:         serverName,
+		InsecureSkipVerify: cfg.InsecureSkipVerify,
 	}
-	if rc.cfg.CertPath != "" && !rc.cfg.InsecureSkipVerify {
-		pemData, err := os.ReadFile(rc.cfg.CertPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read replication CA cert %s: %w", rc.cfg.CertPath, err)
+	if !cfg.InsecureSkipVerify {
+		var pemData []byte
+		if strings.TrimSpace(cfg.CertPEM) != "" {
+			pemData = []byte(cfg.CertPEM)
+		} else if cfg.CertPath != "" {
+			var err error
+			pemData, err = os.ReadFile(cfg.CertPath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read replication CA cert %s: %w", cfg.CertPath, err)
+			}
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemData) {
-			return nil, fmt.Errorf("invalid PEM certificate in %s", rc.cfg.CertPath)
+		if len(pemData) > 0 {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pemData) {
+				return nil, fmt.Errorf("invalid replication CA PEM certificate")
+			}
+			tlsCfg.RootCAs = pool
 		}
-		tlsCfg.RootCAs = pool
 	}
-	return tls.DialWithDialer(dialer, "tcp", rc.cfg.PrimaryAddr, tlsCfg)
+	rawConn, err := dialer.Dial(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	return tlsConn, nil
 }
 
 func (rc *ReplicaClient) runOnce() error {
