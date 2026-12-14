@@ -166,6 +166,7 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 	mux.HandleFunc("/v1/auth/token", g.handleIssueToken)
 	mux.HandleFunc("/v1/query", g.handleQuery)
 	mux.HandleFunc("/v1/rpc", g.handleRPC)
+	mux.HandleFunc("/v1/watch", g.handleWatch)
 	mux.HandleFunc("/v1/collections/", g.handleCollectionsREST)
 
 	g.srv = &http.Server{
@@ -272,8 +273,8 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept")
-			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Last-Event-ID, Cache-Control, X-LunaDB-Endpoint")
+			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN, X-LunaDB-Resume-Token")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 		if r.Method == http.MethodOptions {
@@ -607,11 +608,30 @@ func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
 		case protocol.ErrCodeQuotaExceeded:
 			httpCode := http.StatusPaymentRequired
 			if resp.Structured.Details != nil {
-				if resKind, ok := resp.Structured.Details["resource"].(string); ok && resKind == "disk" {
-					httpCode = http.StatusInsufficientStorage
+				if resKind, ok := resp.Structured.Details["resource"].(string); ok {
+					switch resKind {
+					case "disk":
+						httpCode = http.StatusInsufficientStorage
+					case "watch_streams":
+						httpCode = http.StatusTooManyRequests
+					}
 				}
 			}
-			writeErrorJSON(w, httpCode, code, msg, false)
+			writeJSON(w, httpCode, map[string]any{
+				"ok":        false,
+				"code":      code,
+				"error":     msg,
+				"retryable": false,
+				"details":   resp.Structured.Details,
+			})
+		case protocol.ErrCodeResumeTokenExpired:
+			writeJSON(w, http.StatusGone, map[string]any{
+				"ok":        false,
+				"code":      code,
+				"error":     msg,
+				"retryable": false,
+				"details":   resp.Structured.Details,
+			})
 		case protocol.ErrCodeRateLimited:
 			w.Header().Set("Retry-After", "1")
 			writeErrorJSON(w, http.StatusTooManyRequests, code, msg, true)

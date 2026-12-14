@@ -59,6 +59,8 @@ type UsageResponse struct {
 	BytesOut            uint64             `json:"bytes_out"`
 	ActiveConns         int64              `json:"active_conns"`
 	ActiveTxs           int                `json:"active_txs"`
+	ActiveWatchers      int                `json:"active_watchers"`
+	WatchEventsOut      uint64             `json:"watch_events_out"`
 	Suspended           bool               `json:"suspended"`
 	SuspendReason       string             `json:"suspend_reason,omitempty"`
 	Fenced              bool               `json:"fenced"`
@@ -208,6 +210,8 @@ func (cs *ControlServer) handleUsage(w http.ResponseWriter, r *http.Request) {
 		BytesOut:            obs.Global.BytesOut.Load(),
 		ActiveConns:         obs.Global.ActiveConnections.Load(),
 		ActiveTxs:           activeTxs,
+		ActiveWatchers:      eng.ActiveWatchers(),
+		WatchEventsOut:      eng.WatchEventsOut(),
 		Suspended:           susp,
 		SuspendReason:       suspReason,
 		Fenced:              eng.IsFenced(),
@@ -230,7 +234,7 @@ func (cs *ControlServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
-	if q.MaxDiskBytes < 0 || q.MaxConns < 0 || q.MaxOpsPerSec < 0 || q.MaxQueryMemoryMB < 0 {
+	if q.MaxDiskBytes < 0 || q.MaxConns < 0 || q.MaxOpsPerSec < 0 || q.MaxQueryMemoryMB < 0 || q.MaxWatchStreams < 0 {
 		writeAdminErr(w, http.StatusBadRequest, "quota limits must be non-negative")
 		return
 	}
@@ -240,6 +244,7 @@ func (cs *ControlServer) handleQuota(w http.ResponseWriter, r *http.Request) {
 		"max_conns", q.MaxConns,
 		"max_ops_per_sec", q.MaxOpsPerSec,
 		"max_query_memory_mb", q.MaxQueryMemoryMB,
+		"max_watch_streams", q.MaxWatchStreams,
 		"read_only", q.ReadOnly,
 	)
 	writeAdminJSON(w, http.StatusOK, map[string]any{
@@ -289,6 +294,11 @@ func (cs *ControlServer) handleSuspend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	eng.Suspend(reason)
+	watcherDrainWait := drainDur / 2
+	if watcherDrainWait > 250*time.Millisecond {
+		watcherDrainWait = 250 * time.Millisecond
+	}
+	eng.WaitWatchersDrained(watcherDrainWait)
 
 	rolledBack := 0
 	if cs.cfg.AbortTransactions != nil {

@@ -55,7 +55,26 @@ var (
 	ErrTypeMismatch      = errors.New("BSON type mismatch for update operator")
 	ErrNumericOverflow   = errors.New("numeric overflow in atomic update")
 	ErrImmutableField    = errors.New("cannot mutate immutable system field")
+
+	// Change Streams / CDC errors (v2.2+)
+	ErrResumeTokenExpired = errors.New("resume token expired or invalid")
 )
+
+// ResumeTokenExpiredError indicates that a requested Change Stream resume_token or LSN is invalid,
+// belongs to a different cluster/term timeline, or has already been compacted beyond available WAL history.
+type ResumeTokenExpiredError struct {
+	Reason             string
+	CurrentResumeToken string
+}
+
+func (e *ResumeTokenExpiredError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("%s: %s", ErrResumeTokenExpired.Error(), e.Reason)
+	}
+	return ErrResumeTokenExpired.Error()
+}
+
+func (e *ResumeTokenExpiredError) Unwrap() error { return ErrResumeTokenExpired }
 
 // QuotaExceededError provides structured resource and limit details when an administrative quota rejects an operation.
 type QuotaExceededError struct {

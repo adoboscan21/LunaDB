@@ -20,13 +20,23 @@ const (
 	CmdTokenIssue          CommandType = 34 // TOKEN_ISSUE ttlSeconds(uint32 LE)
 	CmdAnalyze             CommandType = 35 // ANALYZE collectionName
 	CmdCompact             CommandType = 36 // COMPACT collectionName (empty = full DB)
-	CmdReplStream          CommandType = 37 // REPL_STREAM fromLSN(uint64 LE), replicaID(str)
+	CmdReplStream           CommandType = 37 // REPL_STREAM fromLSN(uint64 LE), replicaID(str)
 	CmdCollectionItemMutate CommandType = 38 // ITEM_MUTATE collectionName, key, mutateReqBSON
+	CmdWatch                CommandType = 39 // WATCH watchOptsBSON (upgrades socket to server->client CDC sub-frames)
 )
 
 const (
-	MaxHelloPayloadLen uint32 = 64 * 1024 // 64 KiB cap for pre-auth CmdHello
-	MaxTokenFieldLen   uint32 = 4096      // 4 KiB cap for pre-auth CmdAuthToken
+	MaxHelloPayloadLen        uint32 = 64 * 1024        // 64 KiB cap for pre-auth CmdHello
+	MaxTokenFieldLen          uint32 = 4096             // 4 KiB cap for pre-auth CmdAuthToken
+	MaxWatchOptionsPayloadLen uint32 = 64 * 1024        // 64 KiB cap for CmdWatch options BSON
+	MaxWatchSubFrameLen       uint32 = 64 * 1024 * 1024 // 64 MiB cap for a single Watch sub-frame
+)
+
+// Server->client sub-frame tags emitted after CmdWatch initial StatusOk handshake.
+const (
+	WatchFrameEvent     byte = 1
+	WatchFrameHeartbeat byte = 2
+	WatchFrameEnd       byte = 3
 )
 
 // Structured error codes negotiated via CmdHello ("structured_errors").
@@ -49,12 +59,13 @@ const (
 	ErrCodeEndpointWaking  = "ERR_ENDPOINT_WAKING"
 	ErrCodeFencedPrimary   = "ERR_FENCED_PRIMARY"
 
-	// Protocol v2.2 Atomic Update Operator codes
-	ErrCodeInvalidUpdateOp   = "ERR_INVALID_UPDATE_OP"
-	ErrCodeInvalidUpdatePath = "ERR_INVALID_UPDATE_PATH"
-	ErrCodeTypeMismatch      = "ERR_TYPE_MISMATCH"
-	ErrCodeNumericOverflow   = "ERR_NUMERIC_OVERFLOW"
-	ErrCodeImmutableField    = "ERR_IMMUTABLE_FIELD"
+	// Protocol v2.2 Atomic Update Operator & Change Stream codes
+	ErrCodeInvalidUpdateOp    = "ERR_INVALID_UPDATE_OP"
+	ErrCodeInvalidUpdatePath  = "ERR_INVALID_UPDATE_PATH"
+	ErrCodeTypeMismatch       = "ERR_TYPE_MISMATCH"
+	ErrCodeNumericOverflow    = "ERR_NUMERIC_OVERFLOW"
+	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
+	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
 )
 
 // Protocol capabilities advertised by LunaDB v2.2+.
@@ -70,6 +81,7 @@ var ServerCapabilitiesV2 = []string{
 	"quota_errors",
 	"timelines",
 	"atomic_ops",
+	"change_streams",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.
@@ -349,6 +361,71 @@ func ReadCollectionItemMutateCommand(r io.Reader) (string, string, []byte, error
 	return col, key, reqBytes, nil
 }
 
+// --- CmdWatch (39) & Watch Sub-Frames ---
+
+func WriteWatchCommand(w io.Writer, optsBSON []byte) error {
+	if uint32(len(optsBSON)) > MaxWatchOptionsPayloadLen {
+		return fmt.Errorf("WATCH options payload exceeds %d bytes", MaxWatchOptionsPayloadLen)
+	}
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdWatch))
+	if err := writeBytesToBuf(&buf, optsBSON); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadWatchCommand(r io.Reader) ([]byte, error) {
+	var payloadLen uint32
+	if err := binary.Read(r, ByteOrder, &payloadLen); err != nil {
+		return nil, fmt.Errorf("failed to read WATCH payload length: %w", err)
+	}
+	if payloadLen > MaxWatchOptionsPayloadLen {
+		return nil, fmt.Errorf("WATCH payload length (%d) exceeds limit (%d)", payloadLen, MaxWatchOptionsPayloadLen)
+	}
+	return readBoundedSlice(r, payloadLen)
+}
+
+// WriteWatchSubFrame writes [frameKind:1B][payloadLen:u32 LE][payload] onto an active WATCH stream.
+func WriteWatchSubFrame(w io.Writer, frameKind byte, payload []byte) error {
+	if uint32(len(payload)) > MaxWatchSubFrameLen {
+		return fmt.Errorf("watch sub-frame payload (%d bytes) exceeds maximum %d", len(payload), MaxWatchSubFrameLen)
+	}
+	var hdr [5]byte
+	hdr[0] = frameKind
+	ByteOrder.PutUint32(hdr[1:5], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReadWatchSubFrame reads [frameKind:1B][payloadLen:u32 LE][payload] from an active WATCH stream.
+func ReadWatchSubFrame(r io.Reader) (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	kind := hdr[0]
+	n := ByteOrder.Uint32(hdr[1:5])
+	if n > MaxWatchSubFrameLen {
+		return 0, nil, fmt.Errorf("watch sub-frame length %d exceeds maximum %d", n, MaxWatchSubFrameLen)
+	}
+	if n == 0 {
+		return kind, nil, nil
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return 0, nil, err
+	}
+	return kind, buf, nil
+}
+
 // DiscardCommandPayload consumes and validates the exact wire payload for any command opcode (1..38)
 // without executing it, preserving TCP frame synchronization when rejecting a request (e.g., ERR_RATE_LIMITED).
 func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
@@ -385,6 +462,9 @@ func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
 		return err
 	case CmdCollectionItemMutate:
 		_, _, _, err := ReadCollectionItemMutateCommand(r)
+		return err
+	case CmdWatch:
+		_, err := ReadWatchCommand(r)
 		return err
 	default:
 		_, err := ReadCommandPayload(r, cmdType)

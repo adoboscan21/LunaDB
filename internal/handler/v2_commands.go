@@ -449,6 +449,14 @@ func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus 
 	case errors.Is(err, store.ErrImmutableField):
 		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeImmutableField,
 			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
+	case errors.Is(err, store.ErrResumeTokenExpired):
+		var details map[string]any
+		var rtErr *store.ResumeTokenExpiredError
+		if errors.As(err, &rtErr) && rtErr.CurrentResumeToken != "" {
+			details = map[string]any{"current_resume_token": rtErr.CurrentResumeToken}
+		}
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeResumeTokenExpired,
+			fmt.Sprintf("ERROR: %v", err), false, details)
 	default:
 		obs.Global.TotalErrors.Add(1)
 		h.writeResponse(conn, fallbackStatus, fallbackMsg, nil)

@@ -17,9 +17,10 @@ import (
 
 // CollectionManager manages collection metadata, monotonic colIDs, schemas, and background TTL sweeping.
 type CollectionManager struct {
-	mu          sync.RWMutex
-	collections map[string]*PebbleStore
-	byID        map[uint32]*PebbleStore
+	mu              sync.RWMutex
+	collections     map[string]*PebbleStore
+	byID            map[uint32]*PebbleStore
+	historicalNames map[uint32]string
 
 	ttlQuit     chan struct{}
 	ttlStopOnce sync.Once
@@ -29,12 +30,42 @@ type CollectionManager struct {
 // NewCollectionManager creates a CollectionManager backed by the active v2 Pebble Engine.
 func NewCollectionManager() *CollectionManager {
 	cm := &CollectionManager{
-		collections: make(map[string]*PebbleStore),
-		byID:        make(map[uint32]*PebbleStore),
-		ttlQuit:     make(chan struct{}),
+		collections:     make(map[string]*PebbleStore),
+		byID:            make(map[uint32]*PebbleStore),
+		historicalNames: make(map[uint32]string),
+		ttlQuit:         make(chan struct{}),
 	}
 	registerCollectionManager(cm)
 	return cm
+}
+
+// CollectionNameByID resolves a physical colID to its collection name (including historically dropped collections).
+func (cm *CollectionManager) CollectionNameByID(colID uint32) string {
+	if cm == nil {
+		return ""
+	}
+	cm.mu.RLock()
+	if ps, ok := cm.byID[colID]; ok && ps != nil {
+		name := ps.colName
+		cm.mu.RUnlock()
+		return name
+	}
+	name := cm.historicalNames[colID]
+	cm.mu.RUnlock()
+	return name
+}
+
+// RecordHistoricalCollection registers a colID -> name mapping observed in WAL/CDC replay.
+func (cm *CollectionManager) RecordHistoricalCollection(colID uint32, name string) {
+	if cm == nil || name == "" {
+		return
+	}
+	cm.mu.Lock()
+	if cm.historicalNames == nil {
+		cm.historicalNames = make(map[uint32]string)
+	}
+	cm.historicalNames[colID] = name
+	cm.mu.Unlock()
 }
 
 // InitializeFromDisk loads all collection catalogs and persisted index stats from NSMeta (0x04).
@@ -152,10 +183,14 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 		_ = tbClean.Close()
 	}
 
+	if cm.historicalNames == nil {
+		cm.historicalNames = make(map[uint32]string)
+	}
 	for _, meta := range loadedMetas {
 		ps := newPebbleStoreFromMeta(eng, meta)
 		cm.collections[meta.Name] = ps
 		cm.byID[meta.ID] = ps
+		cm.historicalNames[meta.ID] = meta.Name
 	}
 
 	// Single sequential iterator pass over MetaStats ([0x04]['s']) instead of O(Collections * Indexes) point Gets.
@@ -198,6 +233,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 		}
 		cm.collections[globalconst.SystemCollectionName] = ps
 		cm.byID[ps.colID] = ps
+		cm.historicalNames[ps.colID] = globalconst.SystemCollectionName
 	}
 
 	slog.Info("Collection catalog initialized from Pebble", "collections", len(cm.collections))
@@ -236,6 +272,10 @@ func (cm *CollectionManager) GetCollection(name string) DataStore {
 	}
 	cm.collections[name] = ps
 	cm.byID[ps.colID] = ps
+	if cm.historicalNames == nil {
+		cm.historicalNames = make(map[uint32]string)
+	}
+	cm.historicalNames[ps.colID] = name
 	return ps
 }
 
@@ -269,6 +309,10 @@ func (cm *CollectionManager) CreateCollection(name string) (DataStore, error) {
 	}
 	cm.collections[name] = ps
 	cm.byID[ps.colID] = ps
+	if cm.historicalNames == nil {
+		cm.historicalNames = make(map[uint32]string)
+	}
+	cm.historicalNames[ps.colID] = name
 	return ps, nil
 }
 

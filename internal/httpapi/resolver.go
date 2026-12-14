@@ -149,10 +149,11 @@ type routeCacheEntry struct {
 }
 
 type tenantPoolEntry struct {
-	endpointID string
-	configKey  string
-	pool       *UpstreamPool
-	lastUsedNS atomic.Int64
+	endpointID    string
+	configKey     string
+	pool          *UpstreamPool
+	lastUsedNS    atomic.Int64
+	activeStreams atomic.Int64
 }
 
 type endpointTrafficCounters struct {
@@ -298,7 +299,7 @@ func (r *MultiTenantResolver) evictIdlePools(now time.Time) {
 	for el := r.poolLRU.Back(); el != nil; {
 		prev := el.Prev()
 		ent := el.Value.(*tenantPoolEntry)
-		if ent.lastUsedNS.Load() < cutoffNS {
+		if ent.activeStreams.Load() == 0 && ent.lastUsedNS.Load() < cutoffNS {
 			r.poolLRU.Remove(el)
 			delete(r.poolItems, ent.endpointID)
 			toClose = append(toClose, ent.pool)
@@ -585,6 +586,36 @@ func (r *MultiTenantResolver) ResolvePool(req *http.Request) (*UpstreamPool, str
 	return pool, res.EndpointID, nil
 }
 
+// ResolvePoolForWatch resolves req's host/endpoint header and pins activeStreams on the tenantPoolEntry
+// so evictIdlePools never closes the pool while an HTTP/2 Change Stream is open.
+func (r *MultiTenantResolver) ResolvePoolForWatch(req *http.Request) (*UpstreamPool, string, func(), error) {
+	pool, epID, err := r.ResolvePool(req)
+	if err != nil {
+		return nil, epID, nil, err
+	}
+	var pinned *tenantPoolEntry
+	r.poolMu.Lock()
+	if el, ok := r.poolItems[epID]; ok {
+		pinned = el.Value.(*tenantPoolEntry)
+		pinned.activeStreams.Add(1)
+		pinned.lastUsedNS.Store(time.Now().UnixNano())
+	}
+	r.poolMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if pinned != nil {
+				pinned.lastUsedNS.Store(time.Now().UnixNano())
+				if pinned.activeStreams.Add(-1) < 0 {
+					pinned.activeStreams.Store(0)
+				}
+			}
+		})
+	}
+	return pool, epID, release, nil
+}
+
 func routeMatchesInvalidationHost(cachedHost, normHost string) bool {
 	if normHost == "" {
 		return false
@@ -857,4 +888,8 @@ func (m *meteringResponseWriter) Flush() {
 	if f, ok := m.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (m *meteringResponseWriter) Unwrap() http.ResponseWriter {
+	return m.ResponseWriter
 }

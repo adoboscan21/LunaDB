@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
+
 	"lunadb/internal/objstore"
 	"lunadb/internal/obs"
 	"lunadb/internal/storage"
@@ -44,6 +46,7 @@ type RuntimeQuota struct {
 	MaxConns         int   `json:"max_conns"`
 	MaxOpsPerSec     int64 `json:"max_ops_per_sec"`
 	MaxQueryMemoryMB int64 `json:"max_query_memory_mb"`
+	MaxWatchStreams  int   `json:"max_watch_streams,omitempty"`
 	ReadOnly         bool  `json:"read_only"`
 }
 
@@ -78,7 +81,17 @@ const (
 	ReplOpSet         ReplOpKind = 1
 	ReplOpDelete      ReplOpKind = 2
 	ReplOpDeleteRange ReplOpKind = 3
+	// ReplOpCDCMeta carries optional Change Stream operation metadata (insert vs update + field diff)
+	// inside ReplRecord without writing extra keys to Pebble or breaking replica/PITR apply.
+	ReplOpCDCMeta ReplOpKind = 0x7F
 )
+
+// CDCOpMeta encodes Change Stream metadata attached to a document write inside ReplRecord.
+type CDCOpMeta struct {
+	IsUpdate      bool           `bson:"u"`
+	UpdatedFields map[string]any `bson:"uf,omitempty"`
+	RemovedFields []string       `bson:"rf,omitempty"`
+}
 
 // ReplOp is a single physical Pebble batch mutation replicated by LSN.
 type ReplOp struct {
@@ -309,6 +322,12 @@ type Engine struct {
 	rateMu         sync.Mutex
 	rateTokens     float64
 	rateLastRefill time.Time
+
+	// Change Streams / CDC O(1) rotating broadcast channel and active watcher telemetry
+	watchNotifyMu  sync.Mutex
+	watchNotifyCh  chan struct{}
+	activeWatchers atomic.Int64
+	watchEventsOut atomic.Uint64
 }
 
 var (
@@ -366,13 +385,14 @@ func InitEngine(opts EngineOptions) error {
 	}
 
 	e := &Engine{
-		opts:         opts,
-		storage:      engStorage,
-		inFlight:     make(map[uint64]struct{}, 64),
-		replDone:     make(map[uint64]bool, 64),
-		onReplHook:   opts.OnReplCommit,
-		objStore:     opts.ObjectStore,
-		backupEncKey: append([]byte(nil), opts.BackupEncryptionKey...),
+		opts:          opts,
+		storage:       engStorage,
+		inFlight:      make(map[uint64]struct{}, 64),
+		replDone:      make(map[uint64]bool, 64),
+		onReplHook:    opts.OnReplCommit,
+		objStore:      opts.ObjectStore,
+		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
+		watchNotifyCh: make(chan struct{}),
 	}
 	e.role.Store(opts.Role)
 	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
@@ -453,6 +473,7 @@ func closeEngineLocked() error {
 	if !e.open.Swap(false) {
 		return nil
 	}
+	e.BroadcastWatchers()
 	if e.storage != nil {
 		// Persist monotonic last_lsn checkpoint cleanly on shutdown (if writable).
 		if lsn := e.lastLSN.Load(); lsn > 0 && !e.IsReplica() {
@@ -588,6 +609,97 @@ func (e *Engine) ObjectStore() *objstore.Client {
 	c := e.objStore
 	e.mu.RUnlock()
 	return c
+}
+
+// WALArchiveDir returns the configured local PITR WAL archive directory (empty if disabled).
+func (e *Engine) WALArchiveDir() string {
+	e.mu.RLock()
+	d := e.opts.WALArchiveDir
+	e.mu.RUnlock()
+	return d
+}
+
+// WatchNotifyChan returns a channel closed as soon as the next commit, replica apply, suspend, or close occurs.
+func (e *Engine) WatchNotifyChan() <-chan struct{} {
+	e.watchNotifyMu.Lock()
+	ch := e.watchNotifyCh
+	if ch == nil {
+		ch = make(chan struct{})
+		e.watchNotifyCh = ch
+	}
+	e.watchNotifyMu.Unlock()
+	return ch
+}
+
+// BroadcastWatchers wakes all waiting Change Stream cursors in O(1) without blocking commits.
+func (e *Engine) BroadcastWatchers() {
+	e.watchNotifyMu.Lock()
+	if e.watchNotifyCh != nil {
+		close(e.watchNotifyCh)
+	}
+	e.watchNotifyCh = make(chan struct{})
+	e.watchNotifyMu.Unlock()
+}
+
+// TryAcquireWatchStream reserves a Change Stream slot, enforcing RuntimeQuota.MaxWatchStreams when > 0.
+func (e *Engine) TryAcquireWatchStream() error {
+	if err := e.CheckActive(); err != nil {
+		return err
+	}
+	for {
+		cur := e.activeWatchers.Load()
+		q := e.GetQuota()
+		if q.MaxWatchStreams > 0 && int(cur) >= q.MaxWatchStreams {
+			return &QuotaExceededError{
+				Resource: "watch_streams",
+				Reason:   "maximum concurrent change streams reached for active plan",
+				Current:  cur,
+				Limit:    int64(q.MaxWatchStreams),
+			}
+		}
+		if e.activeWatchers.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
+	}
+}
+
+// ReleaseWatchStream releases a previously acquired Change Stream slot.
+func (e *Engine) ReleaseWatchStream() {
+	if e.activeWatchers.Add(-1) < 0 {
+		e.activeWatchers.Store(0)
+	}
+}
+
+// ActiveWatchers returns the number of active Change Stream subscribers on this node.
+func (e *Engine) ActiveWatchers() int {
+	n := e.activeWatchers.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
+}
+
+// AddWatchEventsOut increments the total number of real CDC change events delivered to watchers (excluding heartbeats).
+func (e *Engine) AddWatchEventsOut(n uint64) {
+	if n > 0 {
+		e.watchEventsOut.Add(n)
+	}
+}
+
+// WatchEventsOut returns the cumulative count of delivered CDC change events (excluding idle heartbeats).
+func (e *Engine) WatchEventsOut() uint64 {
+	return e.watchEventsOut.Load()
+}
+
+// WaitWatchersDrained waits up to timeout for active watchers to flush WatchFrameEnd and release their slots.
+func (e *Engine) WaitWatchersDrained(timeout time.Duration) {
+	if e.ActiveWatchers() == 0 || timeout <= 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for e.ActiveWatchers() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // BackupEncryptionKey returns a defensive copy of the 32-byte AES-256-GCM backup encryption key (nil if disabled).
@@ -772,6 +884,7 @@ func (e *Engine) Suspend(reason string) {
 		reason:    norm,
 		retryable: retryable,
 	})
+	e.BroadcastWatchers()
 }
 
 // Resume clears the suspended state immediately.
@@ -1143,6 +1256,31 @@ func (tb *TrackedBatch) Get(key []byte) ([]byte, bool, error) {
 
 func (tb *TrackedBatch) Count() int { return tb.batch.Count() }
 
+// IsTracking reports whether this batch records physical & CDC operations to NSRepl.
+func (tb *TrackedBatch) IsTracking() bool { return tb != nil && tb.track }
+
+// RecordCDCMeta appends optional Change Stream metadata (insert vs update + field diff) to the ReplRecord
+// without mutating Pebble's primary/index namespaces.
+func (tb *TrackedBatch) RecordCDCMeta(docKey []byte, isUpdate bool, diff *UpdateDiff) {
+	if tb == nil || !tb.track || len(docKey) == 0 {
+		return
+	}
+	meta := CDCOpMeta{IsUpdate: isUpdate}
+	if isUpdate && diff != nil {
+		if len(diff.UpdatedFields) > 0 {
+			meta.UpdatedFields = diff.UpdatedFields
+		}
+		if len(diff.RemovedFields) > 0 {
+			meta.RemovedFields = diff.RemovedFields
+		}
+	}
+	raw, err := bson.Marshal(meta)
+	if err != nil {
+		return
+	}
+	kCopy := append([]byte(nil), docKey...)
+	tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpCDCMeta, Key: kCopy, Value: raw})
+}
 // AssignedLSN returns the durable replication LSN assigned when this batch committed (or engine LastLSN if non-tracked).
 func (tb *TrackedBatch) AssignedLSN() uint64 { return tb.assignedLSN }
 
@@ -1216,6 +1354,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 
 	tb.engine.replCommitMu.Unlock()
 	tb.engine.ckptMu.RUnlock()
+	tb.engine.BroadcastWatchers()
 
 	if hook != nil {
 		if err := hook(lsn, recBytes); err != nil {
@@ -1321,5 +1460,6 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	if rec.LSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(rec.LSN + 1)
 	}
+	e.BroadcastWatchers()
 	return rec, nil
 }

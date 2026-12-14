@@ -448,6 +448,13 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 			unlock()
 			return nil, err
 		}
+		if tb.IsTracking() {
+			var diff *UpdateDiff
+			if exists {
+				diff = ComputeBSONUpdateDiff(oldPayload, targetVal)
+			}
+			tb.RecordCDCMeta(docKey, exists, diff)
+		}
 
 		commitErr := tb.Commit(ctx)
 		_ = tb.Close()
@@ -675,6 +682,9 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 			unlock()
 			return MutateResult{}, err
 		}
+		if tb.IsTracking() {
+			tb.RecordCDCMeta(docKey, exists, diff)
+		}
 
 		commitErr := tb.Commit(ctx)
 		assignedLSN := tb.AssignedLSN()
@@ -804,6 +814,9 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 		env := storage.EncodeRecordEnvelope(val, nowNano, seq)
 		if err := tb.Set(dk, env); err != nil {
 			return 0, 0, err
+		}
+		if tb.IsTracking() {
+			tb.RecordCDCMeta(dk, false, nil)
 		}
 		inserted++
 		writtenDocKeys = append(writtenDocKeys, string(dk))
@@ -935,6 +948,9 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 			if err := tb.Set(dk, env); err != nil {
 				opErr = err
 				break
+			}
+			if tb.IsTracking() {
+				tb.RecordCDCMeta(dk, true, ComputeBSONUpdateDiff(oldPayload, newVal))
 			}
 			updated++
 			writtenDocKeys = append(writtenDocKeys, string(dk))

@@ -581,6 +581,7 @@ func main() {
 	}
 
 	replMgr := repl.NewManager(cfg.ReplSyncMode, cfg.ReplSyncTimeout, cfg.WALArchiveDir)
+	replMgr.SetHotWindowRecords(cfg.ReplHotWindowRecords)
 	replMgr.ConfigureObjectStore(s3Client, encKey, cfg.WALRetentionHours)
 	defer replMgr.Close()
 

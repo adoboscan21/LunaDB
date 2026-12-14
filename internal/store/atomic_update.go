@@ -1485,3 +1485,45 @@ func bsonValuesStrictTypeEqual(a, b any) bool {
 	}
 	return bsonValuesEquivalent(a, b)
 }
+
+// ComputeBSONUpdateDiff computes a concise field-level UpdateDiff between oldBSON and newBSON
+// for Change Streams CDC on full-document or shallow-merge updates.
+func ComputeBSONUpdateDiff(oldBSON, newBSON []byte) *UpdateDiff {
+	if len(oldBSON) == 0 || len(newBSON) == 0 {
+		return nil
+	}
+	var oldDoc, newDoc bson.D
+	if err := bson.Unmarshal(oldBSON, &oldDoc); err != nil {
+		return nil
+	}
+	if err := bson.Unmarshal(newBSON, &newDoc); err != nil {
+		return nil
+	}
+	diff := &UpdateDiff{
+		UpdatedFields: make(map[string]any),
+	}
+	newByKey := make(map[string]any, len(newDoc))
+	for _, el := range newDoc {
+		newByKey[el.Key] = el.Value
+	}
+	oldByKey := make(map[string]any, len(oldDoc))
+	for _, el := range oldDoc {
+		oldByKey[el.Key] = el.Value
+		if _, stillPresent := newByKey[el.Key]; !stillPresent && el.Key != "_id" {
+			diff.RemovedFields = append(diff.RemovedFields, el.Key)
+		}
+	}
+	for _, el := range newDoc {
+		if el.Key == "_id" {
+			continue
+		}
+		oldVal, existed := oldByKey[el.Key]
+		if !existed || !bsonValuesStrictTypeEqual(oldVal, el.Value) {
+			diff.UpdatedFields[el.Key] = el.Value
+		}
+	}
+	if len(diff.RemovedFields) > 1 {
+		sort.Strings(diff.RemovedFields)
+	}
+	return diff
+}

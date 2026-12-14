@@ -167,11 +167,12 @@ type UpstreamPool struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu         sync.Mutex
-	closed     bool
-	totalConns int
-	idle       []*upstreamConn
-	waiters    []chan struct{}
+	mu                sync.Mutex
+	closed            bool
+	totalConns        int
+	activeWatchConns  int
+	idle              []*upstreamConn
+	waiters           []chan struct{}
 }
 
 // NewUpstreamPool constructs a validated TLS 1.2+ connection pool to lunadb-server.
@@ -719,4 +720,128 @@ func (p *UpstreamPool) IssueToken(ctx context.Context, username, password string
 		return "", "", time.Time{}, fmt.Errorf("failed to decode token response: %w", uErr)
 	}
 	return out.Token, out.Username, out.ExpiresAt.UTC(), nil
+}
+
+const maxGatewayWatchStreamsPerPool = 256
+
+// DedicatedWatchConn wraps a non-pooled TLS connection upgraded to CmdWatch (39) so long-lived
+// SSE/NDJSON Change Streams never starve UpstreamPool's short-request PoolSize.
+type DedicatedWatchConn struct {
+	pool      *UpstreamPool
+	conn      net.Conn
+	Handshake []byte
+	stopReq   func() bool
+	stopPool  func() bool
+	closeOnce sync.Once
+}
+
+// ReadSubFrame reads the next [kind 1B][len 4B LE][payload] watch sub-frame from lunadb-server.
+func (w *DedicatedWatchConn) ReadSubFrame() (byte, []byte, error) {
+	if w == nil || w.conn == nil {
+		return 0, nil, io.EOF
+	}
+	return protocol.ReadWatchSubFrame(w.conn)
+}
+
+// Close tears down the dedicated watch socket and decrements the pool's activeWatchConns counter.
+func (w *DedicatedWatchConn) Close() error {
+	if w == nil {
+		return nil
+	}
+	var err error
+	w.closeOnce.Do(func() {
+		if w.stopReq != nil {
+			w.stopReq()
+		}
+		if w.stopPool != nil {
+			w.stopPool()
+		}
+		if w.conn != nil {
+			err = w.conn.Close()
+		}
+		if w.pool != nil {
+			w.pool.mu.Lock()
+			if w.pool.activeWatchConns > 0 {
+				w.pool.activeWatchConns--
+			}
+			w.pool.mu.Unlock()
+		}
+	})
+	return err
+}
+
+// DialDedicatedWatch opens a dedicated, non-pooled TLS connection to lunadb-server, authenticates cred,
+// and initiates CmdWatch (39), enforcing UpstreamQuota / MaxWatchStreams cleanly.
+func (p *UpstreamPool) DialDedicatedWatch(ctx context.Context, cred AuthCreds, optsBSON []byte) (*DedicatedWatchConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrPoolClosed
+	}
+	if p.activeWatchConns >= maxGatewayWatchStreamsPerPool {
+		p.mu.Unlock()
+		return nil, &UpstreamProtocolError{
+			Response: UpstreamResponse{
+				Status:  protocol.StatusError,
+				Message: "gateway concurrent watch stream limit reached",
+				Structured: &protocol.StructuredError{
+					Code:      protocol.ErrCodeQuotaExceeded,
+					Message:   "gateway concurrent watch stream limit reached",
+					Retryable: false,
+					Details:   map[string]any{"resource": "watch_streams"},
+				},
+			},
+		}
+	}
+	p.activeWatchConns++
+	p.mu.Unlock()
+
+	releaseSlot := func() {
+		p.mu.Lock()
+		if p.activeWatchConns > 0 {
+			p.activeWatchConns--
+		}
+		p.mu.Unlock()
+	}
+
+	uc, err := p.dialAndAuth(ctx, cred)
+	if err != nil {
+		releaseSlot()
+		return nil, err
+	}
+
+	resp, rtErr := p.roundTripRaw(ctx, uc.conn, func(w io.Writer) error {
+		return protocol.WriteWatchCommand(w, optsBSON)
+	})
+	if rtErr != nil {
+		_ = uc.conn.Close()
+		releaseSlot()
+		return nil, rtErr
+	}
+	if resp.Status != protocol.StatusOk {
+		_ = uc.conn.Close()
+		releaseSlot()
+		if resp.Status == protocol.StatusUnauthorized {
+			return nil, fmt.Errorf("%w: %s", ErrUpstreamAuthFailed, resp.Message)
+		}
+		return nil, &UpstreamProtocolError{Response: resp}
+	}
+
+	// Clear deadlines for continuous streaming and wire context + pool cancellation to close socket immediately.
+	_ = uc.conn.SetDeadline(time.Time{})
+	dw := &DedicatedWatchConn{
+		pool:      p,
+		conn:      uc.conn,
+		Handshake: resp.Data,
+	}
+	dw.stopReq = context.AfterFunc(ctx, func() {
+		_ = uc.conn.Close()
+	})
+	dw.stopPool = context.AfterFunc(p.baseCtx, func() {
+		_ = uc.conn.Close()
+	})
+	return dw, nil
 }

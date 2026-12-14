@@ -64,6 +64,7 @@ type Config struct {
 	ReplSyncTimeout        time.Duration
 	ReplCertPath           string
 	ReplInsecureSkipVerify bool
+	ReplHotWindowRecords   int
 	WALArchiveDir          string
 	WALRetentionHours      int
 	S3Endpoint             string
@@ -111,9 +112,10 @@ func NewDefaultConfig() Config {
 		Role:              "primary",
 		ReplEnabled:       false,
 		ReplSyncMode:      "async",
-		ReplSyncTimeout:   5 * time.Second,
-		ReplCertPath:      "certificates/server.crt",
-		WALRetentionHours: 168, // 7 days default (0 disables automatic pruning)
+		ReplSyncTimeout:      5 * time.Second,
+		ReplCertPath:         "certificates/server.crt",
+		ReplHotWindowRecords: 16384,
+		WALRetentionHours:    168, // 7 days default (0 disables automatic pruning)
 	}
 }
 
@@ -197,8 +199,20 @@ func applyEnvConfig(cfg *Config) {
 			cfg.MaxOpenFiles = 256
 			cfg.MaxQueryMemoryMB = 16
 			cfg.MinFreeDiskMB = 64
+			cfg.ReplHotWindowRecords = 2048
+		case "pro":
+			cfg.MemoryProfile = "pro"
+			cfg.CacheSizeMB = 64
+			cfg.MemTableSizeMB = 16
+			cfg.ReplHotWindowRecords = 16384
+		case "business":
+			cfg.MemoryProfile = "business"
+			cfg.CacheSizeMB = 256
+			cfg.MemTableSizeMB = 32
+			cfg.ReplHotWindowRecords = 65536
 		case "default", "standard":
 			cfg.MemoryProfile = "default"
+			cfg.ReplHotWindowRecords = 65536
 		default:
 			slog.Warn("Invalid LUNADB_MEMORY_PROFILE value, keeping default", "value", profEnv)
 		}
@@ -268,6 +282,7 @@ func applyEnvConfig(cfg *Config) {
 		cfg.ReplCertPath = v
 	}
 	overrideBool("LUNADB_REPL_INSECURE_SKIP_VERIFY", &cfg.ReplInsecureSkipVerify)
+	overridePositiveInt("LUNADB_REPL_HOT_WINDOW_RECORDS", &cfg.ReplHotWindowRecords)
 	if v := os.Getenv("LUNADB_WAL_ARCHIVE_DIR"); v != "" {
 		cfg.WALArchiveDir = v
 	}

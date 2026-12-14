@@ -34,8 +34,9 @@ type Manager struct {
 	syncTimeout    time.Duration
 	archiveDir     string
 	objClient      *objstore.Client
-	encKey         []byte
-	retentionHours int
+	encKey           []byte
+	retentionHours   int
+	hotWindowRecords int
 
 	mu          sync.Mutex
 	replicas    map[string]*replicaSession
@@ -85,15 +86,27 @@ func NewManager(syncMode string, syncTimeout time.Duration, archiveDir string) *
 		syncTimeout = 5 * time.Second
 	}
 	m := &Manager{
-		syncMode:       syncMode,
-		syncTimeout:    syncTimeout,
-		archiveDir:     archiveDir,
-		replicas:       make(map[string]*replicaSession),
-		archiverNotify: make(chan struct{}, 1),
-		quit:           make(chan struct{}),
+		syncMode:         syncMode,
+		syncTimeout:      syncTimeout,
+		archiveDir:       archiveDir,
+		hotWindowRecords: 2048,
+		replicas:         make(map[string]*replicaSession),
+		archiverNotify:   make(chan struct{}, 1),
+		quit:             make(chan struct{}),
 	}
 	m.ackCond = sync.NewCond(&m.mu)
 	return m
+}
+
+// SetHotWindowRecords configures how many recent NSRepl records are retained in Pebble before pruning
+// (always additionally bounded by <= 32 MiB of serialized NSRepl payload).
+func (m *Manager) SetHotWindowRecords(records int) {
+	if m == nil || records <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.hotWindowRecords = records
+	m.mu.Unlock()
 }
 
 // ConnectedReplicaCount returns the number of currently streaming replicas.
@@ -130,6 +143,17 @@ func (m *Manager) OnCommitHook(lsn uint64, _ []byte) error {
 			case m.archiverNotify <- struct{}{}:
 			default:
 			}
+		}
+	} else if !hasReplicas && lsn%512 == 0 {
+		// Standalone mode without PITR archive target: keep NSRepl bounded to hotWindowRecords (<= 32 MiB) for CDC watchers!
+		m.mu.Lock()
+		hw := m.hotWindowRecords
+		m.mu.Unlock()
+		if hw <= 0 {
+			hw = 2048
+		}
+		if lsn > uint64(hw) {
+			go m.pruneNSReplUpTo(lsn, uint64(hw))
 		}
 	}
 
@@ -562,25 +586,81 @@ func (m *Manager) ArchiveOnce() {
 	// Safe NSRepl pruning: never delete records still needed by any connected replica!
 	safePruneLSN := lastArchived
 	m.mu.Lock()
+	hw := m.hotWindowRecords
 	for _, s := range m.replicas {
 		if rLSN := s.appliedLSN.Load(); rLSN < safePruneLSN {
 			safePruneLSN = rLSN
 		}
 	}
 	m.mu.Unlock()
-
-	// Retain a small hot window (256 records) to absorb brief replica reconnects without full snapshot,
-	// and persist monotonic MetaRepl/last_lsn so startup recovery never regresses after pruning.
-	if safePruneLSN > 256 {
-		pruneEnd := safePruneLSN - 256
-		var lsnBuf [8]byte
-		binary.BigEndian.PutUint64(lsnBuf[:], lastArchived)
-		b := st.NewBatch(false)
-		_ = b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:])
-		_ = b.DeleteRange(storage.EncodeReplKey(0), storage.EncodeReplKey(pruneEnd+1))
-		_ = b.Commit(context.Background(), storage.SyncNoSync)
-		_ = b.Close()
+	if hw <= 0 {
+		hw = 2048
 	}
+
+	// Retain a bounded hot window (hotWindowRecords, capped at <= 32 MiB) for brief replica/CDC reconnects,
+	// and persist monotonic MetaRepl/last_lsn so startup recovery never regresses after pruning.
+	m.pruneNSReplWithWatermark(st, safePruneLSN, lastArchived, uint64(hw))
+}
+
+const maxHotWindowBytes = 32 << 20 // 32 MiB hard ceiling on retained NSRepl window
+
+func (m *Manager) pruneNSReplUpTo(safePruneLSN, hotWindow uint64) {
+	eng := store.GetEngine()
+	if eng == nil || eng.IsReplica() {
+		return
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	for _, s := range m.replicas {
+		if rLSN := s.appliedLSN.Load(); rLSN < safePruneLSN {
+			safePruneLSN = rLSN
+		}
+	}
+	m.mu.Unlock()
+	m.pruneNSReplWithWatermark(st, safePruneLSN, eng.LastLSN(), hotWindow)
+}
+
+func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLSN, persistedWatermark, hotWindow uint64) {
+	if safePruneLSN == 0 {
+		return
+	}
+	var pruneEnd uint64
+	if safePruneLSN > hotWindow {
+		pruneEnd = safePruneLSN - hotWindow
+	}
+	// Also enforce the <= 32 MiB byte ceiling over retained NSRepl records [pruneEnd+1 .. safePruneLSN].
+	it, err := st.NewIter(context.Background(), storage.IterOptions{
+		LowerBound: storage.EncodeReplKey(pruneEnd + 1),
+		UpperBound: storage.EncodeReplKey(safePruneLSN + 1),
+	})
+	if err == nil {
+		var retainedBytes int64
+		for it.Last(); it.Valid(); it.Prev() {
+			lsn, ok := storage.DecodeReplLSN(it.Key())
+			if !ok {
+				continue
+			}
+			retainedBytes += int64(len(it.Key()) + len(it.Value()))
+			if retainedBytes > maxHotWindowBytes && lsn > pruneEnd {
+				pruneEnd = lsn
+				break
+			}
+		}
+		_ = it.Close()
+	}
+	if pruneEnd == 0 {
+		return
+	}
+	var lsnBuf [8]byte
+	binary.BigEndian.PutUint64(lsnBuf[:], persistedWatermark)
+	b := st.NewBatch(false)
+	_ = b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:])
+	_ = b.DeleteRange(storage.EncodeReplKey(0), storage.EncodeReplKey(pruneEnd+1))
+	_ = b.Commit(context.Background(), storage.SyncNoSync)
+	_ = b.Close()
 }
 
 // Close shuts down the replication manager and background archiver cleanly.

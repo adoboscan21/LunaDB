@@ -797,6 +797,9 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					foldErr = err
 					break
 				}
+				if tb.IsTracking() {
+					tb.RecordCDCMeta(grp.docKey, false, nil)
+				}
 				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
 				docCountDeltas[grp.store]++
 
@@ -826,6 +829,9 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				if err := tb.Set(grp.docKey, env); err != nil {
 					foldErr = err
 					break
+				}
+				if tb.IsTracking() {
+					tb.RecordCDCMeta(grp.docKey, true, ComputeBSONUpdateDiff(oldPayload, currVal))
 				}
 				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
 

@@ -54,7 +54,7 @@ const (
 
 // IsValidCommandType verifies whether the command byte corresponds to a defined v1 or v2 protocol opcode.
 func IsValidCommandType(cmd CommandType) bool {
-	return cmd >= CmdCollectionCreate && cmd <= CmdCollectionItemMutate
+	return cmd >= CmdCollectionCreate && cmd <= CmdWatch
 }
 
 // ResponseStatus defines the status of a server response.
