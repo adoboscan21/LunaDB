@@ -245,8 +245,9 @@ func (h *ConnectionHandler) handleCollectionIndexList(r io.Reader, conn net.Conn
 
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	indexedFields := colStore.ListIndexes()
+	indexSpecs := colStore.ListIndexSpecs()
 
-	bsonResponse, err := bson.Marshal(bson.M{"list": indexedFields})
+	bsonResponse, err := bson.Marshal(bson.M{"list": indexedFields, "specs": indexSpecs})
 	if err != nil {
 		slog.Error("Failed to marshal index list", "collection", collectionName, "error", err)
 		h.writeResponse(conn, protocol.StatusError, "Failed to marshal index list", nil)

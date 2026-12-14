@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -577,7 +578,34 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 			lockedStripes[hashKeyStripe(lk)] = struct{}{}
 		}
 
-		unlock := eng.LockKeys(lockKeys)
+		unlockKeys := eng.LockKeys(lockKeys)
+
+		// Refresh index specs and schemas AFTER acquiring LockKeys so concurrent online CreateIndexEx
+		// LockAllStripes() barriers partition pre-snapshot vs post-barrier transactions without gaps.
+		for col, ps := range storesByCol {
+			colSpecs[col] = ps.snapshotIndexes(true)
+			colSchemas[col] = ps.currentSchema()
+		}
+
+		// Lock vecMu in deterministic ascending colID order for any target store with vector indexes.
+		var vecStores []*PebbleStore
+		for _, ps := range storesByCol {
+			if ps.hasVectorIndex() {
+				vecStores = append(vecStores, ps)
+			}
+		}
+		if len(vecStores) > 1 {
+			sort.Slice(vecStores, func(i, j int) bool { return vecStores[i].colID < vecStores[j].colID })
+		}
+		for _, ps := range vecStores {
+			ps.vecMu.Lock()
+		}
+		unlock := func() {
+			for i := len(vecStores) - 1; i >= 0; i-- {
+				vecStores[i].vecMu.Unlock()
+			}
+			unlockKeys()
+		}
 
 		engStorage, err := eng.Storage()
 		if err != nil {
@@ -622,6 +650,7 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 		writtenDocKeys := make([]string, 0, len(groups))
 		docCountDeltas := make(map[*PebbleStore]int64)
 		var missingUniqueKeys [][]byte
+		var vecOv *vecBatchOverlay
 		var foldErr error
 
 		for _, grp := range groups {
@@ -775,7 +804,7 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 			case !originallyExisted && !currExists:
 				continue // Set then Delete on a new key -> net no-op
 			case !originallyExisted && currExists:
-				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, nil, false, currVal, true, specs)
+				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, nil, false, currVal, true, specs)
 				if pErr != nil {
 					foldErr = pErr
 					break
@@ -789,6 +818,10 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					continue
 				}
 				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+					foldErr = err
+					break
+				}
+				if err := grp.store.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, grp.target.key, nil, false, currVal, true, plan.VectorSpecs); err != nil {
 					foldErr = err
 					break
 				}
@@ -804,7 +837,7 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				docCountDeltas[grp.store]++
 
 			case originallyExisted && currExists:
-				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, currVal, true, specs)
+				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, oldPayload, true, currVal, true, specs)
 				if pErr != nil {
 					foldErr = pErr
 					break
@@ -818,6 +851,10 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					continue
 				}
 				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+					foldErr = err
+					break
+				}
+				if err := grp.store.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, grp.target.key, oldPayload, true, currVal, true, plan.VectorSpecs); err != nil {
 					foldErr = err
 					break
 				}
@@ -839,18 +876,17 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				if len(missingUniqueKeys) > 0 {
 					continue
 				}
-				plan, pErr := computeIndexPlan(grp.store.colID, grp.target.key, oldPayload, true, nil, false, specs)
+				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, oldPayload, true, nil, false, specs)
 				if pErr != nil {
 					foldErr = pErr
 					break
 				}
-				for _, delK := range plan.Deletes {
-					if err := tb.Delete(delK); err != nil {
-						foldErr = err
-						break
-					}
+				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
+					foldErr = err
+					break
 				}
-				if foldErr != nil {
+				if err := grp.store.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, grp.target.key, oldPayload, true, nil, false, plan.VectorSpecs); err != nil {
+					foldErr = err
 					break
 				}
 				if err := tb.Delete(grp.docKey); err != nil {

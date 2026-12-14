@@ -24,27 +24,39 @@ type indexEntry struct {
 	UniqueSpec *IndexSpec // non-nil iff this key enforces a UNIQUE constraint (no docID suffix)
 }
 
-// indexMutationPlan describes exact index deletions, unique checks, and insertions for one document mutation.
+// indexMutationPlan describes exact index deletions, unique checks, insertions, associative merges,
+// and HNSW vector index specs requiring mutation for one document change.
 type indexMutationPlan struct {
 	Deletes      [][]byte
 	Puts         []indexEntry
 	UniqueChecks []indexEntry // subset of Puts whose Key must not belong to another docID
+	Merges       []indexMergeOp
+	VectorSpecs  []IndexSpec
 }
 
-// NormalizeIndexSpec validates and normalizes an IndexSpec (auto-generating Name, directions, HasCI).
+// NormalizeIndexSpec validates and normalizes an IndexSpec (auto-generating Name, Type, directions, HasCI, FullText/Vector defaults).
 func NormalizeIndexSpec(spec IndexSpec) (IndexSpec, error) {
 	if len(spec.Fields) == 0 {
 		return IndexSpec{}, fmt.Errorf("%w: index requires at least one field", ErrInvalidIndexField)
 	}
+	effType := spec.EffectiveType()
+	switch effType {
+	case IndexTypeBTree, IndexTypeFullText, IndexTypeVector:
+	default:
+		return IndexSpec{}, fmt.Errorf("%w: unsupported index type '%s' (must be 'btree', 'fulltext', or 'vector')", ErrInvalidIndexField, spec.Type)
+	}
+	spec.Type = effType
+
 	seenFields := make(map[string]struct{}, len(spec.Fields))
 	var nameParts []string
+	var rawFieldNames []string
 	for i := range spec.Fields {
 		f := strings.TrimSpace(spec.Fields[i].Field)
 		if f == "" {
 			return IndexSpec{}, fmt.Errorf("%w: empty field name at position %d", ErrInvalidIndexField, i)
 		}
 		if _, dup := seenFields[f]; dup {
-			return IndexSpec{}, fmt.Errorf("%w: duplicate field '%s' in composite index", ErrInvalidIndexField, f)
+			return IndexSpec{}, fmt.Errorf("%w: duplicate field '%s' in index", ErrInvalidIndexField, f)
 		}
 		seenFields[f] = struct{}{}
 		dir := strings.ToLower(strings.TrimSpace(spec.Fields[i].Direction))
@@ -53,27 +65,131 @@ func NormalizeIndexSpec(spec IndexSpec) (IndexSpec, error) {
 		} else if dir != globalconst.SortAsc && dir != globalconst.SortDesc {
 			return IndexSpec{}, fmt.Errorf("%w: invalid direction '%s' for field '%s'", ErrInvalidIndexField, dir, f)
 		}
+		if effType != IndexTypeBTree {
+			dir = globalconst.SortAsc
+		}
 		spec.Fields[i].Field = f
 		spec.Fields[i].Direction = dir
 		nameParts = append(nameParts, f+"_"+dir)
+		rawFieldNames = append(rawFieldNames, f)
 	}
 	if spec.TTLSeconds < 0 {
 		return IndexSpec{}, fmt.Errorf("%w: ttl_seconds cannot be negative", ErrInvalidIndexField)
 	}
-	if spec.TTLSeconds > 0 && len(spec.Fields) != 1 {
-		return IndexSpec{}, fmt.Errorf("%w: TTL index must be defined on a single DateTime field", ErrInvalidIndexField)
-	}
-	if strings.TrimSpace(spec.Name) == "" {
-		if len(spec.Fields) == 1 && spec.Fields[0].Direction == globalconst.SortAsc && !spec.Unique && len(spec.PartialFilter) == 0 && spec.TTLSeconds == 0 && len(spec.Include) == 0 {
-			spec.Name = spec.Fields[0].Field
-		} else {
-			spec.Name = "idx_" + strings.Join(nameParts, "__")
+
+	switch effType {
+	case IndexTypeFullText:
+		if spec.Unique || spec.TTLSeconds > 0 || len(spec.Include) > 0 || spec.Vector != nil {
+			return IndexSpec{}, fmt.Errorf("%w: fulltext index cannot combine unique, ttl_seconds, include, or vector options", ErrInvalidIndexField)
 		}
+		ft := &FullTextIndexOptions{}
+		if spec.FullText != nil {
+			cp := *spec.FullText
+			ft = &cp
+		}
+		lang := strings.ToLower(strings.TrimSpace(ft.Language))
+		switch lang {
+		case "", "none":
+			ft.Language = "none"
+		case "en", "es":
+			ft.Language = lang
+		default:
+			return IndexSpec{}, fmt.Errorf("%w: unsupported fulltext language '%s' (must be 'none', 'en', or 'es')", ErrInvalidIndexField, ft.Language)
+		}
+		if ft.K1 == 0 {
+			ft.K1 = defaultBM25K1
+		} else if math.IsNaN(ft.K1) || math.IsInf(ft.K1, 0) || ft.K1 <= 0 || ft.K1 > 10 {
+			return IndexSpec{}, fmt.Errorf("%w: fulltext k1 must be in (0, 10]", ErrInvalidIndexField)
+		}
+		if ft.B == 0 && spec.FullText == nil {
+			ft.B = defaultBM25B
+		} else if ft.B == 0 {
+			ft.B = defaultBM25B
+		} else if math.IsNaN(ft.B) || math.IsInf(ft.B, 0) || ft.B < 0 || ft.B > 1 {
+			return IndexSpec{}, fmt.Errorf("%w: fulltext b must be in [0, 1]", ErrInvalidIndexField)
+		}
+		for wf, wv := range ft.Weights {
+			if math.IsNaN(wv) || math.IsInf(wv, 0) || wv <= 0 || wv > 1000 {
+				return IndexSpec{}, fmt.Errorf("%w: invalid fulltext weight for '%s' (must be in (0, 1000])", ErrInvalidIndexField, wf)
+			}
+		}
+		spec.FullText = ft
+		spec.HasCI = false
+		if strings.TrimSpace(spec.Name) == "" {
+			spec.Name = "idx_ft_" + strings.Join(rawFieldNames, "__")
+		}
+		return spec, nil
+
+	case IndexTypeVector:
+		if len(spec.Fields) != 1 {
+			return IndexSpec{}, fmt.Errorf("%w: vector index must target exactly one field", ErrInvalidIndexField)
+		}
+		if spec.Vector == nil {
+			return IndexSpec{}, fmt.Errorf("%w: vector index requires vector options (dimensions, metric)", ErrInvalidIndexField)
+		}
+		if spec.Unique || spec.TTLSeconds > 0 || len(spec.Include) > 0 || spec.Multikey || spec.FullText != nil {
+			return IndexSpec{}, fmt.Errorf("%w: vector index cannot combine unique, ttl_seconds, include, multikey, or fulltext options", ErrInvalidIndexField)
+		}
+		vc := *spec.Vector
+		if vc.Dimensions < 1 || vc.Dimensions > MaxVectorDimensions {
+			return IndexSpec{}, fmt.Errorf("%w: vector dimensions %d out of range [1, %d]", ErrInvalidIndexField, vc.Dimensions, MaxVectorDimensions)
+		}
+		metric := strings.ToLower(strings.TrimSpace(vc.Metric))
+		if metric == "" {
+			metric = VectorMetricCosine
+		}
+		switch metric {
+		case VectorMetricCosine, VectorMetricDot, VectorMetricL2:
+			vc.Metric = metric
+		default:
+			return IndexSpec{}, fmt.Errorf("%w: invalid vector metric '%s' (must be 'cosine', 'dot', or 'l2')", ErrInvalidIndexField, vc.Metric)
+		}
+		quant := strings.ToLower(strings.TrimSpace(vc.Quantization))
+		if quant == "" {
+			quant = VectorQuantInt8
+		}
+		switch quant {
+		case VectorQuantInt8, VectorQuantFloat16, VectorQuantFloat32:
+			vc.Quantization = quant
+		default:
+			return IndexSpec{}, fmt.Errorf("%w: invalid vector quantization '%s' (must be 'int8', 'float16', or 'float32')", ErrInvalidIndexField, vc.Quantization)
+		}
+		if vc.M == 0 {
+			vc.M = DefaultHNSWM
+		} else if vc.M < 4 || vc.M > MaxHNSWM {
+			return IndexSpec{}, fmt.Errorf("%w: vector HNSW m %d out of range [4, %d]", ErrInvalidIndexField, vc.M, MaxHNSWM)
+		}
+		if vc.EfConstruction == 0 {
+			vc.EfConstruction = DefaultHNSWEfConstruct
+		} else if vc.EfConstruction < 16 || vc.EfConstruction > MaxHNSWEfConstruct {
+			return IndexSpec{}, fmt.Errorf("%w: vector HNSW ef_construction %d out of range [16, %d]", ErrInvalidIndexField, vc.EfConstruction, MaxHNSWEfConstruct)
+		}
+		spec.Vector = &vc
+		spec.HasCI = false
+		if strings.TrimSpace(spec.Name) == "" {
+			spec.Name = "idx_vec_" + spec.Fields[0].Field
+		}
+		return spec, nil
+
+	default: // IndexTypeBTree
+		if spec.FullText != nil || spec.Vector != nil {
+			return IndexSpec{}, fmt.Errorf("%w: btree index cannot define fulltext or vector options", ErrInvalidIndexField)
+		}
+		if spec.TTLSeconds > 0 && len(spec.Fields) != 1 {
+			return IndexSpec{}, fmt.Errorf("%w: TTL index must be defined on a single DateTime field", ErrInvalidIndexField)
+		}
+		if strings.TrimSpace(spec.Name) == "" {
+			if len(spec.Fields) == 1 && spec.Fields[0].Direction == globalconst.SortAsc && !spec.Unique && len(spec.PartialFilter) == 0 && spec.TTLSeconds == 0 && len(spec.Include) == 0 {
+				spec.Name = spec.Fields[0].Field
+			} else {
+				spec.Name = "idx_" + strings.Join(nameParts, "__")
+			}
+		}
+		// Enable auxiliary case-folded index (_idx_ci_) automatically for single-field ASC indexes (or leftmost ASC field)
+		// so LIKE 'prefix%' works in O(1) per index without altering case-sensitive semantics.
+		spec.HasCI = len(spec.Fields) >= 1 && spec.Fields[0].Direction == globalconst.SortAsc && spec.TTLSeconds == 0
+		return spec, nil
 	}
-	// Enable auxiliary case-folded index (_idx_ci_) automatically for single-field ASC indexes (or leftmost ASC field)
-	// so LIKE 'prefix%' works in O(1) per index without altering case-sensitive semantics.
-	spec.HasCI = len(spec.Fields) >= 1 && spec.Fields[0].Direction == globalconst.SortAsc && spec.TTLSeconds == 0
-	return spec, nil
 }
 
 // extractFieldValues extracts scalar value(s) for a single field path from rawBSON.
@@ -331,7 +447,7 @@ func buildEntriesForIndex(colID uint32, docID string, rawDoc []byte, spec IndexS
 	return entries, nil
 }
 
-// computeIndexPlan computes the exact differential deletes, puts, and unique checks for a document change across all specs.
+// computeIndexPlan computes the exact differential deletes, puts, unique checks, BM25 merges, and HNSW vector mutations.
 func computeIndexPlan(
 	colID uint32,
 	docID string,
@@ -339,12 +455,79 @@ func computeIndexPlan(
 	newRaw []byte, hasNew bool,
 	specs []IndexSpec,
 ) (indexMutationPlan, error) {
+	return computeIndexPlanWithBuildCheck(colID, docID, oldRaw, hadOld, newRaw, hasNew, specs, nil)
+}
+
+func computeIndexPlanWithBuildCheck(
+	colID uint32,
+	docID string,
+	oldRaw []byte, hadOld bool,
+	newRaw []byte, hasNew bool,
+	specs []IndexSpec,
+	hasBuildMarker func(bKey []byte) (bool, error),
+) (indexMutationPlan, error) {
 	var plan indexMutationPlan
 	if len(specs) == 0 {
 		return plan, nil
 	}
 
 	for _, spec := range specs {
+		switch spec.EffectiveType() {
+		case IndexTypeFullText:
+			effHadOld := hadOld
+			var bKey []byte
+			var markerPresent bool
+			if spec.State == IndexStateBuilding && hasBuildMarker != nil {
+				bKey = encodeFullTextBuildMarkerKey(colID, spec.ID, docID)
+				var mErr error
+				markerPresent, mErr = hasBuildMarker(bKey)
+				if mErr != nil {
+					return plan, mErr
+				}
+				effHadOld = hadOld && markerPresent
+			}
+			if err := appendFullTextPlanForIndex(colID, docID, oldRaw, effHadOld, newRaw, hasNew, spec, &plan); err != nil {
+				return plan, err
+			}
+			if len(bKey) > 0 {
+				if hasNew && !markerPresent {
+					plan.Puts = append(plan.Puts, indexEntry{Key: bKey, Value: []byte{1}})
+				} else if !hasNew && markerPresent {
+					plan.Deletes = append(plan.Deletes, bKey)
+				}
+			}
+			continue
+
+		case IndexTypeVector:
+			var oldVec, newVec []float32
+			var hadOldVec, hasNewVec bool
+			if hadOld {
+				if ov, okV, oErr := extractVectorFromBSON(oldRaw, spec); oErr == nil && okV {
+					oldVec = ov
+					hadOldVec = true
+				}
+			}
+			if hasNew {
+				nv, okV, nErr := extractVectorFromBSON(newRaw, spec)
+				if nErr != nil {
+					return plan, nErr
+				}
+				newVec = nv
+				hasNewVec = okV
+			}
+			if !hadOldVec && !hasNewVec && spec.State != IndexStateBuilding {
+				continue
+			}
+			if hadOldVec && hasNewVec && spec.State != IndexStateBuilding && vectorsEqualExact(oldVec, newVec) {
+				continue
+			}
+			if !hadOld && !hasNewVec {
+				continue
+			}
+			plan.VectorSpecs = append(plan.VectorSpecs, spec)
+			continue
+		}
+
 		var oldEntries, newEntries []indexEntry
 		var err error
 		if hadOld {
@@ -399,7 +582,7 @@ func computeIndexPlan(
 func collectCandidateUniqueKeys(colID uint32, docID string, rawDoc []byte, specs []IndexSpec) [][]byte {
 	var keys [][]byte
 	for _, spec := range specs {
-		if !spec.Unique {
+		if !spec.Unique || spec.EffectiveType() != IndexTypeBTree {
 			continue
 		}
 		entries, err := buildEntriesForIndex(colID, docID, rawDoc, spec)
@@ -415,7 +598,7 @@ func collectCandidateUniqueKeys(colID uint32, docID string, rawDoc []byte, specs
 	return keys
 }
 
-// verifyAndApplyIndexPlan checks UNIQUE constraints inside an indexed TrackedBatch and writes all index diffs.
+// verifyAndApplyIndexPlan checks UNIQUE constraints inside an indexed TrackedBatch and writes all index diffs & BM25 merges.
 func verifyAndApplyIndexPlan(tb *TrackedBatch, docID string, plan indexMutationPlan) error {
 	for _, uCheck := range plan.UniqueChecks {
 		existingVal, found, err := tb.Get(uCheck.Key)
@@ -439,6 +622,11 @@ func verifyAndApplyIndexPlan(tb *TrackedBatch, docID string, plan indexMutationP
 	}
 	for _, put := range plan.Puts {
 		if err := tb.Set(put.Key, put.Value); err != nil {
+			return err
+		}
+	}
+	for _, m := range plan.Merges {
+		if err := tb.Merge(m.Key, m.Value); err != nil {
 			return err
 		}
 	}

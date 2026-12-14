@@ -82,6 +82,7 @@ var ServerCapabilitiesV2 = []string{
 	"timelines",
 	"atomic_ops",
 	"change_streams",
+	"hybrid_search",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.

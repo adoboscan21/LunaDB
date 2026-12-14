@@ -18,18 +18,39 @@ type UserInfo struct {
 	Permissions  map[string]string `bson:"permissions,omitempty"` // Key: collection name, Value: "read" or "write". "*" for all collections.
 }
 
+// TextSearchClause defines an Okapi BM25 full-text search query over an NSFullText index.
+type TextSearchClause struct {
+	Query    string   `bson:"query" json:"query"`
+	Index    string   `bson:"index,omitempty" json:"index,omitempty"`
+	Operator string   `bson:"operator,omitempty" json:"operator,omitempty"` // "or" (default) or "and"
+	Phrases  []string `bson:"phrases,omitempty" json:"phrases,omitempty"`
+	MinScore float64  `bson:"min_score,omitempty" json:"min_score,omitempty"`
+}
+
+// VectorSearchClause defines an HNSW approximate/hybrid nearest-neighbor query over an NSVector index.
+type VectorSearchClause struct {
+	Field       string    `bson:"field,omitempty" json:"field,omitempty"`
+	Index       string    `bson:"index,omitempty" json:"index,omitempty"`
+	Vector      []float64 `bson:"vector" json:"vector"`
+	K           int       `bson:"k" json:"k"`
+	EfSearch    int       `bson:"ef_search,omitempty" json:"ef_search,omitempty"`
+	MaxDistance *float64  `bson:"max_distance,omitempty" json:"max_distance,omitempty"`
+}
+
 // Query defines the structure for a collection query command,
-// encompassing filtering, ordering, limiting, and aggregation.
+// encompassing filtering, full-text BM25, vector KNN, ordering, limiting, and aggregation.
 type Query struct {
-	Filter       map[string]any         `bson:"filter,omitempty"`       // WHERE clause equivalents (AND, OR, NOT, LIKE, BETWEEN, IN, IS NULL)
-	OrderBy      []OrderByClause        `bson:"order_by,omitempty"`     // ORDER BY clause
-	Limit        *int                   `bson:"limit,omitempty"`        // LIMIT clause
-	Offset       int                    `bson:"offset,omitempty"`       // OFFSET clause
-	Count        bool                   `bson:"count,omitempty"`        // COUNT(*) equivalent
-	Aggregations map[string]Aggregation `bson:"aggregations,omitempty"` // SUM, AVG, MIN, MAX
-	GroupBy      []string               `bson:"group_by,omitempty"`     // GROUP BY clause
-	Having       map[string]any         `bson:"having,omitempty"`       // HAVING clause (filters aggregated results)
-	Distinct     string                 `bson:"distinct,omitempty"`     // DISTINCT field
+	Filter       map[string]any         `bson:"filter,omitempty"`        // WHERE clause equivalents (AND, OR, NOT, LIKE, BETWEEN, IN, IS NULL)
+	Search       *TextSearchClause      `bson:"search,omitempty"`        // Native Okapi BM25 Full-Text Search (v2.2+)
+	VectorSearch *VectorSearchClause    `bson:"vector_search,omitempty"` // Native HNSW Vector KNN Search (v2.2+)
+	OrderBy      []OrderByClause        `bson:"order_by,omitempty"`      // ORDER BY clause
+	Limit        *int                   `bson:"limit,omitempty"`         // LIMIT clause
+	Offset       int                    `bson:"offset,omitempty"`        // OFFSET clause
+	Count        bool                   `bson:"count,omitempty"`         // COUNT(*) equivalent
+	Aggregations map[string]Aggregation `bson:"aggregations,omitempty"`  // SUM, AVG, MIN, MAX
+	GroupBy      []string               `bson:"group_by,omitempty"`      // GROUP BY clause
+	Having       map[string]any         `bson:"having,omitempty"`        // HAVING clause (filters aggregated results)
+	Distinct     string                 `bson:"distinct,omitempty"`      // DISTINCT field
 	Projection   []string               `bson:"projection,omitempty"`
 	Lookups      []LookupClause         `bson:"lookups,omitempty"`
 	Explain      bool                   `bson:"explain,omitempty"`
@@ -53,6 +74,8 @@ type Aggregation struct {
 // Reset clears the Query structure for reuse.
 func (q *Query) Reset() {
 	q.Filter = nil
+	q.Search = nil
+	q.VectorSearch = nil
 	q.OrderBy = nil
 	q.Limit = nil
 	q.Offset = 0

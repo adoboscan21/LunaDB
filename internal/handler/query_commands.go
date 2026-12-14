@@ -393,7 +393,7 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		if query.Limit == nil || *query.Limit > maxLimit {
 			query.Limit = &maxLimit
 		}
-		if len(query.OrderBy) == 0 {
+		if len(query.OrderBy) == 0 && query.Search == nil && query.VectorSearch == nil {
 			query.OrderBy = []OrderByClause{
 				{Field: globalconst.ID, Direction: globalconst.SortAsc},
 			}
@@ -408,7 +408,7 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusUnauthorized, err.Error(), nil)
 			return
 		}
-		if errors.Is(err, errQueryBadRequest) {
+		if errors.Is(err, errQueryBadRequest) || errors.Is(err, store.ErrInvalidIndexField) {
 			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 			return
 		}
@@ -544,6 +544,9 @@ func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
 	if err := validateFilterRegexes(query.Having); err != nil {
 		return err
 	}
+	if err := validateHybridSearchClauses(query); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -653,6 +656,11 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 	if query.Explain {
 		res, err := h.explainQuery(collectionName, colStore, query)
 		return res, "", err
+	}
+
+	// 0. NATIVE FULL-TEXT (BM25) & VECTOR (HNSW) HYBRID SEARCH (v2.2+)
+	if query.Search != nil || query.VectorSearch != nil {
+		return h.executeHybridSearchQuery(budget, colStore, query)
 	}
 
 	// 1. INDEX-ONLY SCAN: DISTINCT sin filtro
@@ -3575,6 +3583,9 @@ func (h *ConnectionHandler) executeQueryForKeys(collectionName string, query *Qu
 // explainQuery genera el plan de ejecución alineado 1:1 con processCollectionQuery sin materializar llaves de disco (P2-03).
 func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.DataStore, query *Query) (any, error) {
 	startTime := time.Now()
+	if query.Search != nil || query.VectorSearch != nil {
+		return h.explainHybridSearchQuery(collectionName, colStore, query, startTime)
+	}
 	const maxInt = int(^uint(0) >> 1)
 
 	indexOnlyScan := false

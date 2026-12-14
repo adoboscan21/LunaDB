@@ -11,8 +11,10 @@ const (
 	NSData    byte = 0x01 // [0x01][colID 4B BE][docID] -> RecordEnvelope (22B header + CRC32C + RawBSON)
 	NSIndex   byte = 0x02 // [0x02][colID 4B BE][idxID 4B BE][tuple...][docID?] -> []byte / UniqueVal / CoveringVal
 	NSIndexCI byte = 0x03 // [0x03][colID 4B BE][idxID 4B BE][0x02][foldedStr][0x00][docID] -> []byte{}
-	NSMeta    byte = 0x04 // [0x04][subTag 1B][key...] -> Catalog / Stats / Sequences / EngineMeta / ReplState
-	NSRepl    byte = 0x05 // [0x05][LSN 8B BE] -> ReplRecord (atomic replication/PITR staging)
+	NSMeta     byte = 0x04 // [0x04][subTag 1B][key...] -> Catalog / Stats / Sequences / EngineMeta / ReplState
+	NSRepl     byte = 0x05 // [0x05][LSN 8B BE] -> ReplRecord (atomic replication/PITR staging)
+	NSFullText byte = 0x06 // [0x06][colID 4B BE][idxID 4B BE]['p'|'s']... -> BM25 postings & Merge stats
+	NSVector   byte = 0x07 // [0x07][colID 4B BE][idxID 4B BE]['m'|'d'|'i'|'q'|'r'|'g']... -> Pebble-paged HNSW graph
 )
 
 // Metadata sub-tags under NSMeta (0x04).
@@ -69,6 +71,9 @@ type Iterator interface {
 // Snapshot provides an isolated, non-blocking point-in-time read view.
 type Snapshot interface {
 	Get(ctx context.Context, key []byte) ([]byte, bool, error)
+	// View invokes fn directly on Pebble's block-cache/memtable value slice without heap-allocating a copy.
+	// The slice passed to fn is valid strictly for the duration of fn and MUST NOT be mutated or retained.
+	View(ctx context.Context, key []byte, fn func(val []byte) error) (bool, error)
 	NewIter(ctx context.Context, opts IterOptions) (Iterator, error)
 	Close() error
 }
@@ -76,6 +81,7 @@ type Snapshot interface {
 // WriteBatch groups multiple mutations into a single atomic, durable commit.
 type WriteBatch interface {
 	Set(key, value []byte) error
+	Merge(key, value []byte) error
 	Delete(key []byte) error
 	DeleteRange(start, end []byte) error
 	// Get reads uncommitted writes inside an indexed batch (or underlying DB if not in batch).
@@ -137,6 +143,7 @@ type StorageEngine interface {
 	Metadata() EngineMetadata
 	UpdateTerm(newTerm uint64) error
 	Get(ctx context.Context, key []byte) ([]byte, bool, error)
+	View(ctx context.Context, key []byte, fn func(val []byte) error) (bool, error)
 	NewSnapshot(ctx context.Context) (Snapshot, error)
 	NewBatch(indexed bool) WriteBatch
 	NewIter(ctx context.Context, opts IterOptions) (Iterator, error)

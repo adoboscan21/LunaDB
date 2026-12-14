@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -200,6 +201,7 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 	pOpts := &pebble.Options{
 		Cache:                       cache,
 		Comparer:                    NewLunaDBComparer(),
+		Merger:                      NewLunaDBMerger(),
 		MemTableSize:                opts.MemTableSizeBytes,
 		MemTableStopWritesThreshold: 4,
 		L0CompactionThreshold:       2,
@@ -443,6 +445,27 @@ func (e *pebbleEngine) Get(ctx context.Context, key []byte) ([]byte, bool, error
 	return out, true, nil
 }
 
+func (e *pebbleEngine) View(ctx context.Context, key []byte, fn func(val []byte) error) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed.Load() || e.db == nil {
+		return false, ErrEngineClosed
+	}
+	val, closer, err := e.db.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(val)
+	_ = closer.Close()
+	return true, fnErr
+}
+
 func (e *pebbleEngine) NewSnapshot(ctx context.Context) (Snapshot, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -637,6 +660,25 @@ func (s *pebbleSnapshot) Get(ctx context.Context, key []byte) ([]byte, bool, err
 	return out, true, nil
 }
 
+func (s *pebbleSnapshot) View(ctx context.Context, key []byte, fn func(val []byte) error) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if s.closed.Load() || s.snap == nil {
+		return false, ErrEngineClosed
+	}
+	val, closer, err := s.snap.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	fnErr := fn(val)
+	_ = closer.Close()
+	return true, fnErr
+}
+
 func (s *pebbleSnapshot) NewIter(ctx context.Context, opts IterOptions) (Iterator, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -679,6 +721,72 @@ func (b *pebbleBatch) Set(key, value []byte) error {
 		return ErrEngineClosed
 	}
 	return b.batch.Set(key, value, nil)
+}
+
+func (b *pebbleBatch) Merge(key, value []byte) error {
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	return b.batch.Merge(key, value, nil)
+}
+
+// --- Associative int64 lane ValueMerger for BM25 Corpus & DocFreq stats (NSFullText 0x06 / 's') ---
+
+type int64LaneValueMerger struct {
+	lanes []int64
+}
+
+func (m *int64LaneValueMerger) apply(operand []byte) error {
+	if len(operand) == 0 {
+		return nil
+	}
+	if len(operand)%8 != 0 || len(operand) > 64 {
+		return fmt.Errorf("lunadb.v2 merger: invalid int64 lane operand length %d", len(operand))
+	}
+	n := len(operand) / 8
+	if len(m.lanes) < n {
+		grown := make([]int64, n)
+		copy(grown, m.lanes)
+		m.lanes = grown
+	}
+	for i := 0; i < n; i++ {
+		m.lanes[i] += int64(binary.LittleEndian.Uint64(operand[i*8 : (i+1)*8]))
+	}
+	return nil
+}
+
+func (m *int64LaneValueMerger) MergeNewer(value []byte) error { return m.apply(value) }
+func (m *int64LaneValueMerger) MergeOlder(value []byte) error { return m.apply(value) }
+
+func (m *int64LaneValueMerger) Finish(includesBase bool) ([]byte, io.Closer, error) {
+	_ = includesBase
+	if len(m.lanes) == 0 {
+		return nil, nil, nil
+	}
+	out := make([]byte, len(m.lanes)*8)
+	for i, v := range m.lanes {
+		binary.LittleEndian.PutUint64(out[i*8:(i+1)*8], uint64(v))
+	}
+	return out, nil, nil
+}
+
+// NewLunaDBMerger constructs the associative Pebble Merger preserving DefaultMerger SSTable compatibility
+// while atomically summing NSFullText (0x06/'s') int64 statistics lanes without cross-doc lock contention.
+func NewLunaDBMerger() *pebble.Merger {
+	def := pebble.DefaultMerger
+	return &pebble.Merger{
+		Name: def.Name,
+		Merge: func(key, value []byte) (pebble.ValueMerger, error) {
+			if len(key) >= 10 && key[0] == NSFullText && key[9] == 's' {
+				vm := &int64LaneValueMerger{}
+				if err := vm.apply(value); err != nil {
+					return nil, err
+				}
+				return vm, nil
+			}
+			return def.Merge(key, value)
+		},
+	}
 }
 
 func (b *pebbleBatch) Delete(key []byte) error {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -81,6 +82,8 @@ const (
 	ReplOpSet         ReplOpKind = 1
 	ReplOpDelete      ReplOpKind = 2
 	ReplOpDeleteRange ReplOpKind = 3
+	// ReplOpMerge replicates associative int64 lane Merge deltas (NSFullText 0x06/'s') atomically with MetaRepl/last_lsn.
+	ReplOpMerge ReplOpKind = 4
 	// ReplOpCDCMeta carries optional Change Stream operation metadata (insert vs update + field diff)
 	// inside ReplRecord without writing extra keys to Pebble or breaking replica/PITR apply.
 	ReplOpCDCMeta ReplOpKind = 0x7F
@@ -328,6 +331,9 @@ type Engine struct {
 	watchNotifyCh  chan struct{}
 	activeWatchers atomic.Int64
 	watchEventsOut atomic.Uint64
+
+	// Bounded MVCC-consistent hot-page cache for NSVector (0x07) HNSW graph traversal
+	vecCache *vecPageCache
 }
 
 var (
@@ -393,6 +399,7 @@ func InitEngine(opts EngineOptions) error {
 		objStore:      opts.ObjectStore,
 		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
 		watchNotifyCh: make(chan struct{}),
+		vecCache:      newVecPageCache(opts.CacheSizeBytes),
 	}
 	e.role.Store(opts.Role)
 	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
@@ -473,6 +480,7 @@ func closeEngineLocked() error {
 	if !e.open.Swap(false) {
 		return nil
 	}
+	e.vecCache.Clear()
 	e.BroadcastWatchers()
 	if e.storage != nil {
 		// Persist monotonic last_lsn checkpoint cleanly on shutdown (if writable).
@@ -578,6 +586,7 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	if baseLSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(baseLSN + 1)
 	}
+	e.vecCache.Clear()
 	return nil
 }
 
@@ -1115,6 +1124,19 @@ func (e *Engine) LockKeys(keys [][]byte) func() {
 	}
 }
 
+// LockAllStripes acquires all 4096 key-lock stripes in strictly ascending order (deadlock-free with LockKeys)
+// to form an exact, microsecond-scale DDL quiesce barrier around index catalog state transitions.
+func (e *Engine) LockAllStripes() func() {
+	for i := 0; i < numKeyLockStripes; i++ {
+		e.keyLocks[i].Lock()
+	}
+	return func() {
+		for i := numKeyLockStripes - 1; i >= 0; i-- {
+			e.keyLocks[i].Unlock()
+		}
+	}
+}
+
 func (e *Engine) commitLogShardFor(key string) *commitLogShard {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
@@ -1194,11 +1216,14 @@ func (e *Engine) CommitLogSize() int64 {
 // atomically appends a ReplRecord ([0x05][LSN]) and last_lsn ([0x04]['r']["last_lsn"])
 // into the exact same durable Pebble commit.
 type TrackedBatch struct {
-	engine      *Engine
-	batch       storage.WriteBatch
-	track       bool
-	replOps     []ReplOp
-	assignedLSN uint64
+	engine        *Engine
+	batch         storage.WriteBatch
+	track         bool
+	replOps       []ReplOp
+	assignedLSN   uint64
+	pendingMerges map[string][]int64
+	vecWrites     map[string][]byte // nil slice means deleted/evicted
+	vecClearAll   bool
 }
 
 // NewTrackedBatch creates a WriteBatch wired into Engine's replication/PITR staging.
@@ -1215,10 +1240,37 @@ func (e *Engine) NewTrackedBatch(indexed bool) (*TrackedBatch, error) {
 	}, nil
 }
 
+func (tb *TrackedBatch) recordVecSet(key, val []byte) {
+	if len(key) < 10 || key[0] != storage.NSVector || !isCacheableVecTag(key) {
+		return
+	}
+	if tb.vecWrites == nil {
+		tb.vecWrites = make(map[string][]byte, 32)
+	}
+	if len(val) <= maxVecCacheValBytes {
+		cp := make([]byte, len(val))
+		copy(cp, val)
+		tb.vecWrites[string(key)] = cp
+	} else {
+		tb.vecWrites[string(key)] = nil
+	}
+}
+
+func (tb *TrackedBatch) recordVecDelete(key []byte) {
+	if len(key) < 10 || key[0] != storage.NSVector || !isCacheableVecTag(key) {
+		return
+	}
+	if tb.vecWrites == nil {
+		tb.vecWrites = make(map[string][]byte, 16)
+	}
+	tb.vecWrites[string(key)] = nil
+}
+
 func (tb *TrackedBatch) Set(key, val []byte) error {
 	if err := tb.batch.Set(key, val); err != nil {
 		return err
 	}
+	tb.recordVecSet(key, val)
 	if tb.track {
 		kCopy := append([]byte(nil), key...)
 		vCopy := append([]byte(nil), val...)
@@ -1227,10 +1279,108 @@ func (tb *TrackedBatch) Set(key, val []byte) error {
 	return nil
 }
 
+func (tb *TrackedBatch) Merge(key, val []byte) error {
+	// Coalesce associative int64 BM25 statistics merges ([0x06][colID][idxID]['s']...) per batch
+	// so bulk SetMany / CreateIndexEx commits write 1 Merge per unique stats key instead of N!
+	if len(key) >= 10 && key[0] == storage.NSFullText && key[9] == 's' && len(val) > 0 && len(val)%8 == 0 && len(val) <= 64 {
+		if tb.pendingMerges == nil {
+			tb.pendingMerges = make(map[string][]int64, 32)
+		}
+		lanes := len(val) / 8
+		kStr := string(key)
+		acc := tb.pendingMerges[kStr]
+		if len(acc) < lanes {
+			grown := make([]int64, lanes)
+			copy(grown, acc)
+			acc = grown
+		}
+		for i := 0; i < lanes; i++ {
+			acc[i] += int64(binary.LittleEndian.Uint64(val[i*8 : (i+1)*8]))
+		}
+		tb.pendingMerges[kStr] = acc
+		return nil
+	}
+	if err := tb.batch.Merge(key, val); err != nil {
+		return err
+	}
+	if tb.track {
+		kCopy := append([]byte(nil), key...)
+		vCopy := append([]byte(nil), val...)
+		tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpMerge, Key: kCopy, Value: vCopy})
+	}
+	return nil
+}
+
+func (tb *TrackedBatch) flushPendingMerges() error {
+	if len(tb.pendingMerges) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(tb.pendingMerges))
+	for k := range tb.pendingMerges {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, kStr := range keys {
+		acc := tb.pendingMerges[kStr]
+		nonZero := false
+		for _, v := range acc {
+			if v != 0 {
+				nonZero = true
+				break
+			}
+		}
+		if !nonZero {
+			continue
+		}
+		valBytes := make([]byte, len(acc)*8)
+		for i, v := range acc {
+			binary.LittleEndian.PutUint64(valBytes[i*8:(i+1)*8], uint64(v))
+		}
+		kBytes := []byte(kStr)
+		if err := tb.batch.Merge(kBytes, valBytes); err != nil {
+			return err
+		}
+		if tb.track {
+			tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpMerge, Key: kBytes, Value: valBytes})
+		}
+	}
+	clear(tb.pendingMerges)
+	return nil
+}
+
+func (tb *TrackedBatch) invalidatePreCommitVecCache() {
+	if tb.engine == nil || tb.engine.vecCache == nil {
+		return
+	}
+	if tb.vecClearAll {
+		tb.engine.vecCache.Clear()
+		return
+	}
+	for k := range tb.vecWrites {
+		tb.engine.vecCache.DeleteKeyString(k)
+	}
+}
+
+func (tb *TrackedBatch) applyPostCommitVecCache() {
+	if tb.engine == nil || tb.engine.vecCache == nil || tb.vecClearAll || len(tb.vecWrites) == 0 {
+		return
+	}
+	cacheSeq := tb.engine.nextSeq.Add(1)
+	for k, v := range tb.vecWrites {
+		if v != nil {
+			tb.engine.vecCache.PutOwnedString(k, v, cacheSeq)
+		}
+	}
+}
+
 func (tb *TrackedBatch) Delete(key []byte) error {
+	if len(tb.pendingMerges) > 0 {
+		delete(tb.pendingMerges, string(key))
+	}
 	if err := tb.batch.Delete(key); err != nil {
 		return err
 	}
+	tb.recordVecDelete(key)
 	if tb.track {
 		kCopy := append([]byte(nil), key...)
 		tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpDelete, Key: kCopy})
@@ -1239,6 +1389,17 @@ func (tb *TrackedBatch) Delete(key []byte) error {
 }
 
 func (tb *TrackedBatch) DeleteRange(start, end []byte) error {
+	if len(tb.pendingMerges) > 0 {
+		for k := range tb.pendingMerges {
+			kb := []byte(k)
+			if bytes.Compare(kb, start) >= 0 && (len(end) == 0 || bytes.Compare(kb, end) < 0) {
+				delete(tb.pendingMerges, k)
+			}
+		}
+	}
+	if len(start) > 0 && start[0] <= storage.NSVector && (len(end) == 0 || end[0] >= storage.NSVector) {
+		tb.vecClearAll = true
+	}
 	if err := tb.batch.DeleteRange(start, end); err != nil {
 		return err
 	}
@@ -1293,16 +1454,21 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := tb.flushPendingMerges(); err != nil {
+		return err
+	}
 	estBytes := int64(tb.batch.EstimatedBytes())
 
 	tb.engine.ckptMu.RLock()
 	if !tb.track || len(tb.replOps) == 0 {
+		tb.invalidatePreCommitVecCache()
 		err := tb.batch.Commit(ctx, storage.SyncDurable)
 		curLSN := tb.engine.lastLSN.Load()
 		tb.engine.ckptMu.RUnlock()
 		if err != nil {
 			return err
 		}
+		tb.applyPostCommitVecCache()
 		tb.assignedLSN = curLSN
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
@@ -1336,11 +1502,13 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		return err
 	}
 
+	tb.invalidatePreCommitVecCache()
 	if err := tb.batch.Commit(ctx, storage.SyncDurable); err != nil {
 		tb.engine.replCommitMu.Unlock()
 		tb.engine.ckptMu.RUnlock()
 		return err
 	}
+	tb.applyPostCommitVecCache()
 	tb.assignedLSN = lsn
 	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)) + 24)
 
@@ -1415,6 +1583,11 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	prevCRC := e.lastAppliedReplCRC
 	e.replMu.Unlock()
 
+	// Strict idempotency guard (Mandatory Refinement #2): because ReplOpMerge (+1/-1) is non-idempotent if applied twice,
+	// strictly reject any record with rec.LSN <= prevLSN (and MetaRepl/last_lsn commits in the exact same atomic batch below!).
+	if rec.LSN <= prevLSN {
+		return ReplRecord{}, fmt.Errorf("%w: duplicate or already-applied replication LSN %d (current lastLSN %d)", ErrReplDivergence, rec.LSN, prevLSN)
+	}
 	if rec.LSN != prevLSN+1 {
 		return ReplRecord{}, fmt.Errorf("%w: non-contiguous replication LSN %d (expected %d)", ErrReplDivergence, rec.LSN, prevLSN+1)
 	}
@@ -1425,20 +1598,42 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	b := s.NewBatch(false)
 	defer b.Close()
 
+	var touchedVecKeys [][]byte
+	clearVecAll := false
 	for _, op := range rec.Ops {
 		switch op.Kind {
 		case ReplOpSet:
+			if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
+				touchedVecKeys = append(touchedVecKeys, op.Key)
+			}
 			if err := b.Set(op.Key, op.Value); err != nil {
 				return ReplRecord{}, err
 			}
+		case ReplOpMerge:
+			if err := b.Merge(op.Key, op.Value); err != nil {
+				return ReplRecord{}, err
+			}
 		case ReplOpDelete:
+			if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
+				touchedVecKeys = append(touchedVecKeys, op.Key)
+			}
 			if err := b.Delete(op.Key); err != nil {
 				return ReplRecord{}, err
 			}
 		case ReplOpDeleteRange:
+			if len(op.Key) > 0 && op.Key[0] <= storage.NSVector && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
+				clearVecAll = true
+			}
 			if err := b.DeleteRange(op.Key, op.Value); err != nil {
 				return ReplRecord{}, err
 			}
+		}
+	}
+	if clearVecAll {
+		e.vecCache.Clear()
+	} else {
+		for _, vk := range touchedVecKeys {
+			e.vecCache.DeleteKey(vk)
 		}
 	}
 	var lsnBuf [8]byte

@@ -1278,7 +1278,8 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var wrapper struct {
-			List []string `bson:"list"`
+			List  []string `bson:"list"`
+			Specs []bson.M `bson:"specs"`
 		}
 		if len(resp.Data) > 0 {
 			_ = bson.Unmarshal(resp.Data, &wrapper)
@@ -1286,7 +1287,14 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		if wrapper.List == nil {
 			wrapper.List = []string{}
 		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "indexes": wrapper.List})
+		if wrapper.Specs == nil {
+			wrapper.Specs = []bson.M{}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{
+			"ok":          true,
+			"indexes":     wrapper.List,
+			"index_specs": wrapper.Specs,
+		})
 
 	case "index_delete":
 		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {

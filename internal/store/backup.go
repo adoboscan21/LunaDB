@@ -604,7 +604,7 @@ func replayDecodedSegmentRecords(ctx context.Context, eng *Engine, rawRecs [][]b
 		if err != nil {
 			return replayed, false, err
 		}
-		if rec.LSN <= baseLSN {
+		if rec.LSN <= baseLSN || rec.LSN <= eng.LastLSN() {
 			continue
 		}
 		if targetLSN > 0 && rec.LSN > targetLSN {

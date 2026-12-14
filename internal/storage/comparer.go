@@ -8,14 +8,24 @@ import (
 
 // SplitKey returns the prefix boundary of a LunaDB key for Pebble v2 Prefix Bloom Filters:
 //   - NSIndex (0x02): [0x02][colID 4B][idxID 4B][col0_encoded] (O(1) Prefix Bloom Filter on col0!)
-//   - All other namespaces (0x01, 0x03, 0x04, 0x05) or incomplete separators: len(k).
+//   - NSFullText (0x06): [0x06][colID 4B][idxID 4B]['p'][escapedTerm][0x00] (O(1) Prefix Bloom Filter per BM25 term!)
+//   - All other namespaces (0x01, 0x03, 0x04, 0x05, 0x07) or incomplete separators: len(k).
 //
-// Because every scalar encoding (ASC 0x00..0x04 and DESC 0xFB..0xFF) is strictly prefix-free,
+// Because every scalar encoding (ASC 0x00..0x04 and DESC 0xFB..0xFF) and escaped term + 0x00 is strictly prefix-free,
 // this Split function satisfies all Pebble v2 base.Comparer invariants with bytes.Compare.
 func SplitKey(k []byte) int {
-	if len(k) > 9 && k[0] == NSIndex {
-		if n, ok := ScalarEncodedLen(k[9:]); ok {
-			return 9 + n
+	if len(k) > 9 {
+		switch k[0] {
+		case NSIndex:
+			if n, ok := ScalarEncodedLen(k[9:]); ok {
+				return 9 + n
+			}
+		case NSFullText:
+			if len(k) > 10 && k[9] == 'p' {
+				if idx := bytes.IndexByte(k[10:], 0x00); idx >= 0 {
+					return 10 + idx + 1
+				}
+			}
 		}
 	}
 	return len(k)

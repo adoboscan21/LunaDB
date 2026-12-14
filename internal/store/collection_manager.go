@@ -160,6 +160,16 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 						return err
 					}
 				}
+				ftStart, ftEnd := storage.IndexRange(storage.NSFullText, cl.meta.ID, orphan.ID)
+				if err := tbClean.DeleteRange(ftStart, ftEnd); err != nil {
+					_ = tbClean.Close()
+					return err
+				}
+				vecStart, vecEnd := storage.IndexRange(storage.NSVector, cl.meta.ID, orphan.ID)
+				if err := tbClean.DeleteRange(vecStart, vecEnd); err != nil {
+					_ = tbClean.Close()
+					return err
+				}
 				if err := tbClean.Delete(storage.EncodeStatsKey(cl.meta.ID, orphan.ID)); err != nil {
 					_ = tbClean.Close()
 					return err
@@ -412,7 +422,10 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 	}
 	defer tb.Close()
 
-	// O(1) range deletions across NSData, NSIndex, NSIndexCI, and stats!
+	// O(1) range deletions across NSData, NSIndex, NSIndexCI, NSFullText, NSVector, and stats!
+	unlockStripes := eng.LockAllStripes()
+	defer unlockStripes()
+
 	dStart, dEnd := storage.CollectionDataRange(colID)
 	if err := tb.DeleteRange(dStart, dEnd); err != nil {
 		return err
@@ -423,6 +436,14 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 	}
 	ciStart, ciEnd := storage.CollectionIndexRange(storage.NSIndexCI, colID)
 	if err := tb.DeleteRange(ciStart, ciEnd); err != nil {
+		return err
+	}
+	ftStart, ftEnd := storage.CollectionIndexRange(storage.NSFullText, colID)
+	if err := tb.DeleteRange(ftStart, ftEnd); err != nil {
+		return err
+	}
+	vecStart, vecEnd := storage.CollectionIndexRange(storage.NSVector, colID)
+	if err := tb.DeleteRange(vecStart, vecEnd); err != nil {
 		return err
 	}
 	// Delete stats keys for colID

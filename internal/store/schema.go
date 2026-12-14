@@ -28,7 +28,7 @@ func ValidateCollectionSchema(schema *CollectionSchema) error {
 
 	validTypes := map[string]bool{
 		"": true, "any": true, "string": true, "number": true, "int": true, "float": true,
-		"bool": true, "datetime": true, "object": true, "array": true, "binary": true,
+		"bool": true, "datetime": true, "object": true, "array": true, "vector": true, "binary": true,
 	}
 	for prop, spec := range schema.Properties {
 		if strings.TrimSpace(prop) == "" {
@@ -37,6 +37,12 @@ func ValidateCollectionSchema(schema *CollectionSchema) error {
 		t := strings.ToLower(strings.TrimSpace(spec.Type))
 		if !validTypes[t] {
 			return fmt.Errorf("unsupported schema type %q for property '%s'", spec.Type, prop)
+		}
+		if spec.Dimensions < 0 || spec.Dimensions > 4096 {
+			return fmt.Errorf("invalid schema dimensions %d for property '%s': must be between 0 and 4096", spec.Dimensions, prop)
+		}
+		if spec.Dimensions > 0 && t != "" && t != "vector" && t != "array" {
+			return fmt.Errorf("schema dimensions constraint is only valid on 'vector' or 'array' property '%s'", prop)
 		}
 		if spec.Min != nil && (math.IsNaN(*spec.Min) || math.IsInf(*spec.Min, 0)) {
 			return fmt.Errorf("invalid schema min for property '%s': must be finite", prop)
@@ -195,6 +201,11 @@ func checkDocumentAgainstSchema(rawBSON []byte, schema *CollectionSchema) error 
 					}
 				}
 			}
+			if expectedType == "vector" || (expectedType == "array" && rule.Dimensions > 0) {
+				if err := checkVectorArrayAgainstSchema(prop, rv, expectedType == "vector", rule.Dimensions); err != nil {
+					return err
+				}
+			}
 		}
 
 		if rule.Min != nil || rule.Max != nil {
@@ -289,13 +300,61 @@ func matchesStrictBSONType(t bsontype.Type, expected string) bool {
 		return t == bsontype.DateTime
 	case "object":
 		return t == bsontype.EmbeddedDocument
-	case "array":
+	case "array", "vector":
 		return t == bsontype.Array
 	case "binary":
 		return t == bsontype.Binary
 	default:
 		return true
 	}
+}
+
+func checkVectorArrayAgainstSchema(prop string, rv bson.RawValue, requireFiniteNumbers bool, dims int) error {
+	if rv.Type != bsontype.Array {
+		return &SchemaViolationError{
+			Field:  prop,
+			Rule:   "type",
+			Reason: fmt.Sprintf("expected BSON array, got '%s'", rv.Type.String()),
+		}
+	}
+	vals, err := rv.Array().Values()
+	if err != nil {
+		return &SchemaViolationError{
+			Field:  prop,
+			Rule:   "bson",
+			Reason: "malformed BSON array",
+		}
+	}
+	if dims > 0 && len(vals) != dims {
+		return &SchemaViolationError{
+			Field:  prop,
+			Rule:   "dimensions",
+			Reason: fmt.Sprintf("vector length %d does not match required dimensions %d", len(vals), dims),
+		}
+	}
+	if requireFiniteNumbers {
+		for idx, el := range vals {
+			switch el.Type {
+			case bsontype.Double:
+				f := el.Double()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return &SchemaViolationError{
+						Field:  prop,
+						Rule:   "type",
+						Reason: fmt.Sprintf("vector element [%d] is non-finite (NaN/Infinity)", idx),
+					}
+				}
+			case bsontype.Int32, bsontype.Int64:
+			default:
+				return &SchemaViolationError{
+					Field:  prop,
+					Rule:   "type",
+					Reason: fmt.Sprintf("vector element [%d] must be numeric, got '%s'", idx, el.Type.String()),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func rawNumericValue(rv bson.RawValue) (float64, bool) {
