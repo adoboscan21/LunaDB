@@ -507,6 +507,8 @@ func main() {
 			os.Exit(runServerAdminScrub())
 		case "admin-usage":
 			os.Exit(runServerAdminUsage())
+		case "admin-post":
+			os.Exit(runServerAdminPost(os.Args[2:]))
 		case "verify-pitr":
 			os.Exit(runVerifyLocalPITR(os.Args[2:]))
 		case "local-create-repl-user":
@@ -722,7 +724,7 @@ func main() {
 				CertPath:           cfg.ReplCertPath,
 				ServerName:         cfg.ReplServerName,
 				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
-				OnAuthInvalidated:  handler.BumpAuthGeneration,
+				OnAuthInvalidated:  handler.SyncReplicaAuthState,
 			}, collectionManager)
 			replicaClient.Start()
 		} else {
@@ -798,6 +800,32 @@ func main() {
 			}
 			return nil
 		},
+		OnRepoint: func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error {
+			replicaMu.Lock()
+			defer replicaMu.Unlock()
+			if replicaClient != nil {
+				return replicaClient.Repoint(primaryAddr, primaryCAPEM, serverName, minTerm)
+			}
+			rcCfg := repl.ReplicaClientConfig{
+				PrimaryAddr:        primaryAddr,
+				Username:           cfg.ReplUser,
+				Password:           cfg.ReplPassword,
+				CertPath:           cfg.ReplCertPath,
+				CertPEM:            primaryCAPEM,
+				ServerName:         serverName,
+				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
+				OnAuthInvalidated:  handler.SyncReplicaAuthState,
+			}
+			if rcCfg.ServerName == "" {
+				rcCfg.ServerName = cfg.ReplServerName
+			}
+			replicaClient = repl.NewReplicaClient(rcCfg, collectionManager)
+			if minTerm > 0 {
+				_ = replicaClient.Repoint(primaryAddr, primaryCAPEM, rcCfg.ServerName, minTerm)
+			}
+			replicaClient.Start()
+			return nil
+		},
 	})
 	if err != nil {
 		slog.Error("Fatal error starting local /admin control socket", "socket", cfg.AdminSocket, "error", err)
@@ -849,9 +877,33 @@ func main() {
 		defer func() { _ = adminSrv.Close() }()
 	}
 
-	// --- 6. Background Idle Memory Cleaner ---
+	// --- 6. Background Idle Memory Cleaner & Monotonic Self-Fence Connection Sweeper ---
 	shutdownChan := make(chan struct{})
 	var bgWG sync.WaitGroup
+	if cfg.LeaseRequired {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					if eng := store.GetEngine(); eng != nil && eng.ConsumeSelfFenceTransition() {
+						rolledBack := transactionManager.AbortAllActiveCount()
+						closedConns := srv.DisconnectAllClients(100 * time.Millisecond)
+						slog.Warn("Primary lease expired (-500ms monotonic guard): self-fenced and swept active client sessions",
+							"rolled_back_txs", rolledBack,
+							"disconnected_clients", closedConns,
+							"term", eng.Term(),
+						)
+					}
+				case <-shutdownChan:
+					return
+				}
+			}
+		}()
+	}
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()

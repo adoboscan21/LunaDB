@@ -207,6 +207,7 @@ type MultiTenantResolver struct {
 	meshMu      sync.Mutex
 	meshTLS     *tls.Config
 	meshExpires time.Time
+	replicaRR   atomic.Uint64
 
 	adminSrv *http.Server
 	adminLn  net.Listener
@@ -718,6 +719,86 @@ func (r *MultiTenantResolver) ResolvePool(req *http.Request) (*UpstreamPool, str
 		return nil, res.EndpointID, err
 	}
 	return pool, res.EndpointID, nil
+}
+
+// ResolveReadTargets resolves an upstream target for read operations.
+// When preferReplica is false (default "primary"), it strictly returns (nil, "", primaryPool, primaryEpID, err)
+// preserving 100% v2.1 backward compatibility.
+// When preferReplica is true ("secondaryPreferred") and ready replicas are advertised by /v1/resolve,
+// it selects an eligible replica (preferring LastLSN >= minLSN via round-robin, else highest LastLSN)
+// alongside primaryPool for instant transparent fallback.
+func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplica bool, minLSN uint64) (*UpstreamPool, string, *UpstreamPool, string, error) {
+	if !preferReplica {
+		pPool, pID, err := r.ResolvePool(req)
+		return nil, "", pPool, pID, err
+	}
+	hostKey := extractRoutingHostKey(req, r.cfg.TrustEndpointHeader)
+	if hostKey == "" {
+		return nil, "", nil, unresolvedMetricsBucket, ErrEndpointNotFound
+	}
+	res, err := r.resolveEndpointWithWake(req.Context(), hostKey)
+	if err != nil {
+		return nil, "", nil, unresolvedMetricsBucket, err
+	}
+	primaryPool, err := r.getOrCreatePool(res)
+	if err != nil {
+		return nil, "", nil, res.EndpointID, err
+	}
+	if len(res.Replicas) == 0 {
+		return nil, "", primaryPool, res.EndpointID, nil
+	}
+
+	var caughtUp []ResolvedReplicaTarget
+	bestIdx := 0
+	for i, rep := range res.Replicas {
+		if strings.TrimSpace(rep.EndpointID) == "" || strings.TrimSpace(rep.Host) == "" {
+			continue
+		}
+		if minLSN == 0 || rep.LastLSN >= minLSN {
+			caughtUp = append(caughtUp, rep)
+		}
+		if rep.LastLSN > res.Replicas[bestIdx].LastLSN {
+			bestIdx = i
+		}
+	}
+
+	var chosen ResolvedReplicaTarget
+	if len(caughtUp) > 0 {
+		idx := int((r.replicaRR.Add(1) - 1) % uint64(len(caughtUp)))
+		chosen = caughtUp[idx]
+	} else {
+		chosen = res.Replicas[bestIdx]
+	}
+	if strings.TrimSpace(chosen.EndpointID) == "" || strings.TrimSpace(chosen.Host) == "" {
+		return nil, "", primaryPool, res.EndpointID, nil
+	}
+	repPort := chosen.Port
+	if repPort <= 0 {
+		repPort = 5876
+	}
+	repCA := chosen.CAPEM
+	if strings.TrimSpace(repCA) == "" {
+		repCA = res.CAPEM
+	}
+	repSNI := chosen.ServerName
+	if strings.TrimSpace(repSNI) == "" {
+		repSNI = res.ServerName
+	}
+	repPool, repErr := r.getOrCreatePool(ResolvedEndpoint{
+		EndpointID: chosen.EndpointID,
+		Host:       chosen.Host,
+		Port:       repPort,
+		ServerName: repSNI,
+		CAPEM:      repCA,
+		PoolSize:   res.PoolSize,
+		Status:     "ready",
+		MeshMTLS:   chosen.MeshMTLS,
+		MeshSNI:    chosen.MeshSNI,
+	})
+	if repErr != nil {
+		return nil, "", primaryPool, res.EndpointID, nil
+	}
+	return repPool, chosen.EndpointID, primaryPool, res.EndpointID, nil
 }
 
 // ResolvePoolForWatch resolves req's host/endpoint header and pins activeStreams on the tenantPoolEntry

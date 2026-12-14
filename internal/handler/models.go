@@ -55,8 +55,10 @@ type Query struct {
 	Lookups      []LookupClause         `bson:"lookups,omitempty"`
 	Explain      bool                   `bson:"explain,omitempty"`
 	AfterCursor  string                 `bson:"after_cursor,omitempty"`
-	MaxTimeMs    int64                  `bson:"max_time_ms,omitempty"`
-	AllowDiskUse bool                   `bson:"allow_disk_use,omitempty"`
+	MaxTimeMs      int64                  `bson:"max_time_ms,omitempty" json:"max_time_ms,omitempty"`
+	AllowDiskUse   bool                   `bson:"allow_disk_use,omitempty" json:"allow_disk_use,omitempty"`
+	MinLSN         uint64                 `bson:"min_lsn,omitempty" json:"min_lsn,omitempty"`
+	ReadPreference string                 `bson:"read_preference,omitempty" json:"read_preference,omitempty"`
 }
 
 // OrderByClause defines a single ordering criterion.
@@ -90,6 +92,8 @@ func (q *Query) Reset() {
 	q.AfterCursor = ""
 	q.MaxTimeMs = 0
 	q.AllowDiskUse = false
+	q.MinLSN = 0
+	q.ReadPreference = ""
 }
 
 // A pool for Query objects to reduce memory allocation overhead.

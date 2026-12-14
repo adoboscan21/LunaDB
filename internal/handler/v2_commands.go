@@ -54,8 +54,9 @@ type bcryptLRUCache struct {
 }
 
 var (
-	authTokenSecretMu sync.RWMutex
-	authTokenSecret   []byte
+	authTokenSecretMu       sync.RWMutex
+	authTokenSecret         []byte
+	authTokenSecretExplicit bool
 
 	authVerifyCache = &bcryptLRUCache{
 		ll:    list.New(),
@@ -88,7 +89,36 @@ func ConfigureAuthRuntime(cacheTTL time.Duration, tokenSecret string) {
 		sum := sha256.Sum256([]byte(tokenSecret))
 		authTokenSecretMu.Lock()
 		authTokenSecret = append([]byte(nil), sum[:]...)
+		authTokenSecretExplicit = true
 		authTokenSecretMu.Unlock()
+	} else {
+		authTokenSecretMu.Lock()
+		authTokenSecretExplicit = false
+		authTokenSecretMu.Unlock()
+	}
+}
+
+func isTokenSecretExplicit() bool {
+	authTokenSecretMu.RLock()
+	defer authTokenSecretMu.RUnlock()
+	return authTokenSecretExplicit
+}
+
+func setClusterTokenSecretFromDisk(sec []byte) {
+	if len(sec) != 32 {
+		return
+	}
+	changed := false
+	authTokenSecretMu.Lock()
+	if !authTokenSecretExplicit {
+		if !hmac.Equal(authTokenSecret, sec) {
+			authTokenSecret = append([]byte(nil), sec...)
+			changed = true
+		}
+	}
+	authTokenSecretMu.Unlock()
+	if changed {
+		clearAuthVerifyCache()
 	}
 }
 
@@ -457,6 +487,13 @@ func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus 
 		}
 		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeResumeTokenExpired,
 			fmt.Sprintf("ERROR: %v", err), false, details)
+	case errors.Is(err, store.ErrReplicaLagExceeded):
+		var details map[string]any
+		if eng := store.GetEngine(); eng != nil {
+			details = map[string]any{"last_lsn": eng.LastLSN()}
+		}
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeReplicaLagExceeded,
+			fmt.Sprintf("ERROR: %v", err), true, details)
 	default:
 		obs.Global.TotalErrors.Add(1)
 		h.writeResponse(conn, fallbackStatus, fallbackMsg, nil)

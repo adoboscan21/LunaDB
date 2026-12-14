@@ -59,13 +59,14 @@ const (
 	ErrCodeEndpointWaking  = "ERR_ENDPOINT_WAKING"
 	ErrCodeFencedPrimary   = "ERR_FENCED_PRIMARY"
 
-	// Protocol v2.2 Atomic Update Operator & Change Stream codes
+	// Protocol v2.2 / v3.0 Atomic Update Operator, Change Stream & Causal Read codes
 	ErrCodeInvalidUpdateOp    = "ERR_INVALID_UPDATE_OP"
 	ErrCodeInvalidUpdatePath  = "ERR_INVALID_UPDATE_PATH"
 	ErrCodeTypeMismatch       = "ERR_TYPE_MISMATCH"
 	ErrCodeNumericOverflow    = "ERR_NUMERIC_OVERFLOW"
 	ErrCodeImmutableField     = "ERR_IMMUTABLE_FIELD"
 	ErrCodeResumeTokenExpired = "ERR_RESUME_TOKEN_EXPIRED"
+	ErrCodeReplicaLagExceeded = "ERR_REPLICA_LAG_EXCEEDED"
 )
 
 // Protocol capabilities advertised by LunaDB v2.2+.
@@ -83,6 +84,7 @@ var ServerCapabilitiesV2 = []string{
 	"atomic_ops",
 	"change_streams",
 	"hybrid_search",
+	"causal_reads",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.

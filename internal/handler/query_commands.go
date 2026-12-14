@@ -355,11 +355,6 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	if !h.CollectionManager.CollectionExists(collectionName) {
-		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for query", collectionName), nil)
-		return
-	}
-
 	query := queryPool.Get().(*Query)
 	defer func() {
 		query.Reset()
@@ -373,6 +368,23 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 			"error", err,
 		)
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid query BSON format", nil)
+		return
+	}
+
+	if query.MinLSN > 0 {
+		if eng := store.GetEngine(); eng != nil {
+			if !eng.WaitForLSN(context.Background(), query.MinLSN, 40*time.Millisecond) {
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", store.ErrReplicaLagExceeded), store.ErrReplicaLagExceeded)
+				return
+			}
+			if eng.IsReplica() && !h.CollectionManager.CollectionExists(collectionName) {
+				_ = h.CollectionManager.InitializeFromDisk()
+			}
+		}
+	}
+
+	if !h.CollectionManager.CollectionExists(collectionName) {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for query", collectionName), nil)
 		return
 	}
 

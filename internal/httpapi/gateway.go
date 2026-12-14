@@ -273,8 +273,8 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Last-Event-ID, Cache-Control, X-LunaDB-Endpoint")
-			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN, X-LunaDB-Resume-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Last-Event-ID, Cache-Control, X-LunaDB-Endpoint, X-LunaDB-Read-Preference, X-LunaDB-Min-LSN")
+			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN, X-LunaDB-Resume-Token, X-LunaDB-Read-Source")
 			w.Header().Set("Access-Control-Max-Age", "600")
 		}
 		if r.Method == http.MethodOptions {
@@ -313,6 +313,116 @@ func (g *Gateway) acquireUpstreamPool(w http.ResponseWriter, r *http.Request) (*
 		return nil, false
 	}
 	return pool, true
+}
+
+func parseUint64Any(v any) uint64 {
+	switch n := v.(type) {
+	case uint64:
+		return n
+	case int64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int:
+		if n > 0 {
+			return uint64(n)
+		}
+	case float64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case json.Number:
+		if parsed, err := strconv.ParseUint(strings.TrimSpace(n.String()), 10, 64); err == nil {
+			return parsed
+		}
+	case string:
+		if parsed, err := strconv.ParseUint(strings.TrimSpace(n), 10, 64); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func isSecondaryPreferred(pref string) bool {
+	norm := strings.ToLower(strings.TrimSpace(pref))
+	return norm == "secondarypreferred" || norm == "secondary_preferred"
+}
+
+func extractCausalReadOptions(r *http.Request, queryMap map[string]any, bodyPref string, bodyMinLSN uint64) (preferReplica bool, minLSN uint64) {
+	hdrPref := strings.TrimSpace(r.Header.Get("X-LunaDB-Read-Preference"))
+	if hdrPref != "" {
+		preferReplica = isSecondaryPreferred(hdrPref)
+	} else if strings.TrimSpace(bodyPref) != "" {
+		preferReplica = isSecondaryPreferred(bodyPref)
+	} else if queryMap != nil {
+		if qp, ok := queryMap["read_preference"].(string); ok {
+			preferReplica = isSecondaryPreferred(qp)
+		}
+	}
+
+	if hdrMin := strings.TrimSpace(r.Header.Get("X-LunaDB-Min-LSN")); hdrMin != "" {
+		if parsed, err := strconv.ParseUint(hdrMin, 10, 64); err == nil && parsed > minLSN {
+			minLSN = parsed
+		}
+	}
+	if bodyMinLSN > minLSN {
+		minLSN = bodyMinLSN
+	}
+	if queryMap != nil {
+		if qm := parseUint64Any(queryMap["min_lsn"]); qm > minLSN {
+			minLSN = qm
+		}
+	}
+	return preferReplica, minLSN
+}
+
+func shouldFallbackReplicaReadToPrimary(resp UpstreamResponse, err error) bool {
+	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			return false
+		}
+		// Note: Even ErrUpstreamAuthFailed on a replica can occur transiently 5ms after user creation,
+		// token rotation, or initial replica bootstrap; falling back lets primaryPool act as the authoritative auth arbiter!
+		return true
+	}
+	if resp.Status == protocol.StatusOk || resp.Status == protocol.StatusNotFound {
+		return false
+	}
+	if resp.Status == protocol.StatusUnauthorized || resp.Status == protocol.StatusBadRequest || resp.Status == protocol.StatusBadCommand {
+		return false
+	}
+	if resp.Structured != nil {
+		switch resp.Structured.Code {
+		case protocol.ErrCodeReplicaLagExceeded,
+			protocol.ErrCodeFencedPrimary,
+			protocol.ErrCodeTenantSuspended,
+			protocol.ErrCodeEndpointWaking,
+			protocol.ErrCodeTimeout,
+			protocol.ErrCodeRateLimited:
+			return true
+		case protocol.ErrCodeAuthInvalid,
+			protocol.ErrCodeSchemaViolation:
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gateway) acquireReadPools(w http.ResponseWriter, r *http.Request, preferReplica bool, minLSN uint64) (repPool *UpstreamPool, repEpID string, primPool *UpstreamPool, primEpID string, ok bool) {
+	if g.resolver == nil {
+		return nil, "", g.pool, "", true
+	}
+	repP, repID, primP, primID, err := g.resolver.ResolveReadTargets(r, preferReplica, minLSN)
+	if repP != nil && repID != "" {
+		setMeteredEndpointID(w, repID)
+	} else if primID != "" {
+		setMeteredEndpointID(w, primID)
+	}
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return nil, "", nil, "", false
+	}
+	return repP, repID, primP, primID, true
 }
 
 func extractHTTPClientIP(r *http.Request, trustForwarded bool) string {
@@ -646,6 +756,9 @@ func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
 		case protocol.ErrCodeFencedPrimary:
 			w.Header().Set("Retry-After", "1")
 			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
+		case protocol.ErrCodeReplicaLagExceeded:
+			w.Header().Set("Retry-After", "1")
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
 		case protocol.ErrCodeResourceExhausted:
 			writeErrorJSON(w, http.StatusUnprocessableEntity, code, msg, retryable)
 		case protocol.ErrCodeTimeout:
@@ -803,21 +916,39 @@ func (g *Gateway) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Collection string         `json:"collection" bson:"collection"`
-		Query      map[string]any `json:"query" bson:"query"`
+		Collection     string         `json:"collection" bson:"collection"`
+		Query          map[string]any `json:"query" bson:"query"`
+		ReadPreference string         `json:"read_preference" bson:"read_preference"`
+		MinLSN         uint64         `json:"min_lsn" bson:"min_lsn"`
 	}
 	if err := g.decodeBody(r, &req); err != nil {
 		writeDecodeError(w, err, "invalid query payload")
 		return
 	}
-	pool, ok := g.acquireUpstreamPool(w, r)
+	preferRep, minLSN := extractCausalReadOptions(r, req.Query, req.ReadPreference, req.MinLSN)
+	repPool, _, primPool, primEpID, ok := g.acquireReadPools(w, r, preferRep, minLSN)
 	if !ok {
 		return
 	}
-	g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
+	g.executeQueryOverUpstreamCausal(w, r, repPool, primPool, primEpID, preferRep, minLSN, creds, req.Collection, req.Query)
 }
 
 func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Request, pool *UpstreamPool, creds AuthCreds, collection string, queryMap map[string]any) {
+	g.executeQueryOverUpstreamCausal(w, r, nil, pool, "", false, 0, creds, collection, queryMap)
+}
+
+func (g *Gateway) executeQueryOverUpstreamCausal(
+	w http.ResponseWriter,
+	r *http.Request,
+	repPool *UpstreamPool,
+	primPool *UpstreamPool,
+	primEpID string,
+	preferReplica bool,
+	minLSN uint64,
+	creds AuthCreds,
+	collection string,
+	queryMap map[string]any,
+) {
 	if strings.TrimSpace(collection) == "" {
 		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection is required", false)
 		return
@@ -826,14 +957,34 @@ func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Reques
 	if normQuery == nil {
 		normQuery = map[string]any{}
 	}
+	if minLSN > 0 {
+		normQuery["min_lsn"] = minLSN
+	}
 	qBytes, err := bson.Marshal(normQuery)
 	if err != nil {
 		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "failed to encode query BSON", false)
 		return
 	}
-	resp, err := pool.Exec(r.Context(), creds, func(wr io.Writer) error {
+
+	targetPool := primPool
+	readSource := "primary"
+	if preferReplica && repPool != nil {
+		targetPool = repPool
+		readSource = "replica"
+	}
+
+	resp, err := targetPool.Exec(r.Context(), creds, func(wr io.Writer) error {
 		return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
 	})
+	if targetPool == repPool && shouldFallbackReplicaReadToPrimary(resp, err) && primPool != nil {
+		if primEpID != "" {
+			setMeteredEndpointID(w, primEpID)
+		}
+		readSource = "primary"
+		resp, err = primPool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
+		})
+	}
 	if err != nil {
 		if errors.Is(err, ErrUpstreamAuthFailed) {
 			g.recordClientAuthOutcome(r, true)
@@ -845,6 +996,9 @@ func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Reques
 	if resp.Status != protocol.StatusOk {
 		writeUpstreamStatusHTTP(w, resp)
 		return
+	}
+	if preferReplica {
+		w.Header().Set("X-LunaDB-Read-Source", readSource)
 	}
 
 	var env bson.M
@@ -917,12 +1071,24 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		IndexSpec      map[string]any   `json:"index_spec" bson:"index_spec"`
 		Schema         map[string]any   `json:"schema" bson:"schema"`
 		Query          map[string]any   `json:"query" bson:"query"`
+		ReadPreference string           `json:"read_preference" bson:"read_preference"`
+		MinLSN         uint64           `json:"min_lsn" bson:"min_lsn"`
 	}
 	if err := g.decodeBody(r, &req); err != nil {
 		writeDecodeError(w, err, "invalid rpc payload")
 		return
 	}
-	pool, ok := g.acquireUpstreamPool(w, r)
+	preferRep, minLSN := extractCausalReadOptions(r, req.Query, req.ReadPreference, req.MinLSN)
+	isReadOp := req.Op == "get" || req.Op == "query"
+	var repPool *UpstreamPool
+	var pool *UpstreamPool
+	var primEpID string
+	var ok bool
+	if isReadOp && preferRep {
+		repPool, _, pool, primEpID, ok = g.acquireReadPools(w, r, true, minLSN)
+	} else {
+		pool, ok = g.acquireUpstreamPool(w, r)
+	}
 	if !ok {
 		return
 	}
@@ -978,12 +1144,87 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "get":
+		if preferRep && repPool != nil {
+			if minLSN > 0 {
+				one := 1
+				qBytes, mErr := bson.Marshal(bson.M{
+					"filter":  bson.M{"field": globalconst.ID, "op": "=", "value": req.Key},
+					"limit":   one,
+					"min_lsn": minLSN,
+				})
+				if mErr == nil {
+					qResp, qErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+						return protocol.WriteCollectionQueryCommand(wr, req.Collection, qBytes)
+					})
+					if !shouldFallbackReplicaReadToPrimary(qResp, qErr) {
+						if qErr != nil {
+							writeTransportErrHTTP(w, qErr)
+							return
+						}
+						if qResp.Status == protocol.StatusNotFound {
+							w.Header().Set("X-LunaDB-Read-Source", "replica")
+							writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+							return
+						}
+						if qResp.Status != protocol.StatusOk {
+							writeUpstreamStatusHTTP(w, qResp)
+							return
+						}
+						var env struct {
+							Results []bson.M `bson:"results"`
+						}
+						if len(qResp.Data) > 0 {
+							_ = bson.Unmarshal(qResp.Data, &env)
+						}
+						w.Header().Set("X-LunaDB-Read-Source", "replica")
+						if len(env.Results) == 0 {
+							writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+							return
+						}
+						writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": env.Results[0]})
+						return
+					}
+				}
+			} else {
+				repResp, repErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+					return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
+				})
+				if !shouldFallbackReplicaReadToPrimary(repResp, repErr) {
+					if repErr != nil {
+						writeTransportErrHTTP(w, repErr)
+						return
+					}
+					if repResp.Status == protocol.StatusNotFound {
+						w.Header().Set("X-LunaDB-Read-Source", "replica")
+						writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+						return
+					}
+					if repResp.Status != protocol.StatusOk {
+						writeUpstreamStatusHTTP(w, repResp)
+						return
+					}
+					var doc bson.M
+					if len(repResp.Data) > 0 {
+						_ = bson.Unmarshal(repResp.Data, &doc)
+					}
+					w.Header().Set("X-LunaDB-Read-Source", "replica")
+					writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": doc})
+					return
+				}
+			}
+			if primEpID != "" {
+				setMeteredEndpointID(w, primEpID)
+			}
+		}
 		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
 			writeTransportErrHTTP(w, err)
 			return
+		}
+		if preferRep {
+			w.Header().Set("X-LunaDB-Read-Source", "primary")
 		}
 		if resp.Status == protocol.StatusNotFound {
 			writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
@@ -1222,7 +1463,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, out)
 
 	case "query":
-		g.executeQueryOverUpstream(w, r, pool, creds, req.Collection, req.Query)
+		g.executeQueryOverUpstreamCausal(w, r, repPool, pool, primEpID, preferRep, minLSN, creds, req.Collection, req.Query)
 
 	case "index_create":
 		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {

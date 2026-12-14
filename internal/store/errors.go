@@ -56,8 +56,9 @@ var (
 	ErrNumericOverflow   = errors.New("numeric overflow in atomic update")
 	ErrImmutableField    = errors.New("cannot mutate immutable system field")
 
-	// Change Streams / CDC errors (v2.2+)
+	// Change Streams / CDC & Causal Read Scaling errors (v2.2+ / v3.0+)
 	ErrResumeTokenExpired = errors.New("resume token expired or invalid")
+	ErrReplicaLagExceeded = errors.New("replica lag exceeded causal min_lsn wait budget")
 )
 
 // ResumeTokenExpiredError indicates that a requested Change Stream resume_token or LSN is invalid,

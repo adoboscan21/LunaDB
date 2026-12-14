@@ -345,6 +345,22 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			return
 		}
 
+		// Primary fencing gate: reject both reads and writes on a self-fenced primary (ERR_FENCED_PRIMARY)
+		// and close the socket immediately so persistent L4 clients reconnect through lunadb-proxy to the new primary.
+		if cmdType != protocol.CmdTokenIssue && cmdType != protocol.CmdRollback {
+			if eng := store.GetEngine(); eng != nil {
+				if fenceErr := eng.CheckReadable(); fenceErr != nil {
+					if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+						_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+						h.CurrentTransactionID = ""
+					}
+					_ = protocol.DiscardCommandPayload(wr, cmdType)
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", fenceErr), fenceErr)
+					return
+				}
+			}
+		}
+
 		// Framing-safe dynamic ops/sec rate-limiter: consumes the exact command payload before returning
 		// ERR_RATE_LIMITED (retryable=true) so the persistent TLS connection stays 100% synchronized.
 		if eng := store.GetEngine(); eng != nil {

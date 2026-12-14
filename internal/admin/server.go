@@ -32,6 +32,7 @@ type ControlConfig struct {
 	ActiveTxCount     func() int
 	OnBeforePromote   func(newTerm uint64) error
 	OnAfterPromote    func(newTerm uint64) error
+	OnRepoint         func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
 }
 
 // ControlServer serves the local 0600 Unix Domain Socket control plane (/admin/*).
@@ -94,6 +95,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 	mux.HandleFunc("/admin/flush", cs.handleFlush)
 	mux.HandleFunc("/admin/checkpoint", cs.handleCheckpoint)
 	mux.HandleFunc("/admin/promote", cs.handlePromote)
+	mux.HandleFunc("/admin/repoint", cs.handleRepoint)
 	mux.HandleFunc("/admin/lease", cs.handleLease)
 	mux.HandleFunc("/admin/scrub", cs.handleScrub)
 
@@ -606,6 +608,76 @@ func (cs *ControlServer) handleLease(w http.ResponseWriter, r *http.Request) {
 		"term":     eng.Term(),
 		"fenced":   eng.IsFenced(),
 		"last_lsn": eng.LastLSN(),
+	})
+}
+
+type repointRequest struct {
+	PrimaryAddr       string `json:"primary_addr"`
+	PrimaryCAPEM      string `json:"primary_ca_pem,omitempty"`
+	PrimaryServerName string `json:"primary_server_name,omitempty"`
+	ServerName        string `json:"server_name,omitempty"`
+	MinTerm           uint64 `json:"min_term,omitempty"`
+}
+
+func (cs *ControlServer) handleRepoint(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	var req repointRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	req.PrimaryAddr = strings.TrimSpace(req.PrimaryAddr)
+	if req.PrimaryAddr == "" {
+		writeAdminErr(w, http.StatusBadRequest, "primary_addr is required")
+		return
+	}
+	effSNI := strings.TrimSpace(req.PrimaryServerName)
+	if effSNI == "" {
+		effSNI = strings.TrimSpace(req.ServerName)
+	}
+	if req.MinTerm > 0 && req.MinTerm < eng.Term() {
+		writeAdminJSON(w, http.StatusConflict, map[string]any{
+			"ok":           false,
+			"error":        fmt.Sprintf("min_term (%d) cannot be lower than current local term (%d)", req.MinTerm, eng.Term()),
+			"current_term": eng.Term(),
+		})
+		return
+	}
+	if !eng.IsReplica() {
+		eng.SetRole(store.RoleReplica)
+		if cs.cfg.AbortTransactions != nil {
+			_ = cs.cfg.AbortTransactions()
+		}
+		if cs.cfg.DisconnectClients != nil {
+			_ = cs.cfg.DisconnectClients(100 * time.Millisecond)
+		}
+	}
+	if cs.cfg.OnRepoint == nil {
+		writeAdminErr(w, http.StatusNotImplemented, "repoint hook not configured on this server")
+		return
+	}
+	if err := cs.cfg.OnRepoint(req.PrimaryAddr, req.PrimaryCAPEM, effSNI, req.MinTerm); err != nil {
+		writeAdminErr(w, http.StatusInternalServerError, fmt.Sprintf("repoint failed: %v", err))
+		return
+	}
+	slog.Info("Replica dynamically repointed to new primary via /admin/repoint",
+		"primary_addr", req.PrimaryAddr,
+		"min_term", req.MinTerm,
+		"last_lsn", eng.LastLSN(),
+	)
+	writeAdminJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"role":         string(eng.Role()),
+		"term":         eng.Term(),
+		"last_lsn":     eng.LastLSN(),
+		"primary_addr": req.PrimaryAddr,
 	})
 }
 

@@ -43,10 +43,12 @@ type ReplicaClientConfig struct {
 // ReplicaClient pulls snapshots and live WAL records continuously from the primary node.
 type ReplicaClient struct {
 	cfg           ReplicaClientConfig
+	minTerm       uint64
 	cm            *store.CollectionManager
 	appliedLSN    atomic.Uint64
 	forceSnapshot atomic.Bool
 	quit          chan struct{}
+	wakeCh        chan struct{}
 	stopOnce      sync.Once
 	wg            sync.WaitGroup
 	connMu        sync.Mutex
@@ -60,14 +62,57 @@ func NewReplicaClient(cfg ReplicaClientConfig, cm *store.CollectionManager) *Rep
 		cfg.ReplicaID = fmt.Sprintf("replica-%s-%d", host, time.Now().UnixNano()%100000)
 	}
 	rc := &ReplicaClient{
-		cfg:  cfg,
-		cm:   cm,
-		quit: make(chan struct{}),
+		cfg:    cfg,
+		cm:     cm,
+		quit:   make(chan struct{}),
+		wakeCh: make(chan struct{}, 1),
 	}
 	if eng := store.GetEngine(); eng != nil {
 		rc.appliedLSN.Store(eng.LastLSN())
 	}
 	return rc
+}
+
+func (rc *ReplicaClient) snapshotConfig() (ReplicaClientConfig, uint64) {
+	rc.connMu.Lock()
+	cfg := rc.cfg
+	mt := rc.minTerm
+	rc.connMu.Unlock()
+	return cfg, mt
+}
+
+// Repoint dynamically switches a running replica's upstream primary target (address, CA PEM, SNI, minimum Term)
+// without restarting the process, interrupting the current stream so it reconnects immediately.
+func (rc *ReplicaClient) Repoint(primaryAddr, certPEM, serverName string, minTerm uint64) error {
+	if rc == nil {
+		return errors.New("replica client is nil")
+	}
+	addr := strings.TrimSpace(primaryAddr)
+	if addr == "" {
+		return errors.New("primary_addr is required for repoint")
+	}
+	rc.connMu.Lock()
+	rc.cfg.PrimaryAddr = addr
+	if strings.TrimSpace(certPEM) != "" {
+		rc.cfg.CertPEM = certPEM
+	}
+	if strings.TrimSpace(serverName) != "" {
+		rc.cfg.ServerName = strings.TrimSpace(serverName)
+	}
+	if minTerm > rc.minTerm {
+		rc.minTerm = minTerm
+	}
+	conn := rc.activeConn
+	rc.connMu.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
+	}
+	select {
+	case rc.wakeCh <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // AppliedLSN returns the latest LSN durably applied on this replica.
@@ -100,11 +145,16 @@ func (rc *ReplicaClient) Start() {
 				if errors.Is(err, store.ErrReplDivergence) {
 					backoff = 50 * time.Millisecond
 				}
-				slog.Warn("Replica WAL stream disconnected, retrying...", "primary", rc.cfg.PrimaryAddr, "error", err, "retry_in", backoff)
+				curCfg, _ := rc.snapshotConfig()
+				slog.Warn("Replica WAL stream disconnected, retrying...", "primary", curCfg.PrimaryAddr, "error", err, "retry_in", backoff)
 			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-timer.C:
+			case <-rc.wakeCh:
+				timer.Stop()
+				backoff = 50 * time.Millisecond
+				continue
 			case <-rc.quit:
 				timer.Stop()
 				return
@@ -185,6 +235,7 @@ func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
 }
 
 func (rc *ReplicaClient) runOnce() error {
+	cfg, minTerm := rc.snapshotConfig()
 	conn, err := rc.dialPrimary()
 	if err != nil {
 		return err
@@ -201,12 +252,13 @@ func (rc *ReplicaClient) runOnce() error {
 		_ = conn.Close()
 	}()
 
-	// 0. Negotiate Protocol v2.1 CmdHello to verify primary timeline Term before replicating!
+	// 0. Negotiate Protocol v2.1 CmdHello to verify primary timeline Term and ClusterID before replicating!
 	var primaryTerm uint64
+	var primaryClusterID string
 	helloPayload, _ := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 2,
 		ClientName:      "lunadb-replica",
-		ClientVersion:   "2.1.0",
+		ClientVersion:   "3.0.0",
 		Capabilities:    protocol.ServerCapabilitiesV2,
 	})
 	if err := protocol.WriteHelloCommand(conn, helloPayload); err != nil {
@@ -220,11 +272,12 @@ func (rc *ReplicaClient) runOnce() error {
 		var sh protocol.ServerHello
 		if uErr := bson.Unmarshal(helloData, &sh); uErr == nil {
 			primaryTerm = sh.Term
+			primaryClusterID = strings.TrimSpace(sh.ClusterID)
 		}
 	}
 
 	// 1. Authenticate against primary
-	if err := protocol.WriteAuthenticateCommand(conn, rc.cfg.Username, rc.cfg.Password); err != nil {
+	if err := protocol.WriteAuthenticateCommand(conn, cfg.Username, cfg.Password); err != nil {
 		return fmt.Errorf("failed to send AUTH to primary: %w", err)
 	}
 	st, msg, _, err = protocol.ReadResponse(conn)
@@ -237,33 +290,39 @@ func (rc *ReplicaClient) runOnce() error {
 		return store.ErrEngineClosed
 	}
 	localTerm := eng.Term()
-	if primaryTerm > 0 && localTerm > primaryTerm {
-		return fmt.Errorf("refusing to replicate from stale primary term %d < replica local term %d", primaryTerm, localTerm)
+	if primaryTerm > 0 && (localTerm > primaryTerm || (minTerm > 0 && primaryTerm < minTerm)) {
+		return fmt.Errorf("refusing to replicate from stale primary term %d (replica local_term=%d min_term=%d)", primaryTerm, localTerm, minTerm)
 	}
 
 	fromLSN := eng.LastLSN()
 	rc.appliedLSN.Store(fromLSN)
 
-	// Automatic timeline divergence resync: if primary is on a newer Term (e.g. an old primary rejoining after failover)
-	// or a previous stream detected a PrevCRC32C/Term mismatch, force an immediate clean Checkpoint snapshot resync!
-	if (primaryTerm > 0 && localTerm < primaryTerm) || rc.forceSnapshot.Swap(false) {
-		slog.Warn("Timeline divergence detected; requesting full base snapshot resync from primary",
+	// Automatic timeline / cluster_id divergence resync: if primary is on a newer Term, has a different ClusterID
+	// (e.g. fresh empty replica bootstrapping against a primary), or a previous stream detected a PrevCRC32C/Term mismatch,
+	// force an immediate clean Checkpoint snapshot resync!
+	localClusterID := strings.TrimSpace(eng.ClusterID())
+	if (primaryTerm > 0 && localTerm < primaryTerm) ||
+		(primaryClusterID != "" && localClusterID != primaryClusterID) ||
+		rc.forceSnapshot.Swap(false) {
+		slog.Warn("Timeline or cluster_id divergence detected; requesting full base snapshot resync from primary",
 			"local_term", localTerm,
 			"primary_term", primaryTerm,
+			"local_cluster_id", localClusterID,
+			"primary_cluster_id", primaryClusterID,
 			"local_lsn", fromLSN,
 		)
 		fromLSN = protocol.ReplForceSnapshotLSN
 	}
 
 	// 2. Enter CmdReplStream mode
-	if err := protocol.WriteReplStreamCommand(conn, fromLSN, rc.cfg.ReplicaID); err != nil {
+	if err := protocol.WriteReplStreamCommand(conn, fromLSN, cfg.ReplicaID); err != nil {
 		return fmt.Errorf("failed to send REPL_STREAM: %w", err)
 	}
 	st, msg, _, err = protocol.ReadResponse(conn)
 	if err != nil || st != protocol.StatusOk {
 		return fmt.Errorf("primary REPL_STREAM rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
-	slog.Info("Replica streaming WAL from primary", "primary", rc.cfg.PrimaryAddr, "from_lsn", fromLSN)
+	slog.Info("Replica streaming WAL from primary", "primary", cfg.PrimaryAddr, "from_lsn", fromLSN)
 
 	br := bufio.NewReaderSize(conn, 64*1024)
 	sendAck := func(lsn uint64) error {
@@ -320,6 +379,9 @@ func (rc *ReplicaClient) runOnce() error {
 			} else {
 				rc.appliedLSN.Store(baseLSN)
 			}
+			if rc.cm != nil {
+				_ = rc.cm.InitializeFromDisk()
+			}
 			if rc.cfg.OnAuthInvalidated != nil {
 				rc.cfg.OnAuthInvalidated()
 			}
@@ -357,6 +419,9 @@ func (rc *ReplicaClient) runOnce() error {
 			for _, op := range rec.Ops {
 				if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaCatalog {
 					touchedCatalog = true
+				}
+				if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaSequence {
+					touchedSystem = true
 				}
 				if len(op.Key) >= 5 && op.Key[0] == storage.NSData {
 					if binary.BigEndian.Uint32(op.Key[1:5]) == 0 {

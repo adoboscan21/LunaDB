@@ -316,6 +316,8 @@ type Engine struct {
 	leaseRequired       atomic.Bool
 	leaseMu             sync.RWMutex
 	lease               leaseState
+	hadValidLease       atomic.Bool
+	fenceSweepDone      atomic.Bool
 	diskUsageMu         sync.Mutex
 	lastDiskUsageSample time.Time
 	cachedDiskBytes     atomic.Int64
@@ -418,26 +420,24 @@ func InitEngine(opts EngineOptions) error {
 	if raw, found, gErr := engStorage.Get(context.Background(), lastLSNKey); gErr == nil && found && len(raw) == 8 {
 		persistedLSN = binary.BigEndian.Uint64(raw)
 	}
-	if opts.Role != RoleReplica {
-		if it, itErr := engStorage.NewIter(context.Background(), storage.IterOptions{
-			LowerBound: storage.EncodeReplKey(1),
-			UpperBound: storage.PrefixUpperBound([]byte{storage.NSRepl}),
-		}); itErr == nil {
-			if it.Last() && it.Valid() {
-				if maxReplLSN, ok := storage.DecodeReplLSN(it.Key()); ok {
-					if maxReplLSN > persistedLSN {
-						persistedLSN = maxReplLSN
-					}
-					if maxReplLSN == persistedLSN {
-						if lastRec, decErr := DecodeReplRecord(it.Value()); decErr == nil {
-							e.lastEncodedReplCRC = lastRec.CRC32C
-							e.lastAppliedReplCRC = lastRec.CRC32C
-						}
+	if it, itErr := engStorage.NewIter(context.Background(), storage.IterOptions{
+		LowerBound: storage.EncodeReplKey(1),
+		UpperBound: storage.PrefixUpperBound([]byte{storage.NSRepl}),
+	}); itErr == nil {
+		if it.Last() && it.Valid() {
+			if maxReplLSN, ok := storage.DecodeReplLSN(it.Key()); ok {
+				if opts.Role != RoleReplica && maxReplLSN > persistedLSN {
+					persistedLSN = maxReplLSN
+				}
+				if maxReplLSN == persistedLSN {
+					if lastRec, decErr := DecodeReplRecord(it.Value()); decErr == nil {
+						e.lastEncodedReplCRC = lastRec.CRC32C
+						e.lastAppliedReplCRC = lastRec.CRC32C
 					}
 				}
 			}
-			_ = it.Close()
 		}
+		_ = it.Close()
 	}
 	e.lastLSN.Store(persistedLSN)
 	e.nextAllocLSN = persistedLSN + 1
@@ -785,6 +785,20 @@ func (e *Engine) IsLeaseRequired() bool {
 	return e.leaseRequired.Load()
 }
 
+// LeasePrimaryEarlyFenceGuard is subtracted from primary lease TTLs (> 1s) so a partitioned primary
+// deterministically self-fences using Go's monotonic clock 500ms BEFORE nominal control-plane expiry.
+const LeasePrimaryEarlyFenceGuard = 500 * time.Millisecond
+
+func effectivePrimaryLeaseTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	if ttl > time.Second {
+		return ttl - LeasePrimaryEarlyFenceGuard
+	}
+	return ttl
+}
+
 // RenewLease validates term monotonicity and extends the primary fencing lease.
 func (e *Engine) RenewLease(term uint64, leaseID string, ttl time.Duration) error {
 	if !e.open.Load() {
@@ -803,16 +817,16 @@ func (e *Engine) RenewLease(term uint64, leaseID string, ttl time.Duration) erro
 			return err
 		}
 	}
-	if ttl <= 0 {
-		ttl = 15 * time.Second
-	}
+	effTTL := effectivePrimaryLeaseTTL(ttl)
 	e.leaseMu.Lock()
 	e.lease = leaseState{
 		term:      term,
 		leaseID:   leaseID,
-		expiresAt: time.Now().Add(ttl),
+		expiresAt: time.Now().Add(effTTL),
 	}
 	e.leaseMu.Unlock()
+	e.hadValidLease.Store(true)
+	e.fenceSweepDone.Store(false)
 	return nil
 }
 
@@ -833,18 +847,73 @@ func (e *Engine) Promote(newTerm uint64, leaseID string, leaseTTL time.Duration)
 	if err := s.UpdateTerm(newTerm); err != nil {
 		return err
 	}
-	if leaseTTL <= 0 {
-		leaseTTL = 15 * time.Second
-	}
+	effTTL := effectivePrimaryLeaseTTL(leaseTTL)
 	e.leaseMu.Lock()
 	e.lease = leaseState{
 		term:      newTerm,
 		leaseID:   leaseID,
-		expiresAt: time.Now().Add(leaseTTL),
+		expiresAt: time.Now().Add(effTTL),
 	}
 	e.leaseMu.Unlock()
 	e.SetRole(RolePrimary)
+	e.hadValidLease.Store(true)
+	e.fenceSweepDone.Store(false)
 	return nil
+}
+
+// ConsumeSelfFenceTransition reports true once per transition from an active primary lease into IsFenced() == true,
+// allowing the TCP server to immediately abort in-flight TXs and sweep open client connections.
+func (e *Engine) ConsumeSelfFenceTransition() bool {
+	if e == nil || !e.hadValidLease.Load() || !e.IsFenced() {
+		return false
+	}
+	return e.fenceSweepDone.CompareAndSwap(false, true)
+}
+
+// WaitForLSN blocks up to timeout (or ctx cancellation) until LastLSN() >= minLSN,
+// waking in O(1) via WatchNotifyChan() on every local commit or replica WAL apply.
+func (e *Engine) WaitForLSN(ctx context.Context, minLSN uint64, timeout time.Duration) bool {
+	if minLSN == 0 || e.LastLSN() >= minLSN {
+		return true
+	}
+	if timeout <= 0 || !e.open.Load() {
+		return e.LastLSN() >= minLSN
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		if !e.open.Load() {
+			return e.LastLSN() >= minLSN
+		}
+		if susp, _, _ := e.IsSuspended(); susp {
+			return e.LastLSN() >= minLSN
+		}
+		notifyCh := e.WatchNotifyChan()
+		if e.LastLSN() >= minLSN {
+			return true
+		}
+		if ctx != nil {
+			select {
+			case <-notifyCh:
+				if e.LastLSN() >= minLSN {
+					return true
+				}
+			case <-timer.C:
+				return e.LastLSN() >= minLSN
+			case <-ctx.Done():
+				return e.LastLSN() >= minLSN
+			}
+		} else {
+			select {
+			case <-notifyCh:
+				if e.LastLSN() >= minLSN {
+					return true
+				}
+			case <-timer.C:
+				return e.LastLSN() >= minLSN
+			}
+		}
+	}
 }
 
 // IsFenced reports whether this primary node has self-fenced due to an expired or mismatched lease.
@@ -917,6 +986,19 @@ func (e *Engine) CheckActive() error {
 	if st := e.suspendedPtr.Load(); st != nil {
 		obs.Global.SuspendedRejections.Add(1)
 		return &TenantSuspendedError{Reason: st.reason, Retryable: st.retryable}
+	}
+	return nil
+}
+
+// CheckReadable verifies the engine is open, not suspended, and (if acting as primary with lease fencing enabled)
+// has not self-fenced due to an expired or superseded lease (preventing stale reads on partitioned primaries).
+func (e *Engine) CheckReadable() error {
+	if err := e.CheckActive(); err != nil {
+		return err
+	}
+	if !e.IsReplica() && e.IsFenced() {
+		obs.Global.FencedRejections.Add(1)
+		return ErrFencedPrimary
 	}
 	return nil
 }
@@ -1225,11 +1307,19 @@ type TrackedBatch struct {
 	engine        *Engine
 	batch         storage.WriteBatch
 	track         bool
+	skipFencing   bool
 	replOps       []ReplOp
 	assignedLSN   uint64
 	pendingMerges map[string][]int64
 	vecWrites     map[string][]byte // nil slice means deleted/evicted
 	vecClearAll   bool
+}
+
+// SetSkipFencing exempts internal local recovery/system batches from primary lease fencing checks.
+func (tb *TrackedBatch) SetSkipFencing(skip bool) {
+	if tb != nil {
+		tb.skipFencing = skip
+	}
 }
 
 // NewTrackedBatch creates a WriteBatch wired into Engine's replication/PITR staging.
@@ -1467,6 +1557,11 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 
 	tb.engine.ckptMu.RLock()
 	if !tb.track || len(tb.replOps) == 0 {
+		if !tb.skipFencing && !tb.engine.IsReplica() && tb.engine.IsFenced() {
+			tb.engine.ckptMu.RUnlock()
+			obs.Global.FencedRejections.Add(1)
+			return ErrFencedPrimary
+		}
 		tb.invalidatePreCommitVecCache()
 		err := tb.batch.Commit(ctx, storage.SyncDurable)
 		curLSN := tb.engine.lastLSN.Load()
@@ -1481,6 +1576,12 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	}
 
 	tb.engine.replCommitMu.Lock()
+	if !tb.skipFencing && !tb.engine.IsReplica() && tb.engine.IsFenced() {
+		tb.engine.replCommitMu.Unlock()
+		tb.engine.ckptMu.RUnlock()
+		obs.Global.FencedRejections.Add(1)
+		return ErrFencedPrimary
+	}
 	term := tb.engine.Term()
 	nowNano := time.Now().UTC().UnixNano()
 	tb.engine.replMu.Lock()
@@ -1640,6 +1741,21 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	} else {
 		for _, vk := range touchedVecKeys {
 			e.vecCache.DeleteKey(vk)
+		}
+	}
+	// Persist a bounded hot window of ReplRecords in NSRepl (0x05) on live replicas so that if this replica is
+	// promoted to a new Term primary, Change Stream consumers resuming from pre-failover Term N-1 resume_tokens
+	// and sibling replicas catching up incrementally find contiguous WAL records without data loss or gaps.
+	if !allowTermAdvance && e.replEnabled.Load() {
+		if err := b.Set(storage.EncodeReplKey(rec.LSN), raw); err != nil {
+			return ReplRecord{}, err
+		}
+		const replicaHotWindowRecords uint64 = 4096
+		if rec.LSN > replicaHotWindowRecords && rec.LSN%128 == 0 {
+			pruneEnd := rec.LSN - replicaHotWindowRecords
+			if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
+				return ReplRecord{}, err
+			}
 		}
 	}
 	var lsnBuf [8]byte

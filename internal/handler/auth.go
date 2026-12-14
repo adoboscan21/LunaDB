@@ -80,7 +80,11 @@ func authGenerationMetaKey() []byte {
 	return storage.EncodeMetaKey(storage.MetaSequence, []byte("auth_generation"))
 }
 
-// SyncAuthGenerationFromDisk loads the persisted auth generation from Pebble into memory monotonically.
+func clusterTokenSecretMetaKey() []byte {
+	return storage.EncodeMetaKey(storage.MetaSequence, []byte("cluster_token_secret"))
+}
+
+// SyncAuthGenerationFromDisk loads the persisted auth generation and cluster HMAC token secret from Pebble into memory.
 func SyncAuthGenerationFromDisk() uint64 {
 	eng := store.GetEngine()
 	if eng == nil {
@@ -93,20 +97,59 @@ func SyncAuthGenerationFromDisk() uint64 {
 	if err == nil && st != nil {
 		if raw, found, gErr := st.Get(context.Background(), authGenerationMetaKey()); gErr == nil && found && len(raw) == 8 {
 			diskGen := binary.BigEndian.Uint64(raw)
-			for {
-				cur := atomic.LoadUint64(&globalAuthGeneration)
-				if diskGen <= cur {
-					break
+			if eng.IsReplica() {
+				if diskGen == 0 {
+					diskGen = 1
 				}
-				if atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, diskGen) {
+				if prev := atomic.SwapUint64(&globalAuthGeneration, diskGen); prev != diskGen {
 					clearAuthVerifyCache()
-					break
+				}
+			} else {
+				for {
+					cur := atomic.LoadUint64(&globalAuthGeneration)
+					if diskGen <= cur {
+						break
+					}
+					if atomic.CompareAndSwapUint64(&globalAuthGeneration, cur, diskGen) {
+						clearAuthVerifyCache()
+						break
+					}
+				}
+			}
+		} else if eng.IsReplica() {
+			if prev := atomic.SwapUint64(&globalAuthGeneration, 1); prev != 1 {
+				clearAuthVerifyCache()
+			}
+		}
+
+		if !isTokenSecretExplicit() {
+			if rawSec, foundSec, sErr := st.Get(context.Background(), clusterTokenSecretMetaKey()); sErr == nil && foundSec && len(rawSec) == 32 {
+				setClusterTokenSecretFromDisk(rawSec)
+			} else if !eng.IsReplica() {
+				curSec := getTokenSecret()
+				if len(curSec) == 32 {
+					if tb, bErr := eng.NewTrackedBatch(false); bErr == nil {
+						tb.SetSkipFencing(true)
+						var genBuf [8]byte
+						binary.BigEndian.PutUint64(genBuf[:], atomic.LoadUint64(&globalAuthGeneration))
+						_ = tb.Set(authGenerationMetaKey(), genBuf[:])
+						_ = tb.Set(clusterTokenSecretMetaKey(), curSec)
+						_ = tb.Commit(context.Background())
+						_ = tb.Close()
+					}
 				}
 			}
 		}
 	}
 	lastSyncedAuthEngine.Store(eng)
 	return atomic.LoadUint64(&globalAuthGeneration)
+}
+
+// SyncReplicaAuthState synchronizes a replica's in-memory auth generation and cluster HMAC secret
+// directly from replicated Pebble metadata without bumping generation ahead of the primary.
+func SyncReplicaAuthState() {
+	SyncAuthGenerationFromDisk()
+	clearAuthVerifyCache()
 }
 
 func currentAuthGeneration() uint64 {
@@ -142,6 +185,7 @@ func persistAuthGeneration(gen uint64) {
 	if err != nil {
 		return
 	}
+	tb.SetSkipFencing(true)
 	defer tb.Close()
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], gen)
