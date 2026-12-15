@@ -1352,8 +1352,11 @@ func (s *PebbleStore) StreamAllContext(ctx context.Context, callback func(key st
 	rowCount := 0
 	for it.First(); it.Valid(); it.Next() {
 		rowCount++
-		if rowCount&255 == 0 && ctx.Err() != nil {
-			return ctx.Err()
+		if rowCount&255 == 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			runtime.Gosched()
 		}
 		_, docID, ok := storage.DecodeDocKey(it.Key())
 		if !ok {
@@ -1569,9 +1572,12 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 			stopped := false
 			for it.First(); it.Valid(); it.Next() {
 				rows++
-				if rows&255 == 0 && ctx.Err() != nil {
-					_ = it.Close()
-					return ctx.Err()
+				if rows&255 == 0 {
+					if ctx.Err() != nil {
+						_ = it.Close()
+						return ctx.Err()
+					}
+					runtime.Gosched()
 				}
 				if !storage.ValidDocKey(it.Key()) {
 					continue
@@ -1639,9 +1645,12 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 				rows := 0
 				for it.First(); it.Valid(); it.Next() {
 					rows++
-					if rows&255 == 0 && (stopFlag.Load() || ctx.Err() != nil) {
-						_ = it.Close()
-						return
+					if rows&255 == 0 {
+						if stopFlag.Load() || ctx.Err() != nil {
+							_ = it.Close()
+							return
+						}
+						runtime.Gosched()
 					}
 					if !storage.ValidDocKey(it.Key()) {
 						continue
@@ -1721,9 +1730,12 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 			stopped := false
 			for it.First(); it.Valid(); it.Next() {
 				rows++
-				if rows&255 == 0 && ctx.Err() != nil {
-					_ = it.Close()
-					return ctx.Err()
+				if rows&255 == 0 {
+					if ctx.Err() != nil {
+						_ = it.Close()
+						return ctx.Err()
+					}
+					runtime.Gosched()
 				}
 				_, docID, ok := storage.DecodeDocKey(it.Key())
 				if !ok {
@@ -1785,9 +1797,12 @@ func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback fun
 				rows := 0
 				for it.First(); it.Valid(); it.Next() {
 					rows++
-					if rows&255 == 0 && (stopFlag.Load() || ctx.Err() != nil) {
-						_ = it.Close()
-						return
+					if rows&255 == 0 {
+						if stopFlag.Load() || ctx.Err() != nil {
+							_ = it.Close()
+							return
+						}
+						runtime.Gosched()
 					}
 					_, docID, ok := storage.DecodeDocKey(it.Key())
 					if !ok {

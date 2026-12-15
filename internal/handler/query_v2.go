@@ -1362,6 +1362,9 @@ func (s *externalSorter) Finalize(offset int, limit *int) ([]bson.Raw, error) {
 			if err := s.budget.CheckCtx(); err != nil {
 				return nil, err
 			}
+			if seen > 0 {
+				runtime.Gosched()
+			}
 		}
 		top := heap.Pop(mh).(mergeEntry)
 		seen++

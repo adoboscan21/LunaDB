@@ -12,6 +12,7 @@ import (
 	"net"
 	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -666,7 +667,11 @@ func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName strin
 }
 
 func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName string, colStore store.DataStore, query *Query) (any, string, error) {
-	budget := newQueryBudget(context.Background(), query)
+	return h.processCollectionQueryWithContextEx(context.Background(), collectionName, colStore, query)
+}
+
+func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx context.Context, collectionName string, colStore store.DataStore, query *Query) (any, string, error) {
+	budget := newQueryBudget(parentCtx, query)
 	defer budget.Close()
 
 	if query.Explain {
@@ -714,6 +719,13 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 	isPureAggregation := len(query.Filter) == 0 && len(query.Lookups) == 0 && len(query.Projection) == 0 &&
 		(len(query.Aggregations) > 0 || len(query.GroupBy) > 0) && query.Distinct == "" && !query.Count
 	if isPureAggregation {
+		if eng := store.GetEngine(); eng != nil {
+			releaseAnalytical, semErr := eng.AcquireAnalyticalScan(budget.ctx)
+			if semErr != nil {
+				return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, semErr)
+			}
+			defer releaseAnalytical()
+		}
 		rows, err := h.streamAggregationsLockFree(budget, colStore, query)
 		if err != nil {
 			return nil, "", err
@@ -726,6 +738,15 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 	const maxInt = int(^uint(0) >> 1)
 
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
+	if isAggregationOrCount {
+		if eng := store.GetEngine(); eng != nil {
+			releaseAnalytical, semErr := eng.AcquireAnalyticalScan(budget.ctx)
+			if semErr != nil {
+				return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, semErr)
+			}
+			defer releaseAnalytical()
+		}
+	}
 	canShortCircuit := query.Limit != nil && !isAggregationOrCount && len(query.OrderBy) == 0
 
 	var limitTarget int
@@ -1088,6 +1109,7 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 					if err := budget.CheckCtx(); err != nil {
 						return nil, "", err
 					}
+					runtime.Gosched()
 					end := min(start+batchChunk, numKeys)
 					chunk := candidateKeys[start:end]
 					if !needFilter {
@@ -1096,7 +1118,13 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 						continue
 					}
 					fetched := colStore.GetMany(chunk)
-					for _, k := range chunk {
+					for idx, k := range chunk {
+						if idx > 0 && idx&255 == 0 {
+							if err := budget.CheckCtx(); err != nil {
+								return nil, "", err
+							}
+							runtime.Gosched()
+						}
 						if vBytes, found := fetched[k]; found && compiledEvaluator(bson.Raw(vBytes)) {
 							matchedCount++
 						}
@@ -1116,10 +1144,17 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 					if err := budget.CheckCtx(); err != nil {
 						return nil, "", err
 					}
+					runtime.Gosched()
 					end := min(start+batchChunk, numKeys)
 					chunk := candidateKeys[start:end]
 					fetched := colStore.GetMany(chunk)
-					for _, k := range chunk {
+					for idx, k := range chunk {
+						if idx > 0 && idx&255 == 0 {
+							if err := budget.CheckCtx(); err != nil {
+								return nil, "", err
+							}
+							runtime.Gosched()
+						}
 						if vBytes, found := fetched[k]; found {
 							rawDoc := bson.Raw(vBytes)
 							if !needFilter || compiledEvaluator(rawDoc) {
@@ -1145,10 +1180,17 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 					if err := budget.CheckCtx(); err != nil {
 						return nil, "", err
 					}
+					runtime.Gosched()
 					end := min(start+batchChunk, numKeys)
 					chunk := candidateKeys[start:end]
 					fetched := colStore.GetMany(chunk)
-					for _, k := range chunk {
+					for idx, k := range chunk {
+						if idx > 0 && idx&255 == 0 {
+							if err := budget.CheckCtx(); err != nil {
+								return nil, "", err
+							}
+							runtime.Gosched()
+						}
 						if vBytes, found := fetched[k]; found {
 							rawDoc := bson.Raw(vBytes)
 							if !needFilter || compiledEvaluator(rawDoc) {
@@ -1315,7 +1357,7 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 
 			// Agregaciones / GROUP BY filtrados
 			if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
-				rows, err := h.performRawAggregations(finalRawResults, query)
+				rows, err := h.performRawAggregations(budget, finalRawResults, query)
 				if err != nil {
 					return nil, "", err
 				}
@@ -1333,6 +1375,9 @@ func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName str
 					if i&255 == 0 {
 						if err := budget.CheckCtx(); err != nil {
 							return nil, "", err
+						}
+						if i > 0 {
+							runtime.Gosched()
 						}
 					}
 					if err := sorter.Add(raw); err != nil {
@@ -3144,7 +3189,7 @@ func buildAggOps(query *Query) ([]aggOp, [][]string, error) {
 	return ops, parsedGroupPaths, nil
 }
 
-func (h *ConnectionHandler) performRawAggregations(items []bson.Raw, query *Query) ([]bson.M, error) {
+func (h *ConnectionHandler) performRawAggregations(budget *queryBudget, items []bson.Raw, query *Query) ([]bson.M, error) {
 	ops, parsedGroupPaths, err := buildAggOps(query)
 	if err != nil {
 		return nil, err
@@ -3154,7 +3199,15 @@ func (h *ConnectionHandler) performRawAggregations(items []bson.Raw, query *Quer
 	keyBuffer := make([]byte, 0, 128)
 	tempVals := make([]any, len(query.GroupBy))
 
-	for _, item := range items {
+	for i, item := range items {
+		if i&255 == 0 {
+			if err := budget.CheckCtx(); err != nil {
+				return nil, err
+			}
+			if i > 0 {
+				runtime.Gosched()
+			}
+		}
 		keyBuffer = keyBuffer[:0]
 
 		if len(query.GroupBy) == 0 {

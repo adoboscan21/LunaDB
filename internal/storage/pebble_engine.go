@@ -163,6 +163,23 @@ func ComputeParallelScanWorkers(profile string, effCPUs int) int {
 	}
 }
 
+// ComputeAnalyticalConcurrency bounds the maximum number of concurrent heavy analytical queries
+// (GROUP BY / collection-wide aggregations) by LUNADB_MEMORY_PROFILE so OLTP traffic retains CPU headroom:
+//   - "low" / "serverless" (Free):     1
+//   - "balanced" / "pro"   (Pro):      2
+//   - "high" / "business" / "default": 4
+func ComputeAnalyticalConcurrency(memoryProfile string, effCPUs int) int {
+	_ = effCPUs
+	switch NormalizeMemoryProfile(memoryProfile) {
+	case "low":
+		return 1
+	case "balanced":
+		return 2
+	default:
+		return 4
+	}
+}
+
 // ZstdEncoderOptions returns strictly memory-bounded zstd encoder options.
 // PITR WAL archiving and "low"/"serverless" containers always use concurrency=1, lower-mem mode, and 1 MiB window
 // so compression cannot spike heap into cgroup OOMKill.

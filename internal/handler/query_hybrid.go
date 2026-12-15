@@ -527,7 +527,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 	}
 
 	if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
-		rows, err := h.performRawAggregations(finalRawResults, query)
+		rows, err := h.performRawAggregations(budget, finalRawResults, query)
 		if err != nil {
 			return nil, "", err
 		}

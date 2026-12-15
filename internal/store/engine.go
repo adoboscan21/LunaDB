@@ -341,6 +341,10 @@ type Engine struct {
 
 	// Bounded MVCC-consistent hot-page cache for NSVector (0x07) HNSW graph traversal
 	vecCache *vecPageCache
+
+	// Bounded analytical scan semaphore isolating OLTP queries from heavy GROUP BY / aggregation storms
+	analyticalScanSem chan struct{}
+	analyticalActive  atomic.Int32
 }
 
 var (
@@ -398,16 +402,18 @@ func InitEngine(opts EngineOptions) error {
 		return err
 	}
 
+	analyticalLimit := storage.ComputeAnalyticalConcurrency(opts.MemoryProfile, runtime.GOMAXPROCS(0))
 	e := &Engine{
-		opts:          opts,
-		storage:       engStorage,
-		inFlight:      make(map[uint64]struct{}, 64),
-		replDone:      make(map[uint64]bool, 64),
-		onReplHook:    opts.OnReplCommit,
-		objStore:      opts.ObjectStore,
-		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
-		watchNotifyCh: make(chan struct{}),
-		vecCache:      newVecPageCache(opts.CacheSizeBytes),
+		opts:              opts,
+		storage:           engStorage,
+		inFlight:          make(map[uint64]struct{}, 64),
+		replDone:          make(map[uint64]bool, 64),
+		onReplHook:        opts.OnReplCommit,
+		objStore:          opts.ObjectStore,
+		backupEncKey:      append([]byte(nil), opts.BackupEncryptionKey...),
+		watchNotifyCh:     make(chan struct{}),
+		vecCache:          newVecPageCache(opts.CacheSizeBytes),
+		analyticalScanSem: make(chan struct{}, analyticalLimit),
 	}
 	e.role.Store(opts.Role)
 	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
@@ -943,6 +949,49 @@ func (e *Engine) MemoryProfile() string {
 		return "default"
 	}
 	return storage.NormalizeMemoryProfile(e.opts.MemoryProfile)
+}
+
+// AnalyticalScanConcurrency returns the maximum number of concurrent heavy analytical queries allowed.
+func (e *Engine) AnalyticalScanConcurrency() int {
+	if e == nil || e.analyticalScanSem == nil {
+		return 0
+	}
+	return cap(e.analyticalScanSem)
+}
+
+// AnalyticalScanInFlight returns the number of analytical scans currently holding a semaphore slot.
+func (e *Engine) AnalyticalScanInFlight() int {
+	if e == nil {
+		return 0
+	}
+	return int(e.analyticalActive.Load())
+}
+
+// AcquireAnalyticalScan acquires a slot in the engine's AnalyticalScanSem, honoring ctx cancellation
+// without blocking or leaking tokens. OLTP reads/writes and BM25/HNSW bypass this semaphore.
+func (e *Engine) AcquireAnalyticalScan(ctx context.Context) (func(), error) {
+	if e == nil || e.analyticalScanSem == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case e.analyticalScanSem <- struct{}{}:
+		e.analyticalActive.Add(1)
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				e.analyticalActive.Add(-1)
+				<-e.analyticalScanSem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // SetQuota atomically hot-reloads runtime resource quotas (including live GOMEMLIMIT/GOMAXPROCS adjustments when supplied).
