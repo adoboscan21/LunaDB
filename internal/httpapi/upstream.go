@@ -30,7 +30,43 @@ var (
 	ErrUpstreamAuthFailed = errors.New("httpapi: upstream authentication failed")
 	// ErrPoolAcquireTimeout indicates all upstream pool slots were busy until AcquireTimeout.
 	ErrPoolAcquireTimeout = errors.New("httpapi: timed out waiting for upstream connection")
+	// ErrEdgePoolBusy indicates all established upstream sockets are busy during dial backoff / bounded wait
+	// and maps to HTTP 429 Too Many Requests with Retry-After: 1.
+	ErrEdgePoolBusy = errors.New("httpapi: upstream edge pool busy, retry shortly")
 )
+
+const (
+	defaultDialBackoff    = 1500 * time.Millisecond
+	defaultBoundedWaitMax = 500 * time.Millisecond
+)
+
+// ComputeEdgePoolMax computes the per-tenant lunadb-api UpstreamPool cap from a plan's max_conns quota:
+//   - maxConns <= 0   (fallback/standalone): 16
+//   - maxConns <= 30  (Free, 25 conns):       8  (reserves 17 slots for L4, CDC, and agent)
+//   - maxConns <= 250 (Pro, 200 conns):      32
+//   - maxConns > 250  (Business, 1000 conns): 64
+func ComputeEdgePoolMax(maxConns int) int {
+	switch {
+	case maxConns <= 0:
+		return 16
+	case maxConns <= 30:
+		return 8
+	case maxConns <= 250:
+		return 32
+	default:
+		return 64
+	}
+}
+
+// ComputeEdgePoolIdleTimeout returns the idle connection expiration for a tenant pool:
+// 20s for small/Free pools (edgePoolMax <= 10) to release slots quickly for L4 & Scale-to-Zero,
+// and 60s for Pro/Business pools.
+func ComputeEdgePoolIdleTimeout(edgePoolMax int) time.Duration {
+	if edgePoolMax > 0 && edgePoolMax <= 10 {
+		return 20 * time.Second
+	}
+	return 60 * time.Second
+}
 
 // UpstreamConfig configures the persistent TLS 1.2+ TCP connection pool to lunadb-server.
 type UpstreamConfig struct {
@@ -49,6 +85,8 @@ type UpstreamConfig struct {
 	RequestTimeout     time.Duration
 	AcquireTimeout     time.Duration
 	IdleTimeout        time.Duration
+	DialBackoff        time.Duration
+	BoundedWaitMax     time.Duration
 }
 
 func (c *UpstreamConfig) normalize() error {
@@ -64,7 +102,7 @@ func (c *UpstreamConfig) normalize() error {
 		c.Addr = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 	if c.PoolSize <= 0 {
-		c.PoolSize = 32
+		c.PoolSize = ComputeEdgePoolMax(0)
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 10 * time.Second
@@ -76,7 +114,13 @@ func (c *UpstreamConfig) normalize() error {
 		c.AcquireTimeout = 10 * time.Second
 	}
 	if c.IdleTimeout <= 0 {
-		c.IdleTimeout = 4 * time.Minute
+		c.IdleTimeout = ComputeEdgePoolIdleTimeout(c.PoolSize)
+	}
+	if c.DialBackoff <= 0 {
+		c.DialBackoff = defaultDialBackoff
+	}
+	if c.BoundedWaitMax <= 0 {
+		c.BoundedWaitMax = defaultBoundedWaitMax
 	}
 	return nil
 }
@@ -162,20 +206,28 @@ func (uc *upstreamConn) close() {
 }
 
 // UpstreamPool manages persistent, authenticated TLS 1.2+ TCP connections to lunadb-server
-// keyed by hashed caller credentials with LRU eviction and strict context cancellation.
+// keyed by hashed caller credentials with dynamic per-plan sizing, bounded dial-backoff wait,
+// active idle connection reaping, LRU eviction, and strict context cancellation.
 type UpstreamPool struct {
 	cfg           UpstreamConfig
 	tlsConfig     *tls.Config
 	meshTLSConfig *tls.Config
 	baseCtx       context.Context
 	baseCancel    context.CancelFunc
+	reapResetCh   chan struct{}
+	wg            sync.WaitGroup
 
-	mu                sync.Mutex
-	closed            bool
-	totalConns        int
-	activeWatchConns  int
-	idle              []*upstreamConn
-	waiters           []chan struct{}
+	mu               sync.Mutex
+	closed           bool
+	maxPoolSize      int
+	idleTimeout      time.Duration
+	establishedConns int
+	dialingConns     int
+	activeWatchConns int
+	dialBackoffUntil time.Time
+	lastDialErr      error
+	idle             []*upstreamConn
+	waiters          []chan struct{}
 }
 
 // NewUpstreamPool constructs a validated TLS 1.2+ connection pool to lunadb-server.
@@ -198,14 +250,20 @@ func NewUpstreamPool(cfg UpstreamConfig) (*UpstreamPool, error) {
 		}
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	return &UpstreamPool{
+	p := &UpstreamPool{
 		cfg:           cfg,
 		tlsConfig:     tlsCfg,
 		meshTLSConfig: meshTLSCfg,
 		baseCtx:       baseCtx,
 		baseCancel:    baseCancel,
+		reapResetCh:   make(chan struct{}, 1),
+		maxPoolSize:   cfg.PoolSize,
+		idleTimeout:   cfg.IdleTimeout,
 		idle:          make([]*upstreamConn, 0, cfg.PoolSize),
-	}, nil
+	}
+	p.wg.Add(1)
+	go p.reapIdleLoop()
+	return p, nil
 }
 
 func buildUpstreamTLSConfig(cfg UpstreamConfig) (*tls.Config, error) {
@@ -258,22 +316,184 @@ func buildUpstreamTLSConfig(cfg UpstreamConfig) (*tls.Config, error) {
 func (p *UpstreamPool) PoolStats() (int, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.totalConns, len(p.idle)
+	return p.establishedConns + p.dialingConns, len(p.idle)
 }
 
-// Close terminates all idle connections, interrupts in-flight dials, and wakes any waiters.
+// ActiveStats returns (establishedConns, dialingConns, idleCount) for diagnostics and tests.
+func (p *UpstreamPool) ActiveStats() (established, dialing, idle int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.establishedConns, p.dialingConns, len(p.idle)
+}
+
+// MaxPoolSize returns the currently active dynamic connection ceiling.
+func (p *UpstreamPool) MaxPoolSize() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.maxPoolSize
+}
+
+// IdleTimeout returns the currently active idle connection timeout.
+func (p *UpstreamPool) IdleTimeout() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idleTimeout
+}
+
+// Resize dynamically updates the pool's maximum connection cap and idle timeout without dropping in-flight requests.
+// If maxSize decreases, excess idle sockets are closed immediately and in-flight excess sockets are closed on release.
+func (p *UpstreamPool) Resize(maxSize int, idleTimeout time.Duration) {
+	if p == nil {
+		return
+	}
+	if maxSize <= 0 {
+		maxSize = ComputeEdgePoolMax(0)
+	}
+	if idleTimeout <= 0 {
+		idleTimeout = ComputeEdgePoolIdleTimeout(maxSize)
+	}
+
+	var toClose []*upstreamConn
+	resetReaper := false
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	oldMax := p.maxPoolSize
+	p.maxPoolSize = maxSize
+	if p.idleTimeout != idleTimeout {
+		p.idleTimeout = idleTimeout
+		resetReaper = true
+	}
+
+	// Trim excess idle connections immediately (oldest first).
+	for p.establishedConns > p.maxPoolSize && len(p.idle) > 0 {
+		evicted := p.idle[0]
+		copy(p.idle, p.idle[1:])
+		p.idle[len(p.idle)-1] = nil
+		p.idle = p.idle[:len(p.idle)-1]
+		p.establishedConns--
+		toClose = append(toClose, evicted)
+	}
+	if p.establishedConns == 0 && p.dialingConns == 0 {
+		p.dialBackoffUntil = time.Time{}
+	}
+	if maxSize > oldMax {
+		for i := 0; i < maxSize-oldMax; i++ {
+			p.notifyOneWaiterLocked()
+		}
+	}
+	p.mu.Unlock()
+
+	for _, uc := range toClose {
+		uc.close()
+	}
+	if resetReaper {
+		select {
+		case p.reapResetCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func computeReapInterval(idleTimeout time.Duration) time.Duration {
+	interval := idleTimeout / 2
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	return interval
+}
+
+func (p *UpstreamPool) reapIdleLoop() {
+	defer p.wg.Done()
+	p.mu.Lock()
+	interval := computeReapInterval(p.idleTimeout)
+	p.mu.Unlock()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-p.baseCtx.Done():
+			return
+		case <-p.reapResetCh:
+			p.mu.Lock()
+			newInterval := computeReapInterval(p.idleTimeout)
+			p.mu.Unlock()
+			if newInterval != interval {
+				interval = newInterval
+				ticker.Reset(interval)
+			}
+			p.ReapIdle(time.Now())
+		case now := <-ticker.C:
+			p.ReapIdle(now)
+		}
+	}
+}
+
+// ReapIdle closes all idle connections that have been unused for at least IdleTimeout,
+// allowing inactive tenant pools to shrink cleanly back to 0 active sockets.
+func (p *UpstreamPool) ReapIdle(now time.Time) int {
+	if p == nil {
+		return 0
+	}
+	var staleToClose []*upstreamConn
+
+	p.mu.Lock()
+	if p.closed || len(p.idle) == 0 {
+		p.mu.Unlock()
+		return 0
+	}
+	writeIdx := 0
+	for _, uc := range p.idle {
+		if now.Sub(uc.lastUsed) >= p.idleTimeout {
+			staleToClose = append(staleToClose, uc)
+			p.establishedConns--
+			continue
+		}
+		p.idle[writeIdx] = uc
+		writeIdx++
+	}
+	for i := writeIdx; i < len(p.idle); i++ {
+		p.idle[i] = nil
+	}
+	p.idle = p.idle[:writeIdx]
+	if p.establishedConns == 0 && p.dialingConns == 0 {
+		p.dialBackoffUntil = time.Time{}
+	}
+	if len(staleToClose) > 0 {
+		for range staleToClose {
+			p.notifyOneWaiterLocked()
+		}
+	}
+	p.mu.Unlock()
+
+	for _, uc := range staleToClose {
+		uc.close()
+	}
+	return len(staleToClose)
+}
+
+// Close terminates all idle connections, interrupts in-flight dials, stops the idle reaper, and wakes any waiters.
 func (p *UpstreamPool) Close() error {
 	p.baseCancel()
 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		p.wg.Wait()
 		return nil
 	}
 	p.closed = true
 	toClose := p.idle
 	p.idle = nil
-	p.totalConns -= len(toClose)
+	p.establishedConns -= len(toClose)
 	waiters := p.waiters
 	p.waiters = nil
 	p.mu.Unlock()
@@ -284,6 +504,7 @@ func (p *UpstreamPool) Close() error {
 	for _, w := range waiters {
 		close(w)
 	}
+	p.wg.Wait()
 	return nil
 }
 
@@ -296,6 +517,17 @@ func (p *UpstreamPool) notifyOneWaiterLocked() {
 	p.waiters[len(p.waiters)-1] = nil
 	p.waiters = p.waiters[:len(p.waiters)-1]
 	close(w)
+}
+
+func (p *UpstreamPool) broadcastWaitersLocked() {
+	if len(p.waiters) == 0 {
+		return
+	}
+	waiters := p.waiters
+	p.waiters = nil
+	for _, w := range waiters {
+		close(w)
+	}
 }
 
 func (p *UpstreamPool) dialRawAndHello(ctx context.Context) (net.Conn, *protocol.ServerHello, error) {
@@ -413,11 +645,32 @@ func (p *UpstreamPool) dialAndAuth(ctx context.Context, cred AuthCreds) (*upstre
 	}, nil
 }
 
+func isTransientDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var protoErr *UpstreamProtocolError
+	if errors.As(err, &protoErr) {
+		return false
+	}
+	if errors.Is(err, ErrUpstreamAuthFailed) ||
+		errors.Is(err, ErrPoolClosed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, ErrUpstreamUnavailable)
+}
+
 func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamConn, error) {
 	acqDeadline := time.Now().Add(p.cfg.AcquireTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(acqDeadline) {
 		acqDeadline = dl
 	}
+
+	var boundedDeadline time.Time
+	var hadDialFailure bool
+	var lastLocalDialErr error
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -435,9 +688,9 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 		var staleToClose []*upstreamConn
 		writeIdx := 0
 		for _, uc := range p.idle {
-			if now.Sub(uc.lastUsed) >= p.cfg.IdleTimeout {
+			if now.Sub(uc.lastUsed) >= p.idleTimeout {
 				staleToClose = append(staleToClose, uc)
-				p.totalConns--
+				p.establishedConns--
 				continue
 			}
 			p.idle[writeIdx] = uc
@@ -447,6 +700,9 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			p.idle[i] = nil
 		}
 		p.idle = p.idle[:writeIdx]
+		if p.establishedConns == 0 && p.dialingConns == 0 {
+			p.dialBackoffUntil = time.Time{}
+		}
 
 		var matched *upstreamConn
 		for i := len(p.idle) - 1; i >= 0; i-- {
@@ -467,9 +723,28 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			return matched, nil
 		}
 
-		// 2. Room for a new connection -> reserve a slot and dial outside lock.
-		if p.totalConns < p.cfg.PoolSize {
-			p.totalConns++
+		// If our previous dial failed and ALL active/dialing sockets have now vanished, fail fast with 503.
+		if hadDialFailure && p.establishedConns == 0 && p.dialingConns == 0 {
+			errOut := lastLocalDialErr
+			if errOut == nil {
+				errOut = p.lastDialErr
+			}
+			if errOut == nil {
+				errOut = ErrUpstreamUnavailable
+			}
+			p.mu.Unlock()
+			for _, sc := range staleToClose {
+				sc.close()
+			}
+			return nil, errOut
+		}
+
+		totalSlots := p.establishedConns + p.dialingConns
+		backoffActive := now.Before(p.dialBackoffUntil) && (p.establishedConns > 0 || p.dialingConns > 0)
+
+		// 2. Room for a new connection (and not in dial backoff) -> reserve a dialing slot and dial outside lock.
+		if !backoffActive && !hadDialFailure && totalSlots < p.maxPoolSize {
+			p.dialingConns++
 			p.mu.Unlock()
 			for _, sc := range staleToClose {
 				sc.close()
@@ -477,20 +752,55 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			uc, err := p.dialAndAuth(ctx, cred)
 			if err != nil {
 				p.mu.Lock()
-				p.totalConns--
-				p.notifyOneWaiterLocked()
+				p.dialingConns--
+				if !isTransientDialError(err) {
+					if p.establishedConns == 0 && p.dialingConns == 0 {
+						p.dialBackoffUntil = time.Time{}
+					}
+					p.notifyOneWaiterLocked()
+					p.mu.Unlock()
+					return nil, err
+				}
+				p.lastDialErr = err
+				if p.establishedConns > 0 || p.dialingConns > 0 {
+					// Upstream hit max_conns (or transient dial rejection) while usable sockets exist:
+					// activate dial backoff and wait bounded for an open socket instead of returning 503.
+					p.dialBackoffUntil = time.Now().Add(p.cfg.DialBackoff)
+					p.mu.Unlock()
+					hadDialFailure = true
+					lastLocalDialErr = err
+					if boundedDeadline.IsZero() {
+						bd := time.Now().Add(p.cfg.BoundedWaitMax)
+						if acqDeadline.Before(bd) {
+							bd = acqDeadline
+						}
+						boundedDeadline = bd
+					}
+					continue
+				}
+				// Zero active and zero dialing sockets remain -> upstream is genuinely unreachable (503).
+				p.dialBackoffUntil = time.Time{}
+				p.broadcastWaitersLocked()
 				p.mu.Unlock()
 				return nil, err
 			}
+			p.mu.Lock()
+			p.dialingConns--
+			p.establishedConns++
+			p.dialBackoffUntil = time.Time{}
+			p.lastDialErr = nil
+			p.mu.Unlock()
 			return uc, nil
 		}
 
-		// 3. Pool full, but another identity has an idle socket -> LRU evict oldest idle socket and dial.
-		if len(p.idle) > 0 {
+		// 3. Pool full (not in backoff), but another identity has an idle socket -> LRU evict oldest idle socket and dial.
+		if !backoffActive && !hadDialFailure && len(p.idle) > 0 {
 			evicted := p.idle[0]
 			copy(p.idle, p.idle[1:])
 			p.idle[len(p.idle)-1] = nil
 			p.idle = p.idle[:len(p.idle)-1]
+			p.establishedConns--
+			p.dialingConns++
 			p.mu.Unlock()
 
 			evicted.close()
@@ -500,15 +810,58 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			uc, err := p.dialAndAuth(ctx, cred)
 			if err != nil {
 				p.mu.Lock()
-				p.totalConns--
-				p.notifyOneWaiterLocked()
+				p.dialingConns--
+				if !isTransientDialError(err) {
+					if p.establishedConns == 0 && p.dialingConns == 0 {
+						p.dialBackoffUntil = time.Time{}
+					}
+					p.notifyOneWaiterLocked()
+					p.mu.Unlock()
+					return nil, err
+				}
+				p.lastDialErr = err
+				if p.establishedConns > 0 || p.dialingConns > 0 {
+					p.dialBackoffUntil = time.Now().Add(p.cfg.DialBackoff)
+					p.mu.Unlock()
+					hadDialFailure = true
+					lastLocalDialErr = err
+					if boundedDeadline.IsZero() {
+						bd := time.Now().Add(p.cfg.BoundedWaitMax)
+						if acqDeadline.Before(bd) {
+							bd = acqDeadline
+						}
+						boundedDeadline = bd
+					}
+					continue
+				}
+				p.dialBackoffUntil = time.Time{}
+				p.broadcastWaitersLocked()
 				p.mu.Unlock()
 				return nil, err
 			}
+			p.mu.Lock()
+			p.dialingConns--
+			p.establishedConns++
+			p.dialBackoffUntil = time.Time{}
+			p.lastDialErr = nil
+			p.mu.Unlock()
 			return uc, nil
 		}
 
-		// 4. All PoolSize slots are actively busy -> wait until release or timeout.
+		// 4. All usable slots are busy (either at maxPoolSize or during dial backoff) -> wait until release or deadline.
+		useBoundedWait := backoffActive || hadDialFailure
+		waitDeadline := acqDeadline
+		if useBoundedWait {
+			if boundedDeadline.IsZero() {
+				bd := now.Add(p.cfg.BoundedWaitMax)
+				if acqDeadline.Before(bd) {
+					bd = acqDeadline
+				}
+				boundedDeadline = bd
+			}
+			waitDeadline = boundedDeadline
+		}
+
 		waitCh := make(chan struct{})
 		p.waiters = append(p.waiters, waitCh)
 		p.mu.Unlock()
@@ -517,13 +870,37 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			sc.close()
 		}
 
-		remaining := time.Until(acqDeadline)
+		resolveWaitTimeout := func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !useBoundedWait {
+				return ErrPoolAcquireTimeout
+			}
+			p.mu.Lock()
+			est := p.establishedConns
+			dialing := p.dialingConns
+			prevErr := p.lastDialErr
+			p.mu.Unlock()
+			if est > 0 {
+				return ErrEdgePoolBusy
+			}
+			if dialing == 0 {
+				if lastLocalDialErr != nil {
+					return lastLocalDialErr
+				}
+				if prevErr != nil {
+					return prevErr
+				}
+				return ErrUpstreamUnavailable
+			}
+			return ErrEdgePoolBusy
+		}
+
+		remaining := time.Until(waitDeadline)
 		if remaining <= 0 {
 			p.removeWaiter(waitCh)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, ErrPoolAcquireTimeout
+			return nil, resolveWaitTimeout()
 		}
 
 		timer := time.NewTimer(remaining)
@@ -540,7 +917,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			return nil, ErrPoolClosed
 		case <-timer.C:
 			p.removeWaiter(waitCh)
-			return nil, ErrPoolAcquireTimeout
+			return nil, resolveWaitTimeout()
 		}
 	}
 }
@@ -563,9 +940,14 @@ func (p *UpstreamPool) release(uc *upstreamConn, healthy bool) {
 		return
 	}
 	p.mu.Lock()
-	if p.closed || !healthy || uc.closed {
-		p.totalConns--
-		p.notifyOneWaiterLocked()
+	if p.closed || !healthy || uc.closed || p.establishedConns > p.maxPoolSize {
+		p.establishedConns--
+		if p.establishedConns == 0 && p.dialingConns == 0 {
+			p.dialBackoffUntil = time.Time{}
+			p.broadcastWaitersLocked()
+		} else if p.establishedConns+p.dialingConns < p.maxPoolSize {
+			p.notifyOneWaiterLocked()
+		}
 		p.mu.Unlock()
 		uc.close()
 		return

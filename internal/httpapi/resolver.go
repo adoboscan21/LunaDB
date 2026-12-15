@@ -98,6 +98,8 @@ type ResolvedEndpoint struct {
 	ServerName   string                  `json:"server_name"`
 	CAPEM        string                  `json:"ca_pem"`
 	PoolSize     int                     `json:"pool_size"`
+	MaxConns     int                     `json:"max_conns,omitempty"`
+	EdgePoolMax  int                     `json:"edge_pool_max,omitempty"`
 	Status       string                  `json:"status"` // "ready" | "waking" | "suspended"
 	RetryAfterMs int64                   `json:"retry_after_ms"`
 	MeshMTLS     bool                    `json:"mesh_mtls,omitempty"`
@@ -651,9 +653,36 @@ func (r *MultiTenantResolver) refreshDynamicMeshIdentity(ctx context.Context) er
 	return nil
 }
 
+func resolvedEdgePoolSize(res ResolvedEndpoint, fallback int) int {
+	if res.EdgePoolMax > 0 {
+		return res.EdgePoolMax
+	}
+	if res.MaxConns > 0 {
+		return ComputeEdgePoolMax(res.MaxConns)
+	}
+	if res.PoolSize > 0 {
+		return res.PoolSize
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return ComputeEdgePoolMax(0)
+}
+
+func resolvedEdgePoolIdleTimeout(res ResolvedEndpoint, poolSize int, baseIdleTimeout time.Duration) time.Duration {
+	if baseIdleTimeout > 0 && res.EdgePoolMax <= 0 && res.MaxConns <= 0 {
+		return baseIdleTimeout
+	}
+	return ComputeEdgePoolIdleTimeout(poolSize)
+}
+
 func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPool, error) {
 	caDigest := sha256.Sum256([]byte(res.CAPEM))
-	cfgKey := fmt.Sprintf("%s:%d|%s|%d|%t|%s|%x", res.Host, res.Port, res.ServerName, res.PoolSize, res.MeshMTLS, res.MeshSNI, caDigest[:])
+	// Exclude dynamic pool sizing (PoolSize / MaxConns / EdgePoolMax) from cfgKey so plan upgrades/downgrades
+	// resize the existing UpstreamPool in-place without dropping in-flight connections.
+	cfgKey := fmt.Sprintf("%s:%d|%s|%t|%s|%x", res.Host, res.Port, res.ServerName, res.MeshMTLS, res.MeshSNI, caDigest[:])
+	targetPoolSize := resolvedEdgePoolSize(res, r.baseUpstream.PoolSize)
+	targetIdleTimeout := resolvedEdgePoolIdleTimeout(res, targetPoolSize, r.baseUpstream.IdleTimeout)
 	nowNS := time.Now().UnixNano()
 
 	r.poolMu.Lock()
@@ -664,6 +693,7 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 			r.poolLRU.MoveToFront(el)
 			pool := ent.pool
 			r.poolMu.Unlock()
+			pool.Resize(targetPoolSize, targetIdleTimeout)
 			return pool, nil
 		}
 		// Upstream target changed (e.g., failover to new IP) -> replace pool cleanly!
@@ -687,9 +717,8 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 		upCfg.CACertPEM = []byte(res.CAPEM)
 		upCfg.CACertPath = ""
 	}
-	if res.PoolSize > 0 {
-		upCfg.PoolSize = res.PoolSize
-	}
+	upCfg.PoolSize = targetPoolSize
+	upCfg.IdleTimeout = targetIdleTimeout
 	if res.MeshMTLS {
 		meshSNI := strings.TrimSpace(res.MeshSNI)
 		if meshSNI == "" {
@@ -718,6 +747,7 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 			existingPool := ent.pool
 			r.poolMu.Unlock()
 			_ = newPool.Close()
+			existingPool.Resize(targetPoolSize, targetIdleTimeout)
 			return existingPool, nil
 		}
 		evictedPool = ent.pool
@@ -828,15 +858,17 @@ func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplic
 		repSNI = res.ServerName
 	}
 	repPool, repErr := r.getOrCreatePool(ResolvedEndpoint{
-		EndpointID: chosen.EndpointID,
-		Host:       chosen.Host,
-		Port:       repPort,
-		ServerName: repSNI,
-		CAPEM:      repCA,
-		PoolSize:   res.PoolSize,
-		Status:     "ready",
-		MeshMTLS:   chosen.MeshMTLS,
-		MeshSNI:    chosen.MeshSNI,
+		EndpointID:  chosen.EndpointID,
+		Host:        chosen.Host,
+		Port:        repPort,
+		ServerName:  repSNI,
+		CAPEM:       repCA,
+		PoolSize:    res.PoolSize,
+		MaxConns:    res.MaxConns,
+		EdgePoolMax: res.EdgePoolMax,
+		Status:      "ready",
+		MeshMTLS:    chosen.MeshMTLS,
+		MeshSNI:     chosen.MeshSNI,
 	})
 	if repErr != nil {
 		return nil, "", primaryPool, res.EndpointID, nil
@@ -1054,10 +1086,34 @@ func (r *MultiTenantResolver) handleInvalidateHTTP(w http.ResponseWriter, req *h
 
 // RenderMetrics formats Prometheus text exposition metrics for active tenant pools and per-endpoint egress/ingress.
 func (r *MultiTenantResolver) RenderMetrics() string {
+	type poolSnap struct {
+		epID string
+		pool *UpstreamPool
+	}
+	r.poolMu.Lock()
+	snaps := make([]poolSnap, 0, len(r.poolItems))
+	for epID, el := range r.poolItems {
+		snaps = append(snaps, poolSnap{epID: epID, pool: el.Value.(*tenantPoolEntry).pool})
+	}
+	r.poolMu.Unlock()
+	sort.Slice(snaps, func(i, j int) bool { return snaps[i].epID < snaps[j].epID })
+
 	var sb strings.Builder
 	sb.WriteString("# HELP lunadb_api_active_tenant_pools Current active upstream pools in TenantPoolRegistry.\n")
 	sb.WriteString("# TYPE lunadb_api_active_tenant_pools gauge\n")
-	fmt.Fprintf(&sb, "lunadb_api_active_tenant_pools %d\n", r.ActivePoolCount())
+	fmt.Fprintf(&sb, "lunadb_api_active_tenant_pools %d\n", len(snaps))
+
+	if len(snaps) > 0 {
+		sb.WriteString("# HELP lunadb_api_upstream_pool_conns Current upstream pool socket counts and dynamic cap per endpoint.\n")
+		sb.WriteString("# TYPE lunadb_api_upstream_pool_conns gauge\n")
+		for _, s := range snaps {
+			est, dialing, idle := s.pool.ActiveStats()
+			fmt.Fprintf(&sb, "lunadb_api_upstream_pool_conns{endpoint_id=%q,state=\"established\"} %d\n", s.epID, est)
+			fmt.Fprintf(&sb, "lunadb_api_upstream_pool_conns{endpoint_id=%q,state=\"dialing\"} %d\n", s.epID, dialing)
+			fmt.Fprintf(&sb, "lunadb_api_upstream_pool_conns{endpoint_id=%q,state=\"idle\"} %d\n", s.epID, idle)
+			fmt.Fprintf(&sb, "lunadb_api_upstream_pool_conns{endpoint_id=%q,state=\"max\"} %d\n", s.epID, s.pool.MaxPoolSize())
+		}
+	}
 
 	r.metricsMu.RLock()
 	eps := make([]string, 0, len(r.metrics))

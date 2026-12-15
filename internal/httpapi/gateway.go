@@ -681,6 +681,9 @@ func writeTransportErrHTTP(w http.ResponseWriter, err error) {
 		writeErrorJSON(w, http.StatusServiceUnavailable, protocol.ErrCodeTenantSuspended, err.Error(), false)
 	case errors.Is(err, ErrUpstreamAuthFailed):
 		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+	case errors.Is(err, ErrEdgePoolBusy):
+		w.Header().Set("Retry-After", "1")
+		writeErrorJSON(w, http.StatusTooManyRequests, "ERR_EDGE_POOL_BUSY", err.Error(), true)
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, ErrPoolAcquireTimeout):
 		writeErrorJSON(w, http.StatusGatewayTimeout, protocol.ErrCodeTimeout, err.Error(), true)
 	case errors.Is(err, ErrUpstreamUnavailable) || errors.Is(err, ErrPoolClosed):
