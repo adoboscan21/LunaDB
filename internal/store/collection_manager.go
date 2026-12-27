@@ -250,6 +250,17 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	return nil
 }
 
+// GetCollectionIfExists returns an existing collection handle under a single RLock without auto-creating it.
+func (cm *CollectionManager) GetCollectionIfExists(name string) (DataStore, bool) {
+	cm.mu.RLock()
+	col, found := cm.collections[name]
+	cm.mu.RUnlock()
+	if !found || col == nil {
+		return nil, false
+	}
+	return col, true
+}
+
 // GetCollection returns an existing DataStore or creates it atomically if missing (writable primary only).
 func (cm *CollectionManager) GetCollection(name string) DataStore {
 	cm.mu.RLock()

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
@@ -511,22 +513,46 @@ func (g *Gateway) recordClientAuthOutcome(r *http.Request, authFailed bool) {
 	}
 }
 
+const maxRootTokenCacheEntries = 4096
+
+var (
+	rootTokenCacheMu sync.RWMutex
+	rootTokenCache   = make(map[[32]byte]bool, 256)
+)
+
 func isRootBearerToken(tok string) bool {
+	sum := sha256.Sum256([]byte(tok))
+	rootTokenCacheMu.RLock()
+	cached, ok := rootTokenCache[sum]
+	rootTokenCacheMu.RUnlock()
+	if ok {
+		return cached
+	}
+
+	isRoot := false
 	parts := strings.Split(tok, ".")
-	if len(parts) != 3 || parts[0] != "v2" {
-		return false
+	if len(parts) == 3 && parts[0] == "v2" {
+		if payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			var payload struct {
+				Username string `bson:"u"`
+			}
+			if err := bson.Unmarshal(payloadBytes, &payload); err == nil {
+				isRoot = strings.TrimSpace(payload.Username) == "root"
+			}
+		}
 	}
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return false
+
+	rootTokenCacheMu.Lock()
+	if len(rootTokenCache) >= maxRootTokenCacheEntries {
+		clear(rootTokenCache)
 	}
-	var payload struct {
-		Username string `bson:"u"`
-	}
-	if err := bson.Unmarshal(payloadBytes, &payload); err != nil {
-		return false
-	}
-	return strings.TrimSpace(payload.Username) == "root"
+	rootTokenCache[sum] = isRoot
+	rootTokenCacheMu.Unlock()
+	return isRoot
+}
+
+func acceptsBSON(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/bson")
 }
 
 func (g *Gateway) originAllowed(origin string) bool {
@@ -1078,7 +1104,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preferRep, minLSN := extractCausalReadOptions(r, req.Query, req.ReadPreference, req.MinLSN)
-	isReadOp := req.Op == "get" || req.Op == "query"
+	isReadOp := req.Op == "get" || req.Op == "mget" || req.Op == "query"
 	var repPool *UpstreamPool
 	var pool *UpstreamPool
 	var primEpID string
@@ -1202,6 +1228,15 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 						writeUpstreamStatusHTTP(w, repResp)
 						return
 					}
+					if acceptsBSON(r) && len(repResp.Data) > 0 {
+						w.Header().Set("X-LunaDB-Read-Source", "replica")
+						writeResponseEncoded(w, r, http.StatusOK, bson.D{
+							{Key: "ok", Value: true},
+							{Key: "found", Value: true},
+							{Key: "value", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: repResp.Data}},
+						})
+						return
+					}
 					var doc bson.M
 					if len(repResp.Data) > 0 {
 						_ = bson.Unmarshal(repResp.Data, &doc)
@@ -1233,11 +1268,22 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
+		if acceptsBSON(r) && len(resp.Data) > 0 {
+			writeResponseEncoded(w, r, http.StatusOK, bson.D{
+				{Key: "ok", Value: true},
+				{Key: "found", Value: true},
+				{Key: "value", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: resp.Data}},
+			})
+			return
+		}
 		var doc bson.M
 		if len(resp.Data) > 0 {
 			_ = bson.Unmarshal(resp.Data, &doc)
 		}
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": doc})
+
+	case "mget":
+		g.executeMGetOverUpstream(w, r, repPool, pool, primEpID, creds, req.Collection, req.Keys, preferRep, minLSN)
 
 	case "set":
 		if req.Doc == nil {
@@ -1679,8 +1725,176 @@ func (g *Gateway) executeMutateOverUpstream(
 	writeResponseEncoded(w, r, http.StatusOK, out)
 }
 
-// handleCollectionsREST handles PATCH /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true).
+// executeMGetOverUpstream executes CmdCollectionItemGetMany (40) with causal secondaryPreferred fallback
+// and zero-unmarshal application/bson passthrough.
+func (g *Gateway) executeMGetOverUpstream(
+	w http.ResponseWriter,
+	r *http.Request,
+	repPool *UpstreamPool,
+	primPool *UpstreamPool,
+	primEpID string,
+	creds AuthCreds,
+	collection string,
+	keys []string,
+	preferRep bool,
+	minLSN uint64,
+) {
+	if strings.TrimSpace(collection) == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "collection is required", false)
+		return
+	}
+	if uint32(len(keys)) > protocol.MaxMGetKeys {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", fmt.Sprintf("keys count %d exceeds maximum %d", len(keys), protocol.MaxMGetKeys), false)
+		return
+	}
+
+	writeMGetResp := func(resp UpstreamResponse) {
+		if acceptsBSON(r) && len(resp.Data) >= 5 {
+			raw := bson.Raw(resp.Data)
+			resVal, _ := raw.LookupErr("results")
+			missVal, _ := raw.LookupErr("missing")
+			out := bson.D{{Key: "ok", Value: true}}
+			if resVal.Type == bsontype.Array {
+				out = append(out, bson.E{Key: "results", Value: resVal})
+			} else {
+				out = append(out, bson.E{Key: "results", Value: bson.A{}})
+			}
+			if missVal.Type == bsontype.Array {
+				out = append(out, bson.E{Key: "missing", Value: missVal})
+			} else {
+				out = append(out, bson.E{Key: "missing", Value: bson.A{}})
+			}
+			writeResponseEncoded(w, r, http.StatusOK, out)
+			return
+		}
+		var wire struct {
+			Results []struct {
+				ID  string `bson:"_id"`
+				Doc bson.M `bson:"doc"`
+			} `bson:"results"`
+			Missing []string `bson:"missing"`
+		}
+		if len(resp.Data) > 0 {
+			_ = bson.Unmarshal(resp.Data, &wire)
+		}
+		docsMap := make(map[string]any, len(wire.Results))
+		resultsList := make([]map[string]any, 0, len(wire.Results))
+		for _, item := range wire.Results {
+			docsMap[item.ID] = item.Doc
+			resultsList = append(resultsList, map[string]any{"_id": item.ID, "doc": item.Doc})
+		}
+		missing := wire.Missing
+		if missing == nil {
+			missing = []string{}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{
+			"ok":        true,
+			"documents": docsMap,
+			"results":   resultsList,
+			"missing":   missing,
+		})
+	}
+
+	if preferRep && repPool != nil {
+		// Wait for replica catch-up when minLSN > 0 only if supported; otherwise serve from replica only when minLSN == 0.
+		if minLSN == 0 {
+			repResp, repErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+				return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
+			})
+			if !shouldFallbackReplicaReadToPrimary(repResp, repErr) {
+				if repErr != nil {
+					writeTransportErrHTTP(w, repErr)
+					return
+				}
+				if repResp.Status != protocol.StatusOk {
+					writeUpstreamStatusHTTP(w, repResp)
+					return
+				}
+				w.Header().Set("X-LunaDB-Read-Source", "replica")
+				writeMGetResp(repResp)
+				return
+			}
+		}
+		if primEpID != "" {
+			setMeteredEndpointID(w, primEpID)
+		}
+	}
+
+	resp, err := g.execUpstream(r, primPool, creds, func(wr io.Writer) error {
+		return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
+	})
+	if err != nil {
+		writeTransportErrHTTP(w, err)
+		return
+	}
+	if preferRep {
+		w.Header().Set("X-LunaDB-Read-Source", "primary")
+	}
+	if resp.Status != protocol.StatusOk {
+		writeUpstreamStatusHTTP(w, resp)
+		return
+	}
+	writeMGetResp(resp)
+}
+
+func (g *Gateway) handleCollectionMGet(w http.ResponseWriter, r *http.Request, colName string) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
+		return
+	}
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
+	creds, err := parseAuthHeader(r)
+	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
+			return
+		}
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+		return
+	}
+	var body struct {
+		Keys           []string `json:"keys" bson:"keys"`
+		ReadPreference string   `json:"read_preference" bson:"read_preference"`
+		MinLSN         uint64   `json:"min_lsn" bson:"min_lsn"`
+	}
+	if err := g.decodeBody(r, &body); err != nil {
+		writeDecodeError(w, err, "invalid mget payload")
+		return
+	}
+	preferRep, minLSN := extractCausalReadOptions(r, nil, body.ReadPreference, body.MinLSN)
+	var repPool, primPool *UpstreamPool
+	var primEpID string
+	var ok bool
+	if preferRep {
+		repPool, _, primPool, primEpID, ok = g.acquireReadPools(w, r, true, minLSN)
+	} else {
+		primPool, ok = g.acquireUpstreamPool(w, r)
+	}
+	if !ok {
+		return
+	}
+	g.executeMGetOverUpstream(w, r, repPool, primPool, primEpID, creds, colName, body.Keys, preferRep, minLSN)
+}
+
+// handleCollectionsREST handles:
+//   - POST  /v1/collections/{collection}/mget
+//   - PATCH /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true)
 func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/v1/collections/")
+	parts := strings.SplitN(rel, "/", 3)
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "mget" {
+		colName, cErr := url.PathUnescape(parts[0])
+		if cErr != nil || colName == "" {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid collection name in URL path", false)
+			return
+		}
+		g.handleCollectionMGet(w, r, colName)
+		return
+	}
 	if r.Method != http.MethodPatch {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "PATCH required", false)
 		return
@@ -1701,10 +1915,8 @@ func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Expected path: /v1/collections/{collection}/documents/{key} or /v1/collections/{collection}/documents
-	rel := strings.TrimPrefix(r.URL.Path, "/v1/collections/")
-	parts := strings.SplitN(rel, "/", 3)
 	if len(parts) < 2 || parts[0] == "" || parts[1] != "documents" {
-		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "expected PATCH /v1/collections/{collection}/documents/{key}", false)
+		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "expected PATCH /v1/collections/{collection}/documents/{key} or POST /v1/collections/{collection}/mget", false)
 		return
 	}
 	colName, cErr := url.PathUnescape(parts[0])

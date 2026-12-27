@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -37,27 +38,50 @@ func defaultConnectionTimeouts() ConnectionTimeouts {
 const (
 	defaultPreAuthTimeout = 10 * time.Second
 	maxPreAuthCommands    = 8
+	connBufSize           = 16 * 1024
 )
 
-// wireReader wraps net.Conn enforcing a single per-command absolute ReadDeadline (preventing Slowloris
-// drip-feeding across multiple Read calls) and tracking framing errors so HandleConnection closes desynced sockets.
+var (
+	connBufReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, connBufSize) },
+	}
+	connBufWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, connBufSize) },
+	}
+)
+
+// bufferedConn preserves any already-buffered pipelined bytes when upgrading a connection to Watch or ReplStream.
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (bc *bufferedConn) Read(p []byte) (int, error) {
+	return bc.r.Read(p)
+}
+
+// wireReader wraps the pooled bufio.Reader while enforcing a single per-command absolute ReadDeadline on conn
+// and tracking framing errors so HandleConnection closes desynced sockets.
 type wireReader struct {
 	conn net.Conn
+	r    io.Reader
 	err  error
 }
 
-func newWireReader(conn net.Conn, readTimeout time.Duration) *wireReader {
+func (wr *wireReader) reset(conn net.Conn, r io.Reader, readTimeout time.Duration) {
+	wr.conn = conn
+	wr.r = r
+	wr.err = nil
 	if conn != nil && readTimeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	}
-	return &wireReader{conn: conn}
 }
 
 func (wr *wireReader) Read(p []byte) (int, error) {
 	if wr.err != nil {
 		return 0, wr.err
 	}
-	n, err := wr.conn.Read(p)
+	n, err := wr.r.Read(p)
 	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
 		wr.err = err
 	}
@@ -92,9 +116,13 @@ type ConnectionHandler struct {
 	TransactionManager   *store.TransactionManager
 	CurrentTransactionID string
 	Timeouts             ConnectionTimeouts
-	ProtocolVersion      int
-	Capabilities         map[string]bool
-	ReplStreamer         func(conn net.Conn, fromLSN uint64, replicaID string) error
+	ProtocolVersion       int
+	Capabilities          map[string]bool
+	ReplStreamer          func(conn net.Conn, fromLSN uint64, replicaID string) error
+	br                    *bufio.Reader
+	bw                    *bufio.Writer
+	wr                    wireReader
+	sessionCheckedThisCmd bool
 }
 
 var connectionHandlerPool = sync.Pool{
@@ -135,6 +163,10 @@ func (h *ConnectionHandler) Reset() {
 	h.TransactionManager = nil
 	h.CurrentTransactionID = ""
 	h.Timeouts = defaultConnectionTimeouts()
+	h.br = nil
+	h.bw = nil
+	h.wr = wireReader{}
+	h.sessionCheckedThisCmd = false
 }
 
 // GetConnectionHandlerFromPool retrieves a handler from the pool and initializes it.
@@ -186,6 +218,16 @@ func (h *ConnectionHandler) writeResponse(conn net.Conn, status protocol.Respons
 	if h.Timeouts.WriteTimeout > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(h.Timeouts.WriteTimeout))
 	}
+	if h.bw != nil {
+		if err := protocol.WriteResponse(h.bw, status, msg, data); err != nil {
+			slog.Error("Failed to write buffered response to client", "remote_addr", remoteAddrString(conn), "error", err)
+			return
+		}
+		if err := h.bw.Flush(); err != nil {
+			slog.Error("Failed to flush response to client", "remote_addr", remoteAddrString(conn), "error", err)
+		}
+		return
+	}
 	if err := protocol.WriteResponse(conn, status, msg, data); err != nil {
 		slog.Error("Failed to write response to client", "remote_addr", remoteAddrString(conn), "error", err)
 	}
@@ -219,6 +261,21 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 	defer obs.Global.ActiveConnections.Add(-1)
 	slog.Info("New client connected", "remote_addr", remoteAddr, "is_localhost", h.IsLocalhostConn)
 
+	br := connBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(conn)
+	bw := connBufWriterPool.Get().(*bufio.Writer)
+	bw.Reset(conn)
+	h.br = br
+	h.bw = bw
+	defer func() {
+		h.br = nil
+		h.bw = nil
+		br.Reset(nil)
+		bw.Reset(nil)
+		connBufReaderPool.Put(br)
+		connBufWriterPool.Put(bw)
+	}()
+
 	idleWait := h.Timeouts.IdleTimeout
 	if idleWait <= 0 {
 		idleWait = h.Timeouts.ReadTimeout
@@ -226,6 +283,7 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 	preAuthCmdCount := 0
 
 	for {
+		h.sessionCheckedThisCmd = false
 		wait := idleWait
 		if !h.IsAuthenticated {
 			if wait <= 0 || wait > defaultPreAuthTimeout {
@@ -236,7 +294,8 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			_ = conn.SetReadDeadline(time.Now().Add(wait))
 		}
 
-		cmdType, err := protocol.ReadCommandType(conn)
+		cmdByte, err := br.ReadByte()
+		cmdType := protocol.CommandType(cmdByte)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				slog.Info("Client disconnected", "remote_addr", remoteAddr)
@@ -284,7 +343,8 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		if !h.IsAuthenticated && (cmdReadTimeout <= 0 || cmdReadTimeout > defaultPreAuthTimeout) {
 			cmdReadTimeout = defaultPreAuthTimeout
 		}
-		wr := newWireReader(conn, cmdReadTimeout)
+		h.wr.reset(conn, br, cmdReadTimeout)
+		wr := &h.wr
 
 		if cmdType == protocol.CmdHello {
 			if eng := store.GetEngine(); eng != nil {
@@ -355,6 +415,7 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Session invalidated.", nil)
 			return
 		}
+		h.sessionCheckedThisCmd = true
 
 		// Primary fencing gate: reject both reads and writes on a self-fenced primary (ERR_FENCED_PRIMARY)
 		// and close the socket immediately so persistent L4 clients reconnect through lunadb-proxy to the new primary.
@@ -411,6 +472,8 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			h.HandleCollectionItemDeleteMany(wr, conn)
 		case protocol.CmdCollectionItemGet:
 			h.handleCollectionItemGet(wr, conn)
+		case protocol.CmdCollectionItemGetMany:
+			h.handleCollectionItemGetMany(wr, conn)
 		case protocol.CmdCollectionItemDelete:
 			h.HandleCollectionItemDelete(wr, conn)
 		case protocol.CmdCollectionItemList:
@@ -450,13 +513,21 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		case protocol.CmdCompact:
 			h.HandleCompact(wr, conn)
 		case protocol.CmdReplStream:
-			if h.handleReplStream(wr, conn) {
+			streamConn := conn
+			if br.Buffered() > 0 {
+				streamConn = &bufferedConn{Conn: conn, r: br}
+			}
+			if h.handleReplStream(wr, streamConn) {
 				return
 			}
 		case protocol.CmdCollectionItemMutate:
 			h.HandleCollectionItemMutate(wr, conn)
 		case protocol.CmdWatch:
-			if h.HandleWatch(wr, conn) {
+			watchConn := conn
+			if br.Buffered() > 0 {
+				watchConn = &bufferedConn{Conn: conn, r: br}
+			}
+			if h.HandleWatch(wr, watchConn) {
 				return
 			}
 		default:

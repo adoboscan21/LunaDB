@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -57,7 +58,7 @@ func IsValidCommandType(cmd CommandType) bool {
 	if cmd == 4 || cmd == 14 || cmd == 25 {
 		return false
 	}
-	return cmd >= CmdCollectionCreate && cmd <= CmdWatch
+	return cmd >= CmdCollectionCreate && cmd <= CmdCollectionItemGetMany
 }
 
 // ResponseStatus defines the status of a server response.
@@ -162,6 +163,19 @@ func ReadStringWithMax(r io.Reader, maxLen uint32) (string, error) {
 	if strLen > maxLen {
 		return "", fmt.Errorf("string length (%d bytes) exceeds maximum allowed limit (%d bytes)", strLen, maxLen)
 	}
+	if strLen == 0 {
+		return "", nil
+	}
+	if strLen <= maxPooledReadBufCap {
+		bp := acquireReadBuf(int(strLen))
+		if _, err := io.ReadFull(r, *bp); err != nil {
+			releaseReadBuf(bp)
+			return "", fmt.Errorf("failed to read string bytes: %w", err)
+		}
+		s := string(*bp)
+		releaseReadBuf(bp)
+		return s, nil
+	}
 	strBytes, err := readBoundedSlice(r, strLen)
 	if err != nil {
 		return "", fmt.Errorf("failed to read string bytes: %w", err)
@@ -190,7 +204,8 @@ func ReadBytes(r io.Reader) ([]byte, error) {
 	return byteData, nil
 }
 
-// WriteResponse sends a structured binary response over the connection in a single buffered write.
+// WriteResponse sends a structured binary response over the connection.
+// When w is a *bufio.Writer, the header, message, and payload are streamed directly with zero heap allocations.
 func WriteResponse(w io.Writer, status ResponseStatus, msg string, data []byte) error {
 	msgLen, err := checkUint32Limit(len(msg), MaxStringLen, "response message")
 	if err != nil {
@@ -201,20 +216,43 @@ func WriteResponse(w io.Writer, status ResponseStatus, msg string, data []byte) 
 		return err
 	}
 
+	var hdr [5]byte
+	hdr[0] = byte(status)
+	ByteOrder.PutUint32(hdr[1:5], msgLen)
+	var dataHdr [4]byte
+	ByteOrder.PutUint32(dataHdr[:], dataLen)
+
+	if bw, ok := w.(*bufio.Writer); ok {
+		if _, err := bw.Write(hdr[:]); err != nil {
+			return fmt.Errorf("failed to write response header: %w", err)
+		}
+		if len(msg) > 0 {
+			if _, err := bw.WriteString(msg); err != nil {
+				return fmt.Errorf("failed to write response message: %w", err)
+			}
+		}
+		if _, err := bw.Write(dataHdr[:]); err != nil {
+			return fmt.Errorf("failed to write response data length: %w", err)
+		}
+		if len(data) > 0 {
+			if _, err := bw.Write(data); err != nil {
+				return fmt.Errorf("failed to write response data: %w", err)
+			}
+		}
+		return nil
+	}
+
 	bufferSize := 1 + 4 + len(msg) + 4 + len(data)
-	buf := bytes.NewBuffer(make([]byte, 0, bufferSize))
+	bp := acquireWireBuf(bufferSize)
+	defer releaseWireBuf(bp)
+	b := *bp
+	b = append(b, hdr[:]...)
+	b = append(b, msg...)
+	b = append(b, dataHdr[:]...)
+	b = append(b, data...)
+	*bp = b
 
-	_ = buf.WriteByte(byte(status))
-	var lenBytes [4]byte
-	ByteOrder.PutUint32(lenBytes[:], msgLen)
-	_, _ = buf.Write(lenBytes[:])
-	_, _ = buf.WriteString(msg)
-
-	ByteOrder.PutUint32(lenBytes[:], dataLen)
-	_, _ = buf.Write(lenBytes[:])
-	_, _ = buf.Write(data)
-
-	if _, err := w.Write(buf.Bytes()); err != nil {
+	if _, err := w.Write(b); err != nil {
 		return fmt.Errorf("failed to write buffered response to network: %w", err)
 	}
 	return nil

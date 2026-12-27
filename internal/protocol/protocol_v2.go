@@ -21,8 +21,9 @@ const (
 	CmdAnalyze             CommandType = 35 // ANALYZE collectionName
 	CmdCompact             CommandType = 36 // COMPACT collectionName (empty = full DB)
 	CmdReplStream           CommandType = 37 // REPL_STREAM fromLSN(uint64 LE), replicaID(str)
-	CmdCollectionItemMutate CommandType = 38 // ITEM_MUTATE collectionName, key, mutateReqBSON
-	CmdWatch                CommandType = 39 // WATCH watchOptsBSON (upgrades socket to server->client CDC sub-frames)
+	CmdCollectionItemMutate  CommandType = 38 // ITEM_MUTATE collectionName, key, mutateReqBSON
+	CmdWatch                 CommandType = 39 // WATCH watchOptsBSON (upgrades socket to server->client CDC sub-frames)
+	CmdCollectionItemGetMany CommandType = 40 // MGET collectionName, keyCount(u32 LE), keys...
 )
 
 const (
@@ -30,6 +31,7 @@ const (
 	MaxTokenFieldLen          uint32 = 4096             // 4 KiB cap for pre-auth CmdAuthToken
 	MaxWatchOptionsPayloadLen uint32 = 64 * 1024        // 64 KiB cap for CmdWatch options BSON
 	MaxWatchSubFrameLen       uint32 = 64 * 1024 * 1024 // 64 MiB cap for a single Watch sub-frame
+	MaxMGetKeys               uint32 = 10000            // Maximum keys per native MGET batch
 )
 
 // Server->client sub-frame tags emitted after CmdWatch initial StatusOk handshake.
@@ -86,6 +88,7 @@ var ServerCapabilitiesV3 = []string{
 	"change_streams",
 	"hybrid_search",
 	"causal_reads",
+	"mget",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.
@@ -470,10 +473,90 @@ func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
 	case CmdWatch:
 		_, err := ReadWatchCommand(r)
 		return err
+	case CmdCollectionItemGetMany:
+		_, _, err := ReadCollectionItemGetManyCommand(r)
+		return err
 	default:
 		_, err := ReadCommandPayload(r, cmdType)
 		return err
 	}
+}
+
+// --- CmdCollectionItemGetMany (40) ---
+
+func WriteCollectionItemGetManyCommand(w io.Writer, collectionName string, keys []string) error {
+	count, err := checkUint32Limit(len(keys), MaxMGetKeys, "mget keys count")
+	if err != nil {
+		return err
+	}
+	colLen, err := checkUint32Limit(len(collectionName), MaxStringLen, "collection name")
+	if err != nil {
+		return err
+	}
+	total := 1 + 4 + len(collectionName) + 4
+	for _, k := range keys {
+		kl, kErr := checkUint32Limit(len(k), MaxStringLen, "mget key")
+		if kErr != nil {
+			return kErr
+		}
+		total += 4 + int(kl)
+		if total > MaxTotalPayloadLen {
+			return fmt.Errorf("mget frame size exceeds maximum allowed limit (%d bytes)", MaxTotalPayloadLen)
+		}
+	}
+	bp := acquireWireBuf(total)
+	defer releaseWireBuf(bp)
+	b := *bp
+	var lenBuf [4]byte
+	b = append(b, byte(CmdCollectionItemGetMany))
+	ByteOrder.PutUint32(lenBuf[:], colLen)
+	b = append(b, lenBuf[:]...)
+	b = append(b, collectionName...)
+	ByteOrder.PutUint32(lenBuf[:], count)
+	b = append(b, lenBuf[:]...)
+	for _, k := range keys {
+		ByteOrder.PutUint32(lenBuf[:], uint32(len(k)))
+		b = append(b, lenBuf[:]...)
+		b = append(b, k...)
+	}
+	*bp = b
+	_, err = w.Write(b)
+	return err
+}
+
+func ReadCollectionItemGetManyCommand(r io.Reader) (string, []string, error) {
+	col, err := ReadString(r)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to read collection name (mget): %w", err)
+	}
+	var count uint32
+	if err := binary.Read(r, ByteOrder, &count); err != nil {
+		return "", nil, fmt.Errorf("failed to read mget key count: %w", err)
+	}
+	if count > MaxMGetKeys {
+		return "", nil, fmt.Errorf("mget key count (%d) exceeds maximum allowed limit (%d)", count, MaxMGetKeys)
+	}
+	if count == 0 {
+		return col, []string{}, nil
+	}
+	initCap := int(count)
+	if initCap > 1024 {
+		initCap = 1024
+	}
+	keys := make([]string, 0, initCap)
+	totalBytes := 1 + 4 + len(col) + 4
+	for i := uint32(0); i < count; i++ {
+		k, kErr := ReadString(r)
+		if kErr != nil {
+			return "", nil, fmt.Errorf("failed to read mget key[%d]: %w", i, kErr)
+		}
+		totalBytes += 4 + len(k)
+		if totalBytes > MaxTotalPayloadLen {
+			return "", nil, fmt.Errorf("mget total payload exceeds maximum allowed limit (%d bytes)", MaxTotalPayloadLen)
+		}
+		keys = append(keys, k)
+	}
+	return col, keys, nil
 }
 
 // ReadResponse decodes a server response frame [status 1B][msgLen 4B LE][msg][dataLen 4B LE][data].

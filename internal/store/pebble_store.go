@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/obs"
@@ -27,6 +28,11 @@ var docKeyBufPool = sync.Pool{
 		b := make([]byte, 0, 128)
 		return &b
 	},
+}
+
+type ttlRule struct {
+	path []string
+	ttl  time.Duration
 }
 
 // PebbleStore implements DataStore for a single collection on top of the unified Pebble StorageEngine.
@@ -45,8 +51,46 @@ type PebbleStore struct {
 	schema     *CollectionSchema
 	statsByIdx map[uint32]*IndexStats
 
+	// Lock-free cached TTL rules (nil when collection has no READY TTL indexes -> zero overhead on point reads).
+	ttlRules atomic.Pointer[[]ttlRule]
+
 	approxDocCount atomic.Int64
 	mutCounter     atomic.Uint64
+}
+
+func (s *PebbleStore) refreshTTLRulesLocked() {
+	var rules []ttlRule
+	for _, idx := range s.indexes {
+		if idx.TTLSeconds > 0 && idx.EffectiveType() == IndexTypeBTree && len(idx.Fields) == 1 && (idx.State == "" || idx.State == IndexStateReady) {
+			rules = append(rules, ttlRule{
+				path: strings.Split(idx.Fields[0].Field, "."),
+				ttl:  time.Duration(idx.TTLSeconds) * time.Second,
+			})
+		}
+	}
+	if len(rules) == 0 {
+		s.ttlRules.Store(nil)
+		return
+	}
+	s.ttlRules.Store(&rules)
+}
+
+func isPayloadExpiredTTL(payload []byte, rules []ttlRule, now time.Time) bool {
+	if len(rules) == 0 || len(payload) < 5 {
+		return false
+	}
+	raw := bson.Raw(payload)
+	for i := range rules {
+		rv, err := raw.LookupErr(rules[i].path...)
+		if err != nil || rv.Type != bsontype.DateTime {
+			continue
+		}
+		docTime := time.UnixMilli(rv.DateTime()).UTC()
+		if !docTime.Add(rules[i].ttl).After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func newPebbleStoreFromMeta(engine *Engine, meta CollectionMeta) *PebbleStore {
@@ -69,6 +113,7 @@ func newPebbleStoreFromMeta(engine *Engine, meta CollectionMeta) *PebbleStore {
 		}
 		ps.nextIdxID = maxID + 1
 	}
+	ps.refreshTTLRulesLocked()
 	return ps
 }
 
@@ -210,8 +255,71 @@ func (s *PebbleStore) Get(key string) ([]byte, bool) {
 		slog.Error("Corrupted record detected on Get", "collection", s.colName, "key", key, "error", decErr)
 		return nil, false
 	}
+	if rules := s.ttlRules.Load(); rules != nil && isPayloadExpiredTTL(payload, *rules, time.Now().UTC()) {
+		return nil, false
+	}
 	obs.Global.DocsRead.Add(1)
 	return payload, true
+}
+
+// GetView verifies CRC32C in-place and invokes fn directly on Pebble's value subslice without copying the payload.
+// Lazy TTL expiration is enforced automatically before invoking fn.
+// The slice passed to fn is valid strictly for the duration of fn and MUST NOT be mutated or retained.
+func (s *PebbleStore) GetView(ctx context.Context, snap storage.Snapshot, key string, fn func(payload []byte) error) (bool, error) {
+	if key == "" || len(key) > MaxKeySize {
+		return false, nil
+	}
+	bp := docKeyBufPool.Get().(*[]byte)
+	docKey := storage.EncodeDocKeyInto(*bp, s.colID, key)
+	defer func() {
+		*bp = docKey
+		docKeyBufPool.Put(bp)
+	}()
+
+	rules := s.ttlRules.Load()
+	var delivered bool
+	var viewFnErr error
+	viewCb := func(raw []byte) error {
+		payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(raw)
+		if decErr != nil {
+			return decErr
+		}
+		if rules != nil && isPayloadExpiredTTL(payloadView, *rules, time.Now().UTC()) {
+			return nil
+		}
+		delivered = true
+		if fn != nil {
+			viewFnErr = fn(payloadView)
+			return viewFnErr
+		}
+		return nil
+	}
+
+	var found bool
+	var err error
+	if snap != nil {
+		found, err = snap.View(ctx, docKey, viewCb)
+	} else {
+		var engStorage storage.StorageEngine
+		engStorage, err = s.engine.Storage()
+		if err != nil {
+			return false, err
+		}
+		found, err = engStorage.View(ctx, docKey, viewCb)
+	}
+	obs.Global.ReadOps.Add(1)
+	if err != nil {
+		if delivered && viewFnErr != nil && errors.Is(err, viewFnErr) {
+			obs.Global.DocsRead.Add(1)
+			return true, err
+		}
+		return false, err
+	}
+	if !found || !delivered {
+		return false, nil
+	}
+	obs.Global.DocsRead.Add(1)
+	return true, nil
 }
 
 func (s *PebbleStore) GetWithSnapshot(snap storage.Snapshot, key string) ([]byte, bool, error) {
@@ -227,6 +335,9 @@ func (s *PebbleStore) GetWithSnapshot(snap storage.Snapshot, key string) ([]byte
 	payload, _, _, decErr := storage.DecodeRecordEnvelope(raw)
 	if decErr != nil {
 		return nil, false, decErr
+	}
+	if rules := s.ttlRules.Load(); rules != nil && isPayloadExpiredTTL(payload, *rules, time.Now().UTC()) {
+		return nil, false, nil
 	}
 	obs.Global.DocsRead.Add(1)
 	return payload, true, nil
@@ -244,6 +355,12 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 	ctx := context.Background()
 	bp := docKeyBufPool.Get().(*[]byte)
 	defer func() { docKeyBufPool.Put(bp) }()
+
+	rules := s.ttlRules.Load()
+	var now time.Time
+	if rules != nil {
+		now = time.Now().UTC()
+	}
 
 	for _, k := range keys {
 		if k == "" || len(k) > MaxKeySize {
@@ -263,6 +380,9 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 			slog.Error("Corrupted record detected on GetMany", "collection", s.colName, "key", k, "error", decErr)
 			continue
 		}
+		if rules != nil && isPayloadExpiredTTL(payload, *rules, now) {
+			continue
+		}
 		result[k] = payload
 	}
 	obs.Global.ReadOps.Add(1)
@@ -270,6 +390,98 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 		obs.Global.DocsRead.Add(uint64(len(result)))
 	}
 	return result
+}
+
+// GetManyOrdered reads unique valid keys in ascending lexicographical order over a single consistent snapshot,
+// invoking fn with a zero-copy payload view (valid strictly during fn) and enforcing lazy TTL expiration.
+func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot, keys []string, fn func(key string, payloadView []byte) error) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sortedKeys := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k == "" || len(k) > MaxKeySize {
+			continue
+		}
+		sortedKeys = append(sortedKeys, k)
+	}
+	if len(sortedKeys) == 0 {
+		return nil
+	}
+	sort.Strings(sortedKeys)
+	// Deduplicate in-place after sorting.
+	uniq := sortedKeys[:1]
+	for _, k := range sortedKeys[1:] {
+		if k != uniq[len(uniq)-1] {
+			uniq = append(uniq, k)
+		}
+	}
+
+	activeSnap := snap
+	if activeSnap == nil {
+		engStorage, err := s.engine.Storage()
+		if err != nil {
+			return err
+		}
+		ownSnap, err := engStorage.NewSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		defer ownSnap.Close()
+		activeSnap = ownSnap
+	}
+
+	bp := docKeyBufPool.Get().(*[]byte)
+	defer func() { docKeyBufPool.Put(bp) }()
+
+	rules := s.ttlRules.Load()
+	var now time.Time
+	if rules != nil {
+		now = time.Now().UTC()
+	}
+
+	var readCount uint64
+	for i, k := range uniq {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		docKey := storage.EncodeDocKeyInto(*bp, s.colID, k)
+		*bp = docKey
+		var cbErr error
+		found, err := activeSnap.View(ctx, docKey, func(raw []byte) error {
+			payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(raw)
+			if decErr != nil {
+				slog.Error("Corrupted record detected on GetManyOrdered", "collection", s.colName, "key", k, "error", decErr)
+				return nil
+			}
+			if rules != nil && isPayloadExpiredTTL(payloadView, *rules, now) {
+				return nil
+			}
+			readCount++
+			if fn != nil {
+				cbErr = fn(k, payloadView)
+				return cbErr
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		_ = found
+		if cbErr != nil {
+			return cbErr
+		}
+	}
+	obs.Global.ReadOps.Add(1)
+	if readCount > 0 {
+		obs.Global.DocsRead.Add(readCount)
+	}
+	return nil
 }
 
 type docOpKind byte
@@ -2012,6 +2224,7 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	}
 	_ = tb3.Close()
 	s.indexes = candidateIndexes
+	s.refreshTTLRulesLocked()
 	s.metaMu.Unlock()
 	unlockPhase3()
 
@@ -2117,6 +2330,7 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 		s.engine.vecCache.Clear()
 	}
 	s.indexes = candidateIndexes
+	s.refreshTTLRulesLocked()
 	delete(s.statsByIdx, spec.ID)
 	s.engine.RefreshDiskBytes()
 	return nil

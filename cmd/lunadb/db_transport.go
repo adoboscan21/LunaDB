@@ -49,6 +49,7 @@ type dbClient interface {
 	DeleteIndex(ctx context.Context, col, name string) error
 	InsertBatch(ctx context.Context, col string, items map[string][]byte, onDuplicate string) (inserted, updated, skipped int, err error)
 	QueryPage(ctx context.Context, col string, query map[string]any) (docs []bson.M, nextCursor string, explain bson.M, err error)
+	GetMany(ctx context.Context, col string, keys []string) (docs []bson.M, missing []string, err error)
 	Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error
 }
 
@@ -548,6 +549,38 @@ func (c *l4DBClient) QueryPage(ctx context.Context, col string, query map[string
 	return env.Results, env.NextCursor, nil, nil
 }
 
+func (c *l4DBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteCollectionItemGetManyCommand(w, col, keys)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if st != protocol.StatusOk {
+		return nil, nil, formatWireErr(st, msg, data)
+	}
+	var env struct {
+		Results []struct {
+			ID  string `bson:"_id"`
+			Doc bson.M `bson:"doc"`
+		} `bson:"results"`
+		Missing []string `bson:"missing"`
+	}
+	if len(data) > 0 {
+		if err := bson.Unmarshal(data, &env); err != nil {
+			return nil, nil, err
+		}
+	}
+	docs := make([]bson.M, 0, len(env.Results))
+	for _, r := range env.Results {
+		docs = append(docs, r.Doc)
+	}
+	if env.Missing == nil {
+		env.Missing = []string{}
+	}
+	return docs, env.Missing, nil
+}
+
 func (c *l4DBClient) Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error {
 	lc, err := c.dialOne(ctx)
 	if err != nil {
@@ -954,6 +987,51 @@ func (e *edgeDBClient) QueryPage(ctx context.Context, col string, query map[stri
 		return nil, "", bson.M{"plan": wrap.Results}, nil
 	}
 	return wrap.Results, wrap.NextCursor, nil, nil
+}
+
+func (e *edgeDBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
+	bodyBytes, err := json.Marshal(map[string]any{"keys": keys})
+	if err != nil {
+		return nil, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/mget", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Authorization", e.authHeader)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/bson")
+
+	resp, err := e.httpCli.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	_ = resp.Body.Close()
+	if rErr != nil {
+		return nil, nil, rErr
+	}
+	if resp.StatusCode >= 400 {
+		return nil, nil, fmt.Errorf("edge mget HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	var env struct {
+		Results []struct {
+			ID  string `bson:"_id"`
+			Doc bson.M `bson:"doc"`
+		} `bson:"results"`
+		Missing []string `bson:"missing"`
+	}
+	if err := bson.Unmarshal(rb, &env); err != nil {
+		return nil, nil, err
+	}
+	docs := make([]bson.M, 0, len(env.Results))
+	for _, r := range env.Results {
+		docs = append(docs, r.Doc)
+	}
+	if env.Missing == nil {
+		env.Missing = []string{}
+	}
+	return docs, env.Missing, nil
 }
 
 func (e *edgeDBClient) Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error {

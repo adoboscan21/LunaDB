@@ -551,8 +551,10 @@ func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 // hasPermission verifica si el usuario autenticado posee el nivel requerido sobre collectionName.
 // El comodín "*" NUNCA otorga permisos sobre colecciones internas con prefijo '_' (ej. _system, _catalog, _idx_*).
 func (h *ConnectionHandler) hasPermission(collectionName string, requiredLevel string) bool {
-	if !h.refreshAuthenticatedSession() {
-		return false
+	if !h.sessionCheckedThisCmd {
+		if !h.refreshAuthenticatedSession() {
+			return false
+		}
 	}
 
 	// Ningún usuario (ni siquiera root) puede operar colecciones internas del motor distintas a _system.

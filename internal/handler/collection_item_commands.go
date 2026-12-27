@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -330,24 +331,129 @@ func (h *ConnectionHandler) handleCollectionItemGet(r io.Reader, conn net.Conn) 
 			return
 		}
 		if found {
-			h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' retrieved", key), val)
+			h.writeResponse(conn, protocol.StatusOk, "OK", val)
 		} else {
 			h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 		}
 		return
 	}
 
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
-	if value, found := colStore.Get(key); found {
-		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' retrieved", key), value)
-	} else {
+	found, vErr := colStore.GetView(context.Background(), nil, key, func(payload []byte) error {
+		h.writeResponse(conn, protocol.StatusOk, "OK", payload)
+		return nil
+	})
+	if vErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to read key '%s': %v", key, vErr), vErr)
+		return
+	}
+	if !found {
 		h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 	}
+}
+
+// handleCollectionItemGetMany procesa CmdCollectionItemGetMany (40) en un único snapshot ordenado sin bson.Unmarshal.
+func (h *ConnectionHandler) handleCollectionItemGetMany(r io.Reader, conn net.Conn) {
+	collectionName, keys, err := protocol.ReadCollectionItemGetManyCommand(r)
+	if err != nil {
+		recordWireError(r, err)
+		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid MGET command format", nil)
+		return
+	}
+
+	if err := ValidateUserCollectionName(collectionName); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if !h.hasPermission(collectionName, globalconst.PermissionRead) {
+		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED", nil)
+		return
+	}
+
+	// Deduplicate preserving caller's original request order.
+	uniqueKeys := make([]string, 0, len(keys))
+	keyToIdx := make(map[string]int, len(keys))
+	for _, k := range keys {
+		if _, seen := keyToIdx[k]; seen {
+			continue
+		}
+		keyToIdx[k] = len(uniqueKeys)
+		uniqueKeys = append(uniqueKeys, k)
+	}
+
+	type rawSpan struct {
+		off   int
+		ln    int
+		found bool
+	}
+
+	spans := make([]rawSpan, len(uniqueKeys))
+	arena := make([]byte, 0, min(len(uniqueKeys)*128, 256*1024))
+
+	if h.CurrentTransactionID != "" {
+		for i, k := range uniqueKeys {
+			if k == "" || len(k) > store.MaxKeySize {
+				continue
+			}
+			val, found, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, k)
+			if effErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: "+effErr.Error(), effErr)
+				return
+			}
+			if found {
+				off := len(arena)
+				arena = append(arena, val...)
+				spans[i] = rawSpan{off: off, ln: len(val), found: true}
+			}
+		}
+	} else {
+		colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+		if exists {
+			mErr := colStore.GetManyOrdered(context.Background(), nil, uniqueKeys, func(k string, payloadView []byte) error {
+				idx, ok := keyToIdx[k]
+				if !ok {
+					return nil
+				}
+				off := len(arena)
+				arena = append(arena, payloadView...)
+				spans[idx] = rawSpan{off: off, ln: len(payloadView), found: true}
+				return nil
+			})
+			if mErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: MGET failed: %v", mErr), mErr)
+				return
+			}
+		}
+	}
+
+	results := make(bson.A, 0, len(uniqueKeys))
+	missing := make(bson.A, 0)
+	for i, k := range uniqueKeys {
+		sp := spans[i]
+		if sp.found {
+			results = append(results, bson.D{
+				{Key: globalconst.ID, Value: k},
+				{Key: "doc", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: arena[sp.off : sp.off+sp.ln]}},
+			})
+		} else {
+			missing = append(missing, k)
+		}
+	}
+
+	respBytes, mErr := bson.Marshal(bson.D{
+		{Key: "results", Value: results},
+		{Key: "missing", Value: missing},
+	})
+	if mErr != nil {
+		h.writeResponse(conn, protocol.StatusError, "Failed to encode MGET response", nil)
+		return
+	}
+	h.writeResponse(conn, protocol.StatusOk, "OK", respBytes)
 }
 
 // HandleCollectionItemDelete procesa CmdCollectionItemDelete atómicamente.

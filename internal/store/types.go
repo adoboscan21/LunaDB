@@ -237,8 +237,10 @@ type DataStore interface {
 	Insert(key string, value []byte) error
 	SetMany(items map[string][]byte) (int, int, error)
 	Get(key string) ([]byte, bool)
+	GetView(ctx context.Context, snap storage.Snapshot, key string, fn func(payload []byte) error) (bool, error)
 	GetWithSnapshot(snap storage.Snapshot, key string) ([]byte, bool, error)
 	GetMany(keys []string) map[string][]byte
+	GetManyOrdered(ctx context.Context, snap storage.Snapshot, keys []string, fn func(key string, payloadView []byte) error) error
 	Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error)
 	PatchMany(patches map[string]func(existing []byte) ([]byte, error)) (int, []string, error)
 	Mutate(key string, opts MutateOptions) (MutateResult, error)

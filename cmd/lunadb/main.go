@@ -50,6 +50,14 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runQueryOrExplainCommand(ctx, false, args[1:], stdout, stderr)
 	case "explain":
 		return runQueryOrExplainCommand(ctx, true, args[1:], stdout, stderr)
+	case "mget":
+		return runMGetCommand(ctx, args[1:], stdout, stderr)
+	case "db":
+		if len(args) >= 2 && args[1] == "mget" {
+			return runMGetCommand(ctx, args[2:], stdout, stderr)
+		}
+		fmt.Fprintf(stderr, "usage: lunadb db mget <collection> <key1> [key2 ...]\n")
+		return 1
 	case "watch":
 		return runWatchCommand(ctx, args[1:], stdout, stderr)
 	case "shell":
@@ -78,11 +86,49 @@ Data & Schema Commands (L4 TLS --uri or HTTP/2 Edge --edge-url):
   export                             Deterministic keyset-paginated NDJSON export
   schema   pull|diff|apply           Declarative schema & B-Tree/BM25/HNSW index migrations (lunadb.schema.json)
   query                              Execute JSON/Hybrid BM25+Vector query
+  mget                               Batch-fetch multiple documents by _id over a single snapshot
   explain                            Inspect cost-based & hybrid query execution plan
   watch                              Stream real-time Change Streams CDC events as NDJSON
   shell                              Interactive LunaDB REPL session
   version                            Print CLI version
 `, cliVersion)
+}
+
+func runMGetCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mget", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbOpts dbConnectOptions
+	fs.StringVar(&dbOpts.URI, "uri", "", "L4 TLS connection URI")
+	fs.StringVar(&dbOpts.EdgeURL, "edge-url", "", "HTTP/2 Edge gateway URL")
+	fs.StringVar(&dbOpts.Token, "token", "", "Bearer session token")
+	fs.StringVar(&dbOpts.Username, "username", "", "Database username")
+	fs.StringVar(&dbOpts.Password, "password", "", "Database password")
+	fs.StringVar(&dbOpts.CertPath, "ca", "", "Path to PEM CA certificate")
+	fs.StringVar(&dbOpts.ServerName, "servername", "", "TLS SNI override")
+	fs.BoolVar(&dbOpts.Insecure, "insecure", false, "Skip TLS verification")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	pos := fs.Args()
+	if len(pos) < 2 {
+		fmt.Fprintf(stderr, "usage: lunadb mget [flags] <collection> <key1> [key2 ...]\n")
+		return 1
+	}
+	db, err := openDBClient(ctx, dbOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "mget connect failed: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+	docs, missing, err := db.GetMany(ctx, pos[0], pos[1:])
+	if err != nil {
+		fmt.Fprintf(stderr, "mget failed: %v\n", err)
+		return 1
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]any{"results": docs, "missing": missing})
+	return 0
 }
 
 func runShellCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
