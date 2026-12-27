@@ -38,6 +38,10 @@ type Metrics struct {
 	DocsRead            atomic.Uint64
 	DocsWritten         atomic.Uint64
 	LogicalBytesWritten atomic.Uint64
+	DocCacheHits        atomic.Uint64
+	DocCacheMisses      atomic.Uint64
+	DocCacheEvictions   atomic.Uint64
+	DocCacheBytes       atomic.Int64
 	BytesIn             atomic.Uint64
 	BytesOut            atomic.Uint64
 	QuotaRejections     atomic.Uint64
@@ -277,6 +281,22 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		fmt.Fprintf(w, "# HELP lunadb_docs_written_total Total documents written or deleted.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_docs_written_total counter\n")
 		fmt.Fprintf(w, "lunadb_docs_written_total %d\n", Global.DocsWritten.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_doc_cache_hits_total Total hot document cache hits.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_doc_cache_hits_total counter\n")
+		fmt.Fprintf(w, "lunadb_doc_cache_hits_total %d\n", Global.DocCacheHits.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_doc_cache_misses_total Total hot document cache misses.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_doc_cache_misses_total counter\n")
+		fmt.Fprintf(w, "lunadb_doc_cache_misses_total %d\n", Global.DocCacheMisses.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_doc_cache_evictions_total Total hot document cache evictions.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_doc_cache_evictions_total counter\n")
+		fmt.Fprintf(w, "lunadb_doc_cache_evictions_total %d\n", Global.DocCacheEvictions.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_doc_cache_bytes Current memory used by hot document cache.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_doc_cache_bytes gauge\n")
+		fmt.Fprintf(w, "lunadb_doc_cache_bytes %d\n", Global.DocCacheBytes.Load())
 
 		fmt.Fprintf(w, "# HELP lunadb_network_bytes_in_total Total TCP bytes received from clients.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_network_bytes_in_total counter\n")

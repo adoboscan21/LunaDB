@@ -260,15 +260,36 @@ func (s *PebbleStore) Get(key string) ([]byte, bool) {
 	if key == "" || len(key) > MaxKeySize {
 		return nil, false
 	}
+	bp := docKeyBufPool.Get().(*[]byte)
+	docKey := storage.EncodeDocKeyInto(*bp, s.colID, key)
+	defer func() {
+		*bp = docKey
+		docKeyBufPool.Put(bp)
+	}()
+
+	dc := s.engine.docCache
+	var genBefore uint64
+	if dc != nil {
+		if cached, ok := dc.Lookup(docKey); ok {
+			if rules := s.ttlRules.Load(); rules != nil && isPayloadExpiredTTL(cached, *rules, time.Now().UTC()) {
+				dc.InvalidateKey(docKey)
+				obs.Global.ReadOps.Add(1)
+				return nil, false
+			}
+			out := make([]byte, len(cached))
+			copy(out, cached)
+			obs.Global.ReadOps.Add(1)
+			obs.Global.DocsRead.Add(1)
+			return out, true
+		}
+		genBefore = dc.ShardGen(docKey)
+	}
+
 	engStorage, err := s.engine.Storage()
 	if err != nil {
 		return nil, false
 	}
-	bp := docKeyBufPool.Get().(*[]byte)
-	docKey := storage.EncodeDocKeyInto(*bp, s.colID, key)
 	raw, found, gErr := engStorage.Get(context.Background(), docKey)
-	*bp = docKey
-	docKeyBufPool.Put(bp)
 	obs.Global.ReadOps.Add(1)
 	if gErr != nil || !found {
 		return nil, false
@@ -281,11 +302,15 @@ func (s *PebbleStore) Get(key string) ([]byte, bool) {
 	if rules := s.ttlRules.Load(); rules != nil && isPayloadExpiredTTL(payload, *rules, time.Now().UTC()) {
 		return nil, false
 	}
+	if dc != nil {
+		dc.PutIfGen(docKey, s.colID, payload, genBefore)
+	}
 	obs.Global.DocsRead.Add(1)
 	return payload, true
 }
 
-// GetView verifies CRC32C in-place and invokes fn directly on Pebble's value subslice without copying the payload.
+// GetView verifies CRC32C in-place and invokes fn directly on the hot cache or Pebble value subslice without copying the payload.
+// MVCC snapshot reads (snap != nil) strictly bypass docHotCache.
 // Lazy TTL expiration is enforced automatically before invoking fn.
 // The slice passed to fn is valid strictly for the duration of fn and MUST NOT be mutated or retained.
 func (s *PebbleStore) GetView(ctx context.Context, snap storage.Snapshot, key string, fn func(payload []byte) error) (bool, error) {
@@ -294,12 +319,41 @@ func (s *PebbleStore) GetView(ctx context.Context, snap storage.Snapshot, key st
 	}
 	bp := docKeyBufPool.Get().(*[]byte)
 	docKey := storage.EncodeDocKeyInto(*bp, s.colID, key)
+
+	rules := s.ttlRules.Load()
+	var dc *docHotCache
+	var genBefore uint64
+	if snap == nil {
+		dc = s.engine.docCache
+		if dc != nil {
+			if cached, ok := dc.Lookup(docKey); ok {
+				if rules != nil && isPayloadExpiredTTL(cached, *rules, time.Now().UTC()) {
+					dc.InvalidateKey(docKey)
+					*bp = docKey
+					docKeyBufPool.Put(bp)
+					obs.Global.ReadOps.Add(1)
+					return false, nil
+				}
+				*bp = docKey
+				docKeyBufPool.Put(bp)
+				obs.Global.ReadOps.Add(1)
+				obs.Global.DocsRead.Add(1)
+				if fn != nil {
+					if err := fn(cached); err != nil {
+						return true, err
+					}
+				}
+				return true, nil
+			}
+			genBefore = dc.ShardGen(docKey)
+		}
+	}
+
 	defer func() {
 		*bp = docKey
 		docKeyBufPool.Put(bp)
 	}()
 
-	rules := s.ttlRules.Load()
 	var delivered bool
 	var viewFnErr error
 	viewCb := func(raw []byte) error {
@@ -309,6 +363,9 @@ func (s *PebbleStore) GetView(ctx context.Context, snap storage.Snapshot, key st
 		}
 		if rules != nil && isPayloadExpiredTTL(payloadView, *rules, time.Now().UTC()) {
 			return nil
+		}
+		if dc != nil && snap == nil {
+			dc.PutIfGen(docKey, s.colID, payloadView, genBefore)
 		}
 		delivered = true
 		if fn != nil {
@@ -384,6 +441,7 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 	if rules != nil {
 		now = time.Now().UTC()
 	}
+	dc := s.engine.docCache
 
 	for _, k := range keys {
 		if k == "" || len(k) > MaxKeySize {
@@ -394,6 +452,20 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 		}
 		docKey := storage.EncodeDocKeyInto(*bp, s.colID, k)
 		*bp = docKey
+		var genBefore uint64
+		if dc != nil {
+			if cached, ok := dc.Lookup(docKey); ok {
+				if rules != nil && isPayloadExpiredTTL(cached, *rules, now) {
+					dc.InvalidateKey(docKey)
+					continue
+				}
+				cp := make([]byte, len(cached))
+				copy(cp, cached)
+				result[k] = cp
+				continue
+			}
+			genBefore = dc.ShardGen(docKey)
+		}
 		raw, found, gErr := engStorage.Get(ctx, docKey)
 		if gErr != nil || !found {
 			continue
@@ -405,6 +477,9 @@ func (s *PebbleStore) GetMany(keys []string) map[string][]byte {
 		}
 		if rules != nil && isPayloadExpiredTTL(payload, *rules, now) {
 			continue
+		}
+		if dc != nil {
+			dc.PutIfGen(docKey, s.colID, payload, genBefore)
 		}
 		result[k] = payload
 	}
@@ -443,6 +518,74 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 		}
 	}
 
+	rules := s.ttlRules.Load()
+	var now time.Time
+	if rules != nil {
+		now = time.Now().UTC()
+	}
+
+	bp := docKeyBufPool.Get().(*[]byte)
+	defer func() { docKeyBufPool.Put(bp) }()
+
+	// Strictly bypass docHotCache when reading inside an MVCC snapshot (snap != nil).
+	var dc *docHotCache
+	if snap == nil {
+		dc = s.engine.docCache
+	}
+	if dc != nil {
+		globalGen := dc.GlobalWriteGen()
+		cachedPayloads := make([][]byte, len(uniq))
+		allHit := true
+		for i, k := range uniq {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			docKey := storage.EncodeDocKeyInto(*bp, s.colID, k)
+			*bp = docKey
+			cached, ok := dc.Lookup(docKey)
+			if !ok {
+				allHit = false
+				break
+			}
+			if rules != nil && isPayloadExpiredTTL(cached, *rules, now) {
+				dc.InvalidateKey(docKey)
+				allHit = false
+				break
+			}
+			cachedPayloads[i] = cached
+		}
+		if allHit && dc.GlobalWriteGen() == globalGen {
+			var readCount uint64
+			for i, k := range uniq {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				readCount++
+				if fn != nil {
+					if err := fn(k, cachedPayloads[i]); err != nil {
+						obs.Global.ReadOps.Add(1)
+						obs.Global.DocsRead.Add(readCount)
+						return err
+					}
+				}
+			}
+			obs.Global.ReadOps.Add(1)
+			if readCount > 0 {
+				obs.Global.DocsRead.Add(readCount)
+			}
+			return nil
+		}
+	}
+
+	var shardGens [numDocCacheShards]uint64
+	if dc != nil {
+		dc.SnapshotShardGens(&shardGens)
+	}
+
 	activeSnap := snap
 	if activeSnap == nil {
 		engStorage, err := s.engine.Storage()
@@ -455,15 +598,6 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 		}
 		defer ownSnap.Close()
 		activeSnap = ownSnap
-	}
-
-	bp := docKeyBufPool.Get().(*[]byte)
-	defer func() { docKeyBufPool.Put(bp) }()
-
-	rules := s.ttlRules.Load()
-	var now time.Time
-	if rules != nil {
-		now = time.Now().UTC()
 	}
 
 	var readCount uint64
@@ -484,6 +618,9 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 			}
 			if rules != nil && isPayloadExpiredTTL(payloadView, *rules, now) {
 				return nil
+			}
+			if dc != nil {
+				dc.PutIfGen(docKey, s.colID, payloadView, shardGens[docCacheShardIndex(docKey)])
 			}
 			readCount++
 			if fn != nil {
