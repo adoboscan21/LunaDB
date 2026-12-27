@@ -220,7 +220,11 @@ func TestHTTP2EdgeWatchSSEResumeLiveRBACRevocationAndSlowConsumer(t *testing.T) 
 			break
 		}
 	}
+	scanErr := resScanner.Err()
 	_ = resResp.Body.Close()
+	if scanErr != nil {
+		t.Fatalf("SSE Last-Event-ID scanner failed: %v", scanErr)
+	}
 	if resumedDocKey != "post-2" {
 		t.Fatalf("expected Last-Event-ID resume after post-1 to deliver 'post-2', got %q", resumedDocKey)
 	}

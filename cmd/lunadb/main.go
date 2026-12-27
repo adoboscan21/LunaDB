@@ -248,6 +248,10 @@ func runShellCommand(ctx context.Context, args []string, stdin io.Reader, stdout
 		fmt.Fprint(stdout, "lunadb> ")
 		if !scanner.Scan() {
 			fmt.Fprintln(stdout)
+			if err := scanner.Err(); err != nil {
+				fmt.Fprintf(stderr, "input error: %v\n", err)
+				return 1
+			}
 			return 0
 		}
 		line := strings.TrimSpace(scanner.Text())
