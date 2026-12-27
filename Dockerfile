@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-
 FROM alpine:3.21 AS api
 
 LABEL org.opencontainers.image.title="lunadb-api" \
-      org.opencontainers.image.version="3.0.0" \
+      org.opencontainers.image.version="3.2.0" \
       org.opencontainers.image.licenses="LicenseRef-BSL-1.1"
 
 RUN apk add --no-cache ca-certificates openssl su-exec && \
@@ -93,7 +93,7 @@ CMD ["lunadb-api"]
 FROM alpine:3.21 AS server
 
 LABEL org.opencontainers.image.title="lunadb-server" \
-      org.opencontainers.image.version="3.0.0" \
+      org.opencontainers.image.version="3.2.0" \
       org.opencontainers.image.licenses="LicenseRef-BSL-1.1"
 
 RUN apk add --no-cache ca-certificates openssl su-exec && \

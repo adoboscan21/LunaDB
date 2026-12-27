@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const cliVersion = "3.0.0"
+const cliVersion = "3.2.0"
 
 // CLIConfig persists non-ephemeral user profile defaults in <UserConfigDir>/lunadb/config.json (0600).
 type CLIConfig struct {

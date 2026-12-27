@@ -569,7 +569,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 
 	sh := protocol.ServerHello{
 		ProtocolVersion: 3,
-		ServerVersion:   "3.0.0",
+		ServerVersion:   "3.2.0",
 		Role:            role,
 		ClusterID:       clusterID,
 		Term:            term,
@@ -580,7 +580,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusError, "Failed to marshal ServerHello", nil)
 		return
 	}
-	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v3.0.0 ready", respBytes)
+	h.writeResponse(conn, protocol.StatusOk, "OK: LunaDB v3.2.0 ready", respBytes)
 }
 
 // HandleIndexCreateEx (CmdIndexCreateEx = 29) creates a v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL).

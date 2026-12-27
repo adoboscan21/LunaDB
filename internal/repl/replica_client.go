@@ -258,7 +258,7 @@ func (rc *ReplicaClient) runOnce() error {
 	helloPayload, _ := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 3,
 		ClientName:      "lunadb-replica",
-		ClientVersion:   "3.0.0",
+		ClientVersion:   "3.2.0",
 		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err := protocol.WriteHelloCommand(conn, helloPayload); err != nil {

@@ -128,7 +128,7 @@ func startCappedMockUpstream(t *testing.T, maxConns int, cmdDelay time.Duration)
 						}
 						shBytes, _ := bson.Marshal(protocol.ServerHello{
 							ProtocolVersion: 3,
-							ServerVersion:   "3.0.0",
+							ServerVersion:   "3.2.0",
 							Role:            "primary",
 						})
 						if err := protocol.WriteResponse(conn, protocol.StatusOk, "OK", shBytes); err != nil {
