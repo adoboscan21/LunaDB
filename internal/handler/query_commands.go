@@ -494,16 +494,8 @@ func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
 		}
 	}
 
-	for _, lk := range query.Lookups {
-		if err := ValidateUserCollectionName(lk.FromCollection); err != nil {
-			return fmt.Errorf("%w: invalid lookup target collection '%s': %v", errQueryUnauthorized, lk.FromCollection, err)
-		}
-		if !h.hasPermission(lk.FromCollection, globalconst.PermissionRead) {
-			return fmt.Errorf("%w: UNAUTHORIZED: You do not have read permission for lookup collection '%s'", errQueryUnauthorized, lk.FromCollection)
-		}
-		if strings.TrimSpace(lk.LocalField) == "" || strings.TrimSpace(lk.ForeignField) == "" || strings.TrimSpace(lk.As) == "" {
-			return fmt.Errorf("%w: lookup requires non-empty localField, foreignField, and as", errQueryBadRequest)
-		}
+	if err := h.validateLookups(query.Lookups, 1); err != nil {
+		return err
 	}
 
 	if err := validateFilterRegexes(query.Filter); err != nil {
@@ -1119,280 +1111,11 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 	return finalDocs, nextCursor, nil
 }
 
-// =========================================================
-// SAFE 1-TO-N & CHAINED LOOKUPS (P0-02, P0-14, P1-05)
-// =========================================================
-
-// joinKeyToken genera un token string comparable para cualquier valor escalar BSON (evitando panics por slices/mapas).
-func joinKeyToken(val any) (string, bool) {
-	switch classifyValue(val) {
-	case catNumber:
-		var buf [17]byte
-		buf[0] = 'n'
-		iVal, fVal, isInt, _ := asExactNumber(val)
-		if isInt {
-			f := float64(iVal)
-			var delta int64
-			if f >= twoPow63Float {
-				delta = (iVal - math.MaxInt64) - 1
-			} else {
-				delta = iVal - int64(f)
-			}
-			binary.BigEndian.PutUint64(buf[1:9], math.Float64bits(normalizeZero(f)))
-			binary.BigEndian.PutUint64(buf[9:17], uint64(delta))
-		} else {
-			if math.IsNaN(fVal) {
-				return "n:NaN", true
-			}
-			binary.BigEndian.PutUint64(buf[1:9], math.Float64bits(normalizeZero(fVal)))
-			binary.BigEndian.PutUint64(buf[9:17], 0)
-		}
-		return string(buf[:]), true
-
-	case catString:
-		return "s:" + val.(string), true
-
-	case catBool:
-		if val.(bool) {
-			return "b:1", true
-		}
-		return "b:0", true
-
-	case catDateTime:
-		t, _ := asTimeUTC(val)
-		var buf [10]byte
-		buf[0] = 't'
-		buf[1] = ':'
-		binary.BigEndian.PutUint64(buf[2:10], uint64(t.UnixMilli()))
-		return string(buf[:]), true
-
-	default:
-		return "", false
-	}
-}
-
 func normalizeZero(f float64) float64 {
 	if f == 0 {
 		return 0
 	}
 	return f
-}
-
-// extractScalarJoinTargets extrae uno o múltiples valores escalares (ej. cuando localField atraviesa un lookup 1-a-N previo).
-func extractScalarJoinTargets(doc bson.M, fieldPath string) []any {
-	val, ok := getNestedValue(doc, fieldPath)
-	if !ok || val == nil {
-		return nil
-	}
-	switch v := val.(type) {
-	case bson.A:
-		out := make([]any, 0, len(v))
-		for _, elem := range v {
-			if _, ok := joinKeyToken(elem); ok {
-				out = append(out, elem)
-			}
-		}
-		return out
-	case []any:
-		out := make([]any, 0, len(v))
-		for _, elem := range v {
-			if _, ok := joinKeyToken(elem); ok {
-				out = append(out, elem)
-			}
-		}
-		return out
-	default:
-		if _, ok := joinKeyToken(val); ok {
-			return []any{val}
-		}
-		return nil
-	}
-}
-
-func (h *ConnectionHandler) executeLookups(budget *queryBudget, finalDocs []bson.M, lookups []LookupClause) error {
-	totalFanout := 0
-	for _, lookupSpec := range lookups {
-		if err := budget.CheckCtx(); err != nil {
-			return err
-		}
-		if err := ValidateUserCollectionName(lookupSpec.FromCollection); err != nil {
-			return fmt.Errorf("%w: invalid lookup collection '%s': %v", errQueryUnauthorized, lookupSpec.FromCollection, err)
-		}
-		if !h.hasPermission(lookupSpec.FromCollection, globalconst.PermissionRead) {
-			return fmt.Errorf("%w: UNAUTHORIZED: You do not have read permission for lookup collection '%s'", errQueryUnauthorized, lookupSpec.FromCollection)
-		}
-
-		if len(finalDocs) == 0 {
-			continue
-		}
-
-		if !h.CollectionManager.CollectionExists(lookupSpec.FromCollection) {
-			for i := range finalDocs {
-				finalDocs[i][lookupSpec.As] = []bson.M{}
-			}
-			continue
-		}
-
-		foreignColStore := h.CollectionManager.GetCollection(lookupSpec.FromCollection)
-
-		// Recolectar todos los valores locales únicos indexados por su token seguro (sin usar map[any] que causa panic).
-		tokenToSampleVal := make(map[string]any)
-		docTokens := make([][]string, len(finalDocs))
-
-		for i := range finalDocs {
-			targets := extractScalarJoinTargets(finalDocs[i], lookupSpec.LocalField)
-			for _, tVal := range targets {
-				if tok, ok := joinKeyToken(tVal); ok {
-					docTokens[i] = append(docTokens[i], tok)
-					if _, exists := tokenToSampleVal[tok]; !exists {
-						tokenToSampleVal[tok] = tVal
-					}
-				}
-			}
-		}
-
-		if len(tokenToSampleVal) == 0 {
-			for i := range finalDocs {
-				finalDocs[i][lookupSpec.As] = []bson.M{}
-			}
-			continue
-		}
-
-		tokenToDocs := make(map[string][]bson.M, len(tokenToSampleVal))
-
-		if lookupSpec.ForeignField == globalconst.ID {
-			neededForeignIDs := make([]string, 0, len(tokenToSampleVal))
-			tokenToID := make(map[string]string, len(tokenToSampleVal))
-			for tok, sampleVal := range tokenToSampleVal {
-				if idStr, isStr := sampleVal.(string); isStr && idStr != "" {
-					tokenToID[tok] = idStr
-					neededForeignIDs = append(neededForeignIDs, idStr)
-				}
-			}
-			fetchedBytes := foreignColStore.GetMany(neededForeignIDs)
-			for tok, fID := range tokenToID {
-				if rawBytes, exists := fetchedBytes[fID]; exists {
-					if err := budget.AddMem(int64(len(rawBytes)*2 + 128)); err != nil {
-						return err
-					}
-					var fDoc bson.M
-					if err := bson.Unmarshal(rawBytes, &fDoc); err == nil && fDoc != nil {
-						tokenToDocs[tok] = []bson.M{fDoc}
-					}
-				}
-			}
-		} else if foreignColStore.HasIndex(lookupSpec.ForeignField) {
-			neededIDsMap := make(map[string]struct{})
-			tokenToForeignIDs := make(map[string][]string, len(tokenToSampleVal))
-
-			for tok, sampleVal := range tokenToSampleVal {
-				fKeys, used, lErr := foreignColStore.LookupContext(budget.ctx, lookupSpec.ForeignField, sampleVal)
-				if lErr != nil {
-					if errors.Is(lErr, context.DeadlineExceeded) || errors.Is(lErr, context.Canceled) {
-						return fmt.Errorf("%w: %v", store.ErrTimeout, lErr)
-					}
-					return lErr
-				}
-				if used && len(fKeys) > 0 {
-					if err := budget.AddMem(int64(len(fKeys)) * 32); err != nil {
-						return err
-					}
-					sort.Strings(fKeys)
-					dedup := make([]string, 0, len(fKeys))
-					for idx, fk := range fKeys {
-						if idx == 0 || fk != fKeys[idx-1] {
-							dedup = append(dedup, fk)
-							neededIDsMap[fk] = struct{}{}
-						}
-					}
-					tokenToForeignIDs[tok] = dedup
-				}
-			}
-
-			neededIDs := make([]string, 0, len(neededIDsMap))
-			for id := range neededIDsMap {
-				neededIDs = append(neededIDs, id)
-			}
-			fetchedBytes := foreignColStore.GetMany(neededIDs)
-			decodedForeign := make(map[string]bson.M, len(fetchedBytes))
-			for id, rawBytes := range fetchedBytes {
-				if err := budget.AddMem(int64(len(rawBytes)*2 + 128)); err != nil {
-					return err
-				}
-				var fDoc bson.M
-				if err := bson.Unmarshal(rawBytes, &fDoc); err == nil && fDoc != nil {
-					decodedForeign[id] = fDoc
-				}
-			}
-
-			for tok, fIDs := range tokenToForeignIDs {
-				matched := make([]bson.M, 0, len(fIDs))
-				for _, id := range fIDs {
-					if fDoc, ok := decodedForeign[id]; ok {
-						matched = append(matched, fDoc)
-					}
-				}
-				tokenToDocs[tok] = matched
-			}
-		} else {
-			// Hash Join seguro en memoria cuando el campo foráneo no tiene índice secundario.
-			var joinMemErr error
-			scanErr := foreignColStore.StreamAllContext(budget.ctx, func(_ string, vBytes []byte) bool {
-				fVal, ok := getRawValue(bson.Raw(vBytes), lookupSpec.ForeignField)
-				if !ok || fVal == nil {
-					return true
-				}
-				tok, ok := joinKeyToken(fVal)
-				if !ok {
-					return true
-				}
-				if _, needed := tokenToSampleVal[tok]; !needed {
-					return true
-				}
-				if err := budget.AddMem(int64(len(vBytes)*2 + 128)); err != nil {
-					joinMemErr = err
-					return false
-				}
-				var fDoc bson.M
-				if err := bson.Unmarshal(vBytes, &fDoc); err == nil && fDoc != nil {
-					tokenToDocs[tok] = append(tokenToDocs[tok], fDoc)
-				}
-				return true
-			})
-			if joinMemErr != nil {
-				return joinMemErr
-			}
-			if scanErr != nil {
-				if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
-					return fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
-				}
-				return scanErr
-			}
-		}
-
-		// Ensamblar resultado 1-a-N como []bson.M (coherente con models.go y encadenable con getNestedValue).
-		for i := range finalDocs {
-			joined := make([]bson.M, 0)
-			seenDocIDs := make(map[string]struct{})
-			for _, tok := range docTokens[i] {
-				for _, fDoc := range tokenToDocs[tok] {
-					if idStr, hasID := fDoc[globalconst.ID].(string); hasID && idStr != "" {
-						if _, dup := seenDocIDs[idStr]; dup {
-							continue
-						}
-						seenDocIDs[idStr] = struct{}{}
-					}
-					totalFanout++
-					if budget != nil && budget.maxFanout > 0 && totalFanout > budget.maxFanout {
-						return fmt.Errorf("%w: lookup fanout exceeded limit (%d joined documents)", store.ErrResourceExhausted, budget.maxFanout)
-					}
-					joined = append(joined, fDoc)
-				}
-			}
-			finalDocs[i][lookupSpec.As] = joined
-		}
-	}
-	return nil
 }
 
 // =========================================================
@@ -3168,6 +2891,9 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 		"stats_available":        statsAvailable,
 		"used_index_merge":       usedIndexMerge,
 		"execution_time":         time.Since(startTime).String(),
+	}
+	if len(query.Lookups) > 0 {
+		explainResult["join_plans"] = h.buildJoinExplainPlans(query.Lookups, 1)
 	}
 
 	return []bson.M{explainResult}, nil

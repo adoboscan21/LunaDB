@@ -652,6 +652,9 @@ func (h *ConnectionHandler) explainHybridSearchQuery(
 		explainResult["ef_search"] = planInfo.effectiveEf
 		explainResult["hybrid_strategy"] = planInfo.strategy
 		explainResult["execution_time"] = time.Since(startTime).String()
+		if len(query.Lookups) > 0 {
+			explainResult["join_plans"] = h.buildJoinExplainPlans(query.Lookups, 1)
+		}
 		return []bson.M{explainResult}, nil
 	}
 
@@ -681,5 +684,8 @@ func (h *ConnectionHandler) explainHybridSearchQuery(
 	explainResult["estimated_postings"] = int64(totalDF)
 	explainResult["hybrid_strategy"] = strategy
 	explainResult["execution_time"] = time.Since(startTime).String()
+	if len(query.Lookups) > 0 {
+		explainResult["join_plans"] = h.buildJoinExplainPlans(query.Lookups, 1)
+	}
 	return []bson.M{explainResult}, nil
 }

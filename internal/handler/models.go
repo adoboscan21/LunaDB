@@ -2,12 +2,20 @@ package handler
 
 import "sync"
 
-// LookupClause defines the structure for a collection join operation.
+// MaxLookupDepth caps nested LookupClause recursion (depth 1 = root lookup, depth 2 = nested lookup).
+const MaxLookupDepth = 2
+
+// LookupClause defines the structure for a collection join operation (1-2 levels deep).
 type LookupClause struct {
-	FromCollection string `bson:"from"`         // The collection to join with
-	LocalField     string `bson:"localField"`   // Field from the input documents
-	ForeignField   string `bson:"foreignField"` // Field from the documents of the "from" collection
-	As             string `bson:"as"`           // The new array field to add to the input documents
+	FromCollection string          `bson:"from" json:"from"`                       // The collection to join with
+	LocalField     string          `bson:"localField" json:"localField"`           // Field from the input documents
+	ForeignField   string          `bson:"foreignField" json:"foreignField"`       // Field from the documents of the "from" collection
+	As             string          `bson:"as" json:"as"`                           // The new array field to add to the input documents
+	Filter         map[string]any  `bson:"filter,omitempty" json:"filter,omitempty"`
+	Projection     []string        `bson:"projection,omitempty" json:"projection,omitempty"`
+	OrderBy        []OrderByClause `bson:"order_by,omitempty" json:"order_by,omitempty"`
+	Limit          *int            `bson:"limit,omitempty" json:"limit,omitempty"`
+	Lookups        []LookupClause  `bson:"lookups,omitempty" json:"lookups,omitempty"`
 }
 
 // UserInfo structure holds user details and permissions.
