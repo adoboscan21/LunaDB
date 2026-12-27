@@ -25,14 +25,15 @@ const maxAdminBodyBytes = 1 << 20 // 1 MiB cap for local admin payloads
 
 // ControlConfig wires the local Unix Domain Socket /admin/* server into engine, transaction, and server hooks.
 type ControlConfig struct {
-	SocketPath        string
-	CheckpointBaseDir string // Optional override; defaults to <DataDir>/tmp
-	DisconnectClients func(drainTimeout time.Duration) int
-	AbortTransactions func() int
-	ActiveTxCount     func() int
-	OnBeforePromote   func(newTerm uint64) error
-	OnAfterPromote    func(newTerm uint64) error
-	OnRepoint         func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
+	SocketPath          string
+	CheckpointBaseDir   string // Optional override; defaults to <DataDir>/tmp
+	DisconnectClients   func(drainTimeout time.Duration) int
+	WaitReplicasDrained func(targetLSN uint64, timeout time.Duration) bool
+	AbortTransactions   func() int
+	ActiveTxCount       func() int
+	OnBeforePromote     func(newTerm uint64) error
+	OnAfterPromote      func(newTerm uint64) error
+	OnRepoint           func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
 }
 
 // ControlServer serves the local 0600 Unix Domain Socket control plane (/admin/*).
@@ -335,6 +336,17 @@ func (cs *ControlServer) handleSuspend(w http.ResponseWriter, r *http.Request) {
 	drainedConns := 0
 	if cs.cfg.DisconnectClients != nil {
 		drainedConns = cs.cfg.DisconnectClients(drainDur)
+	}
+	if reason == "draining" && cs.cfg.WaitReplicasDrained != nil {
+		replDrainWait := drainDur
+		if replDrainWait < 2*time.Second {
+			replDrainWait = 2 * time.Second
+		} else if replDrainWait > 5*time.Second {
+			replDrainWait = 5 * time.Second
+		}
+		if !cs.cfg.WaitReplicasDrained(eng.LastLSN(), replDrainWait) {
+			slog.Warn("Timed out waiting for replicas to drain WAL before /admin/suspend", "target_lsn", eng.LastLSN(), "timeout", replDrainWait)
+		}
 	}
 	if doFlush {
 		if st, sErr := eng.Storage(); sErr == nil {

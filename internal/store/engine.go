@@ -1840,20 +1840,52 @@ func (tb *TrackedBatch) Close() error {
 // ApplyReplRecord applies a received ReplRecord on a live replica, strictly enforcing timeline Term
 // and PrevCRC32C chain continuity (returning ErrReplDivergence to trigger clean snapshot resync on mismatch).
 func (e *Engine) ApplyReplRecord(ctx context.Context, raw []byte) (ReplRecord, error) {
-	return e.applyReplRecordInternal(ctx, raw, false)
+	recs, err := e.applyReplRecordsInternal(ctx, [][]byte{raw}, false)
+	if err != nil {
+		return ReplRecord{}, err
+	}
+	return recs[0], nil
+}
+
+// ApplyReplRecordsBatch atomically validates and applies a contiguous slice of ReplRecords on a live replica,
+// coalescing point mutations (Set/Merge/Delete) into a single SyncDurable Pebble commit while splitting on
+// ReplOpDeleteRange boundaries so semantics match sequential record application exactly.
+func (e *Engine) ApplyReplRecordsBatch(ctx context.Context, rawRecords [][]byte) ([]ReplRecord, error) {
+	return e.applyReplRecordsInternal(ctx, rawRecords, false)
 }
 
 // ApplyReplRecordPITR applies an archived ReplRecord during PITR WAL replay, allowing monotonic Term advancement
 // across historical failovers while still enforcing PrevCRC32C chain integrity.
 func (e *Engine) ApplyReplRecordPITR(ctx context.Context, raw []byte) (ReplRecord, error) {
-	return e.applyReplRecordInternal(ctx, raw, true)
-}
-
-func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowTermAdvance bool) (ReplRecord, error) {
-	rec, err := DecodeReplRecord(raw)
+	recs, err := e.applyReplRecordsInternal(ctx, [][]byte{raw}, true)
 	if err != nil {
 		return ReplRecord{}, err
 	}
+	return recs[0], nil
+}
+
+func replRecordHasDeleteRange(rec ReplRecord) bool {
+	for _, op := range rec.Ops {
+		if op.Kind == ReplOpDeleteRange {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]byte, allowTermAdvance bool) ([]ReplRecord, error) {
+	if len(rawRecords) == 0 {
+		return nil, nil
+	}
+	recs := make([]ReplRecord, len(rawRecords))
+	for i, raw := range rawRecords {
+		rec, err := DecodeReplRecord(raw)
+		if err != nil {
+			return nil, err
+		}
+		recs[i] = rec
+	}
+
 	e.ckptMu.RLock()
 	defer e.ckptMu.RUnlock()
 	e.replCommitMu.Lock()
@@ -1861,155 +1893,196 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 
 	s, err := e.Storage()
 	if err != nil {
-		return ReplRecord{}, err
+		return nil, err
 	}
 
-	localTerm := e.Term()
-	if rec.Term > 0 {
-		if rec.Term < localTerm {
-			return ReplRecord{}, fmt.Errorf("%w: record term %d < local term %d (LSN %d)", ErrReplDivergence, rec.Term, localTerm, rec.LSN)
-		}
-		if rec.Term > localTerm {
-			if !allowTermAdvance {
-				return ReplRecord{}, fmt.Errorf("%w: record term %d > replica local term %d without base snapshot resync", ErrReplDivergence, rec.Term, localTerm)
-			}
-			if err := s.UpdateTerm(rec.Term); err != nil {
-				return ReplRecord{}, err
-			}
-		}
-	}
-
+	simTerm := e.Term()
 	e.replMu.Lock()
-	prevLSN := e.lastLSN.Load()
-	prevCRC := e.lastAppliedReplCRC
+	expectedLSN := e.lastLSN.Load()
+	expectedCRC := e.lastAppliedReplCRC
 	e.replMu.Unlock()
 
-	// Strict idempotency guard (Mandatory Refinement #2): because ReplOpMerge (+1/-1) is non-idempotent if applied twice,
-	// strictly reject any record with rec.LSN <= prevLSN (and MetaRepl/last_lsn commits in the exact same atomic batch below!).
-	if rec.LSN <= prevLSN {
-		return ReplRecord{}, fmt.Errorf("%w: duplicate or already-applied replication LSN %d (current lastLSN %d)", ErrReplDivergence, rec.LSN, prevLSN)
-	}
-	if rec.LSN != prevLSN+1 {
-		return ReplRecord{}, fmt.Errorf("%w: non-contiguous replication LSN %d (expected %d)", ErrReplDivergence, rec.LSN, prevLSN+1)
-	}
-	if prevCRC != 0 && rec.PrevCRC32C != 0 && rec.PrevCRC32C != prevCRC {
-		return ReplRecord{}, fmt.Errorf("%w: PrevCRC32C mismatch at LSN %d (expected 0x%08x, got 0x%08x)", ErrReplDivergence, rec.LSN, prevCRC, rec.PrevCRC32C)
+	// Validate every record in the batch up front before mutating storage or Term.
+	for _, rec := range recs {
+		if rec.Term > 0 {
+			if rec.Term < simTerm {
+				return nil, fmt.Errorf("%w: record term %d < local term %d (LSN %d)", ErrReplDivergence, rec.Term, simTerm, rec.LSN)
+			}
+			if rec.Term > simTerm {
+				if !allowTermAdvance {
+					return nil, fmt.Errorf("%w: record term %d > replica local term %d without base snapshot resync", ErrReplDivergence, rec.Term, simTerm)
+				}
+				simTerm = rec.Term
+			}
+		}
+		// Strict idempotency guard (Mandatory Refinement #2): because ReplOpMerge (+1/-1) is non-idempotent if applied twice,
+		// strictly reject any record with rec.LSN <= expectedLSN (and MetaRepl/last_lsn commits in the exact same atomic batch below!).
+		if rec.LSN <= expectedLSN {
+			return nil, fmt.Errorf("%w: duplicate or already-applied replication LSN %d (current lastLSN %d)", ErrReplDivergence, rec.LSN, expectedLSN)
+		}
+		if rec.LSN != expectedLSN+1 {
+			return nil, fmt.Errorf("%w: non-contiguous replication LSN %d (expected %d)", ErrReplDivergence, rec.LSN, expectedLSN+1)
+		}
+		if expectedCRC != 0 && rec.PrevCRC32C != 0 && rec.PrevCRC32C != expectedCRC {
+			return nil, fmt.Errorf("%w: PrevCRC32C mismatch at LSN %d (expected 0x%08x, got 0x%08x)", ErrReplDivergence, rec.LSN, expectedCRC, rec.PrevCRC32C)
+		}
+		expectedLSN = rec.LSN
+		expectedCRC = rec.CRC32C
 	}
 
-	b := s.NewBatch(false)
-	defer b.Close()
+	commitChunk := func(startIdx, endIdx int) error {
+		firstRec := recs[startIdx]
+		lastRec := recs[endIdx-1]
+		if allowTermAdvance && firstRec.Term > e.Term() {
+			if err := s.UpdateTerm(firstRec.Term); err != nil {
+				return err
+			}
+		}
 
-	var touchedVecKeys [][]byte
-	clearVecAll := false
-	var touchedDocKeys [][]byte
-	var clearDocCols []uint32
-	clearDocAll := false
-	for _, op := range rec.Ops {
-		switch op.Kind {
-		case ReplOpSet:
-			if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
-				touchedVecKeys = append(touchedVecKeys, op.Key)
-			} else if e.docCache != nil && len(op.Key) >= 6 && op.Key[0] == storage.NSData {
-				touchedDocKeys = append(touchedDocKeys, op.Key)
-			}
-			if err := b.Set(op.Key, op.Value); err != nil {
-				return ReplRecord{}, err
-			}
-		case ReplOpMerge:
-			if err := b.Merge(op.Key, op.Value); err != nil {
-				return ReplRecord{}, err
-			}
-		case ReplOpDelete:
-			if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
-				touchedVecKeys = append(touchedVecKeys, op.Key)
-			} else if e.docCache != nil && len(op.Key) >= 6 && op.Key[0] == storage.NSData {
-				touchedDocKeys = append(touchedDocKeys, op.Key)
-			}
-			if err := b.Delete(op.Key); err != nil {
-				return ReplRecord{}, err
-			}
-		case ReplOpDeleteRange:
-			if (len(op.Key) == 0 || op.Key[0] <= storage.NSVector) && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
-				clearVecAll = true
-			}
-			if e.docCache != nil && !clearDocAll && (len(op.Key) == 0 || op.Key[0] <= storage.NSData) && (len(op.Value) == 0 || op.Value[0] >= storage.NSData) {
-				if colID, ok := parseExactCollectionDataRange(op.Key, op.Value); ok {
-					clearDocCols = append(clearDocCols, colID)
-				} else {
-					clearDocAll = true
+		b := s.NewBatch(false)
+		defer b.Close()
+
+		var touchedVecKeys [][]byte
+		clearVecAll := false
+		var touchedDocKeys [][]byte
+		var clearDocCols []uint32
+		clearDocAll := false
+		for i := startIdx; i < endIdx; i++ {
+			for _, op := range recs[i].Ops {
+				switch op.Kind {
+				case ReplOpSet:
+					if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
+						touchedVecKeys = append(touchedVecKeys, op.Key)
+					} else if e.docCache != nil && len(op.Key) >= 6 && op.Key[0] == storage.NSData {
+						touchedDocKeys = append(touchedDocKeys, op.Key)
+					}
+					if err := b.Set(op.Key, op.Value); err != nil {
+						return err
+					}
+				case ReplOpMerge:
+					if err := b.Merge(op.Key, op.Value); err != nil {
+						return err
+					}
+				case ReplOpDelete:
+					if len(op.Key) >= 10 && op.Key[0] == storage.NSVector {
+						touchedVecKeys = append(touchedVecKeys, op.Key)
+					} else if e.docCache != nil && len(op.Key) >= 6 && op.Key[0] == storage.NSData {
+						touchedDocKeys = append(touchedDocKeys, op.Key)
+					}
+					if err := b.Delete(op.Key); err != nil {
+						return err
+					}
+				case ReplOpDeleteRange:
+					if (len(op.Key) == 0 || op.Key[0] <= storage.NSVector) && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
+						clearVecAll = true
+					}
+					if e.docCache != nil && !clearDocAll && (len(op.Key) == 0 || op.Key[0] <= storage.NSData) && (len(op.Value) == 0 || op.Value[0] >= storage.NSData) {
+						if colID, ok := parseExactCollectionDataRange(op.Key, op.Value); ok {
+							clearDocCols = append(clearDocCols, colID)
+						} else {
+							clearDocAll = true
+						}
+					}
+					if err := b.DeleteRange(op.Key, op.Value); err != nil {
+						return err
+					}
 				}
 			}
-			if err := b.DeleteRange(op.Key, op.Value); err != nil {
-				return ReplRecord{}, err
+		}
+
+		invalidateReplDocCache := func() {
+			if e.docCache == nil {
+				return
+			}
+			if clearDocAll {
+				e.docCache.Clear()
+				return
+			}
+			for _, colID := range clearDocCols {
+				e.docCache.InvalidateCollection(colID)
+			}
+			for _, dk := range touchedDocKeys {
+				e.docCache.InvalidateKey(dk)
 			}
 		}
-	}
-	invalidateReplDocCache := func() {
-		if e.docCache == nil {
-			return
+		if clearVecAll {
+			e.vecCache.Clear()
+		} else {
+			for _, vk := range touchedVecKeys {
+				e.vecCache.DeleteKey(vk)
+			}
 		}
-		if clearDocAll {
-			e.docCache.Clear()
-			return
+		e.docCache.BeginWrite()
+		invalidateReplDocCache()
+		// Persist a bounded hot window of ReplRecords in NSRepl (0x05) on live replicas so that if this replica is
+		// promoted to a new Term primary, Change Stream consumers resuming from pre-failover Term N-1 resume_tokens
+		// and sibling replicas catching up incrementally find contiguous WAL records without data loss or gaps.
+		if !allowTermAdvance && e.replEnabled.Load() {
+			for i := startIdx; i < endIdx; i++ {
+				if err := b.Set(storage.EncodeReplKey(recs[i].LSN), rawRecords[i]); err != nil {
+					invalidateReplDocCache()
+					e.docCache.EndWrite()
+					return err
+				}
+			}
+			const replicaHotWindowRecords uint64 = 4096
+			if lastRec.LSN > replicaHotWindowRecords && (lastRec.LSN/128 > firstRec.LSN/128 || lastRec.LSN%128 == 0) {
+				pruneEnd := lastRec.LSN - replicaHotWindowRecords
+				if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
+					invalidateReplDocCache()
+					e.docCache.EndWrite()
+					return err
+				}
+			}
 		}
-		for _, colID := range clearDocCols {
-			e.docCache.InvalidateCollection(colID)
-		}
-		for _, dk := range touchedDocKeys {
-			e.docCache.InvalidateKey(dk)
-		}
-	}
-	if clearVecAll {
-		e.vecCache.Clear()
-	} else {
-		for _, vk := range touchedVecKeys {
-			e.vecCache.DeleteKey(vk)
-		}
-	}
-	e.docCache.BeginWrite()
-	invalidateReplDocCache()
-	// Persist a bounded hot window of ReplRecords in NSRepl (0x05) on live replicas so that if this replica is
-	// promoted to a new Term primary, Change Stream consumers resuming from pre-failover Term N-1 resume_tokens
-	// and sibling replicas catching up incrementally find contiguous WAL records without data loss or gaps.
-	if !allowTermAdvance && e.replEnabled.Load() {
-		if err := b.Set(storage.EncodeReplKey(rec.LSN), raw); err != nil {
+		var lsnBuf [8]byte
+		binary.BigEndian.PutUint64(lsnBuf[:], lastRec.LSN)
+		if err := b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:]); err != nil {
 			invalidateReplDocCache()
 			e.docCache.EndWrite()
-			return ReplRecord{}, err
+			return err
 		}
-		const replicaHotWindowRecords uint64 = 4096
-		if rec.LSN > replicaHotWindowRecords && rec.LSN%128 == 0 {
-			pruneEnd := rec.LSN - replicaHotWindowRecords
-			if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
-				invalidateReplDocCache()
-				e.docCache.EndWrite()
-				return ReplRecord{}, err
+		if err := b.Commit(ctx, storage.SyncDurable); err != nil {
+			invalidateReplDocCache()
+			e.docCache.EndWrite()
+			return err
+		}
+		invalidateReplDocCache()
+		e.docCache.EndWrite()
+		e.replMu.Lock()
+		e.lastLSN.Store(lastRec.LSN)
+		e.assignedLSN = lastRec.LSN
+		e.lastAppliedReplCRC = lastRec.CRC32C
+		e.lastEncodedReplCRC = lastRec.CRC32C
+		e.replMu.Unlock()
+		if lastRec.LSN >= e.nextSeq.Load() {
+			e.nextSeq.Store(lastRec.LSN + 1)
+		}
+		return nil
+	}
+
+	curTerm := e.Term()
+	chunkStart := 0
+	for i := 0; i < len(recs); i++ {
+		mustIsolate := replRecordHasDeleteRange(recs[i]) || (allowTermAdvance && recs[i].Term > curTerm)
+		if mustIsolate {
+			if i > chunkStart {
+				if err := commitChunk(chunkStart, i); err != nil {
+					return nil, err
+				}
 			}
+			if err := commitChunk(i, i+1); err != nil {
+				return nil, err
+			}
+			curTerm = recs[i].Term
+			chunkStart = i + 1
 		}
 	}
-	var lsnBuf [8]byte
-	binary.BigEndian.PutUint64(lsnBuf[:], rec.LSN)
-	if err := b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:]); err != nil {
-		invalidateReplDocCache()
-		e.docCache.EndWrite()
-		return ReplRecord{}, err
-	}
-	if err := b.Commit(ctx, storage.SyncDurable); err != nil {
-		invalidateReplDocCache()
-		e.docCache.EndWrite()
-		return ReplRecord{}, err
-	}
-	invalidateReplDocCache()
-	e.docCache.EndWrite()
-	e.replMu.Lock()
-	e.lastLSN.Store(rec.LSN)
-	e.assignedLSN = rec.LSN
-	e.lastAppliedReplCRC = rec.CRC32C
-	e.lastEncodedReplCRC = rec.CRC32C
-	e.replMu.Unlock()
-	if rec.LSN >= e.nextSeq.Load() {
-		e.nextSeq.Store(rec.LSN + 1)
+	if chunkStart < len(recs) {
+		if err := commitChunk(chunkStart, len(recs)); err != nil {
+			return nil, err
+		}
 	}
 	e.BroadcastWatchers()
-	return rec, nil
+	return recs, nil
 }

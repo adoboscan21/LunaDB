@@ -398,3 +398,109 @@ func TestGroupCommit_ConcurrentTrackedBatchesContiguousLSNAndCRC(t *testing.T) {
 		t.Fatal("unreachable")
 	}
 }
+
+func TestApplyReplRecordsBatch_AtomicCoalesce_DeleteRangeSplit_AndDivergence(t *testing.T) {
+	dir := t.TempDir()
+	opts := testEngineOptions(dir)
+	opts.ReplicationEnabled = true
+	opts.Role = RoleReplica
+	if err := InitEngine(opts); err != nil {
+		t.Fatalf("InitEngine: %v", err)
+	}
+	defer func() { _ = CloseEngine() }()
+	eng := GetEngine()
+
+	// Build contiguous records 1..5 where record 3 contains a DeleteRange (must split cleanly).
+	var rawBatch [][]byte
+	var prevCRC uint32
+	for lsn := uint64(1); lsn <= 5; lsn++ {
+		var ops []ReplOp
+		switch lsn {
+		case 1:
+			ops = []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k1"), Value: []byte("v1")}}
+		case 2:
+			ops = []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k2"), Value: []byte("v2")}}
+		case 3:
+			ops = []ReplOp{{
+				Kind:  ReplOpDeleteRange,
+				Key:   storage.EncodeDocKey(1, "k1"),
+				Value: storage.EncodeDocKey(1, "k2"),
+			}}
+		case 4:
+			ops = []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k1"), Value: []byte("v1-after")}}
+		case 5:
+			ops = []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k3"), Value: []byte("v3")}}
+		}
+		raw, crc := EncodeReplRecordWithCRC(ReplRecord{
+			Term:          1,
+			LSN:           lsn,
+			TimestampNano: int64(lsn),
+			PrevCRC32C:    prevCRC,
+			Ops:           ops,
+		})
+		rawBatch = append(rawBatch, raw)
+		prevCRC = crc
+	}
+
+	recs, err := eng.ApplyReplRecordsBatch(context.Background(), rawBatch)
+	if err != nil {
+		t.Fatalf("ApplyReplRecordsBatch failed: %v", err)
+	}
+	if len(recs) != 5 || eng.LastLSN() != 5 {
+		t.Fatalf("expected 5 records applied and lastLSN=5, got len=%d lastLSN=%d", len(recs), eng.LastLSN())
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		t.Fatalf("Storage: %v", err)
+	}
+	checkVal := func(id, want string, wantFound bool) {
+		t.Helper()
+		val, found, gErr := st.Get(context.Background(), storage.EncodeDocKey(1, id))
+		if gErr != nil || found != wantFound || (wantFound && string(val) != want) {
+			t.Fatalf("key %s mismatch: found=%v (want %v) val=%q (want %q) err=%v", id, found, wantFound, string(val), want, gErr)
+		}
+	}
+	checkVal("k1", "v1-after", true)
+	checkVal("k2", "v2", true)
+	checkVal("k3", "v3", true)
+	// Confirm NSRepl persisted all 5 records on the live replica for failover resumption.
+	for lsn := uint64(1); lsn <= 5; lsn++ {
+		if _, found, gErr := st.Get(context.Background(), storage.EncodeReplKey(lsn)); gErr != nil || !found {
+			t.Fatalf("expected replica NSRepl record at LSN %d (found=%v err=%v)", lsn, found, gErr)
+		}
+	}
+
+	// Divergence check: non-contiguous LSN inside a batch must reject atomically BEFORE mutating state.
+	raw6, _ := EncodeReplRecordWithCRC(ReplRecord{
+		Term: 1, LSN: 6, PrevCRC32C: prevCRC,
+		Ops: []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k6"), Value: []byte("should-not-apply")}},
+	})
+	raw8, _ := EncodeReplRecordWithCRC(ReplRecord{
+		Term: 1, LSN: 8, PrevCRC32C: prevCRC,
+		Ops: []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k8"), Value: []byte("gap")}},
+	})
+	if _, err := eng.ApplyReplRecordsBatch(context.Background(), [][]byte{raw6, raw8}); !errors.Is(err, ErrReplDivergence) {
+		t.Fatalf("expected ErrReplDivergence on LSN gap in batch, got %v", err)
+	}
+	if eng.LastLSN() != 5 {
+		t.Fatalf("expected lastLSN to remain 5 after rejected batch, got %d", eng.LastLSN())
+	}
+	checkVal("k6", "", false)
+
+	// Bad PrevCRC32C inside batch must also reject atomically.
+	raw6Good, _ := EncodeReplRecordWithCRC(ReplRecord{
+		Term: 1, LSN: 6, PrevCRC32C: prevCRC,
+		Ops: []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k6"), Value: []byte("v6")}},
+	})
+	raw7BadCRC, _ := EncodeReplRecordWithCRC(ReplRecord{
+		Term: 1, LSN: 7, PrevCRC32C: prevCRC ^ 0xDEADBEEF,
+		Ops: []ReplOp{{Kind: ReplOpSet, Key: storage.EncodeDocKey(1, "k7"), Value: []byte("bad-crc")}},
+	})
+	if _, err := eng.ApplyReplRecordsBatch(context.Background(), [][]byte{raw6Good, raw7BadCRC}); !errors.Is(err, ErrReplDivergence) {
+		t.Fatalf("expected ErrReplDivergence on PrevCRC32C mismatch in batch, got %v", err)
+	}
+	if eng.LastLSN() != 5 {
+		t.Fatalf("expected lastLSN to remain 5 after bad CRC batch, got %d", eng.LastLSN())
+	}
+	checkVal("k6", "", false)
+}

@@ -160,6 +160,7 @@ type Server struct {
 	sem            chan struct{}
 	connsMu        sync.Mutex
 	activeConn     map[net.Conn]struct{}
+	replConn       map[net.Conn]struct{}
 	connWG         sync.WaitGroup
 	closing        atomic.Bool
 	acceptDone     chan struct{}
@@ -178,6 +179,7 @@ func NewServer(cfg config.Config, cm *store.CollectionManager, tm *store.Transac
 		listener:   listener,
 		sem:        make(chan struct{}, maxConns),
 		activeConn: make(map[net.Conn]struct{}),
+		replConn:   make(map[net.Conn]struct{}),
 		acceptDone: make(chan struct{}),
 	}
 }
@@ -273,6 +275,7 @@ func (s *Server) serveConn(rawConn net.Conn) {
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.activeConn, rawConn)
+		delete(s.replConn, rawConn)
 		s.connsMu.Unlock()
 		<-s.sem
 		s.connWG.Done()
@@ -338,16 +341,41 @@ func (s *Server) serveConn(rawConn net.Conn) {
 		WriteTimeout: s.cfg.WriteTimeout,
 		IdleTimeout:  s.cfg.IdleTimeout,
 	}
-	h.ReplStreamer = s.getReplStreamer()
+	if baseStreamer := s.getReplStreamer(); baseStreamer != nil {
+		h.ReplStreamer = func(streamConn net.Conn, fromLSN uint64, replicaID string) error {
+			s.connsMu.Lock()
+			s.replConn[rawConn] = struct{}{}
+			s.connsMu.Unlock()
+			defer func() {
+				s.connsMu.Lock()
+				delete(s.replConn, rawConn)
+				s.connsMu.Unlock()
+			}()
+			return baseStreamer(streamConn, fromLSN, replicaID)
+		}
+	}
 	h.HandleConnection(conn)
 	handler.PutConnectionHandlerToPool(h)
 }
 
 // DisconnectAllClients closes all active client sockets (used by /admin/suspend to drain active sessions).
+// During graceful failover draining (reason == "draining"), active replication stream sockets are preserved
+// so replicas can catch up to the final primary LSN before promotion.
 func (s *Server) DisconnectAllClients(drainTimeout time.Duration) int {
+	preserveRepl := false
+	if eng := store.GetEngine(); eng != nil {
+		if susp, reason, _ := eng.IsSuspended(); susp && reason == "draining" {
+			preserveRepl = true
+		}
+	}
 	s.connsMu.Lock()
 	conns := make([]net.Conn, 0, len(s.activeConn))
 	for c := range s.activeConn {
+		if preserveRepl {
+			if _, isRepl := s.replConn[c]; isRepl {
+				continue
+			}
+		}
 		conns = append(conns, c)
 	}
 	s.connsMu.Unlock()
@@ -365,7 +393,15 @@ func (s *Server) DisconnectAllClients(drainTimeout time.Duration) int {
 	deadline := time.Now().Add(drainTimeout)
 	for time.Now().Before(deadline) {
 		s.connsMu.Lock()
-		rem := len(s.activeConn)
+		rem := 0
+		for c := range s.activeConn {
+			if preserveRepl {
+				if _, isRepl := s.replConn[c]; isRepl {
+					continue
+				}
+			}
+			rem++
+		}
 		s.connsMu.Unlock()
 		if rem == 0 {
 			break
@@ -773,8 +809,9 @@ func main() {
 	adminCtrl, err := admin.StartControlServer(admin.ControlConfig{
 		SocketPath:        cfg.AdminSocket,
 		CheckpointBaseDir: cfg.CheckpointBaseDir,
-		DisconnectClients: srv.DisconnectAllClients,
-		AbortTransactions: transactionManager.AbortAllActiveCount,
+		DisconnectClients:   srv.DisconnectAllClients,
+		WaitReplicasDrained: replMgr.WaitReplicasCaughtUp,
+		AbortTransactions:   transactionManager.AbortAllActiveCount,
 		ActiveTxCount:     transactionManager.ActiveCount,
 		OnBeforePromote: func(_ uint64) error {
 			replicaMu.Lock()

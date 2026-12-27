@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"encoding/xml"
 	"errors"
@@ -906,5 +907,286 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 	}
 	if _, hasAuth := colConverged.Get("authoritative_term2"); !hasAuth {
 		t.Fatalf("expected authoritative_term2 record after timeline resync!")
+	}
+}
+
+func TestReplicaClient_BatchApplyAndDrainingCatchUp(t *testing.T) {
+	// 1. Unit-verify WaitReplicasCaughtUp wakes connected replicas and waits until ACK reaches targetLSN.
+	mgr := NewManager("async", 2*time.Second, "")
+	defer mgr.Close()
+	sess := &replicaSession{id: "rep-drain-1", notifyCh: make(chan struct{}, 1)}
+	sess.appliedLSN.Store(10)
+	mgr.mu.Lock()
+	mgr.replicas[sess.id] = sess
+	mgr.mu.Unlock()
+
+	if mgr.WaitReplicasCaughtUp(25, 40*time.Millisecond) {
+		t.Fatal("expected WaitReplicasCaughtUp to return false while replica is behind targetLSN")
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- mgr.WaitReplicasCaughtUp(25, 2*time.Second)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-sess.notifyCh:
+	default:
+		t.Fatal("expected WaitReplicasCaughtUp to signal replica notifyCh")
+	}
+	sess.appliedLSN.Store(25)
+	mgr.mu.Lock()
+	mgr.ackCond.Broadcast()
+	mgr.mu.Unlock()
+	if !<-done {
+		t.Fatal("expected WaitReplicasCaughtUp to return true once replica ACKed targetLSN")
+	}
+
+	// 2. Verify server allows HELLO + AUTH + REPL_STREAM during Suspend("draining") while blocking regular commands.
+	srvDir := t.TempDir()
+	srvOpts := storage.DefaultPebbleOptions(srvDir)
+	if err := store.InitEngine(store.EngineOptions{
+		DataDir:            srvDir,
+		CacheSizeBytes:     srvOpts.CacheSizeBytes,
+		MemTableSizeBytes:  srvOpts.MemTableSizeBytes,
+		MaxOpenFiles:       srvOpts.MaxOpenFiles,
+		MemoryProfile:      "balanced",
+		Role:               store.RolePrimary,
+		ReplicationEnabled: true,
+	}); err != nil {
+		t.Fatalf("InitEngine server: %v", err)
+	}
+	srvCM := store.NewCollectionManager()
+	_ = srvCM.InitializeFromDisk()
+	pwHash, _ := handler.HashPassword("drainpass")
+	uBytes, _ := bson.Marshal(handler.UserInfo{
+		Username:     "drainrepl",
+		PasswordHash: pwHash,
+		Permissions:  map[string]string{globalconst.SystemCollectionName: globalconst.PermissionWrite},
+	})
+	if err := srvCM.GetCollection(globalconst.SystemCollectionName).Insert(globalconst.UserPrefix+"drainrepl", uBytes); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	store.GetEngine().Suspend("draining")
+
+	certDir := t.TempDir()
+	certPath := filepath.Join(certDir, "server.crt")
+	keyPath := filepath.Join(certDir, "server.key")
+	tlsCert := generateReplTestCert(t, certPath, keyPath)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	streamStarted := make(chan uint64, 1)
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			srvWG.Add(1)
+			go func(conn net.Conn) {
+				defer srvWG.Done()
+				h := handler.GetConnectionHandlerFromPool(srvCM, nil, nil, conn)
+				h.ReplStreamer = func(sc net.Conn, fromLSN uint64, _ string) error {
+					streamStarted <- fromLSN
+					return nil
+				}
+				h.HandleConnection(conn)
+				handler.PutConnectionHandlerToPool(h)
+			}(c)
+		}
+	}()
+
+	pemBytes, _ := os.ReadFile(certPath)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pemBytes)
+	helloReq, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer conn.Close()
+
+	// HELLO + AUTH + CmdReplStream MUST succeed during Suspend("draining")!
+	_ = protocol.WriteHelloCommand(conn, helloReq)
+	if st, msg, _, rErr := protocol.ReadResponse(conn); rErr != nil || st != protocol.StatusOk {
+		t.Fatalf("HELLO during draining failed: status=%v msg=%q err=%v", st, msg, rErr)
+	}
+	_ = protocol.WriteAuthenticateCommand(conn, "drainrepl", "drainpass")
+	if st, msg, _, rErr := protocol.ReadResponse(conn); rErr != nil || st != protocol.StatusOk {
+		t.Fatalf("AUTH during draining failed: status=%v msg=%q err=%v", st, msg, rErr)
+	}
+	_ = protocol.WriteReplStreamCommand(conn, 42, "rep-drain-test")
+	if st, msg, _, rErr := protocol.ReadResponse(conn); rErr != nil || st != protocol.StatusOk {
+		t.Fatalf("REPL_STREAM during draining failed: status=%v msg=%q err=%v", st, msg, rErr)
+	}
+	select {
+	case gotLSN := <-streamStarted:
+		if gotLSN != 42 {
+			t.Fatalf("expected fromLSN=42, got %d", gotLSN)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for draining REPL_STREAM handler")
+	}
+
+	// Normal client commands MUST still be rejected during Suspend("draining")!
+	conn2, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Dial conn2: %v", err)
+	}
+	defer conn2.Close()
+	_ = protocol.WriteHelloCommand(conn2, helloReq)
+	if st, msg, _, rErr := protocol.ReadResponse(conn2); rErr != nil || st != protocol.StatusOk {
+		t.Fatalf("HELLO conn2 during draining failed: status=%v msg=%q err=%v", st, msg, rErr)
+	}
+	_ = protocol.WriteAuthenticateCommand(conn2, "drainrepl", "drainpass")
+	if st, msg, _, rErr := protocol.ReadResponse(conn2); rErr != nil || st != protocol.StatusOk {
+		t.Fatalf("AUTH conn2 during draining failed: status=%v msg=%q err=%v", st, msg, rErr)
+	}
+	_ = protocol.WriteCollectionListCommand(conn2)
+	if st, _, _, rErr := protocol.ReadResponse(conn2); rErr != nil || st == protocol.StatusOk {
+		t.Fatalf("expected regular command to be rejected during draining, got status=%v err=%v", st, rErr)
+	}
+	_ = conn.Close()
+	_ = conn2.Close()
+	_ = ln.Close()
+	srvWG.Wait()
+	_ = store.CloseEngine()
+
+	// 3. End-to-end verify ReplicaClient greedily coalesces pipelined ReplFrameRecord frames into a single ACK.
+	repDir := t.TempDir()
+	repOpts := storage.DefaultPebbleOptions(repDir)
+	if err := store.InitEngine(store.EngineOptions{
+		DataDir:            repDir,
+		CacheSizeBytes:     repOpts.CacheSizeBytes,
+		MemTableSizeBytes:  repOpts.MemTableSizeBytes,
+		MaxOpenFiles:       repOpts.MaxOpenFiles,
+		MemoryProfile:      "balanced",
+		Role:               store.RoleReplica,
+		ReplicationEnabled: true,
+	}); err != nil {
+		t.Fatalf("InitEngine replica: %v", err)
+	}
+	defer func() { _ = store.CloseEngine() }()
+	repClusterID := store.GetEngine().ClusterID()
+
+	batchLN, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("batch tls.Listen: %v", err)
+	}
+	defer batchLN.Close()
+
+	ackedLSNs := make(chan uint64, 8)
+	var mockWG sync.WaitGroup
+	mockWG.Add(1)
+	go func() {
+		defer mockWG.Done()
+		c, aErr := batchLN.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		// Consume HELLO
+		if _, err := protocol.ReadCommandType(c); err != nil {
+			return
+		}
+		_, _ = protocol.ReadHelloCommand(c)
+		shBytes, _ := bson.Marshal(protocol.ServerHello{
+			ProtocolVersion: 3,
+			ServerVersion:   "3.2.0",
+			Term:            1,
+			ClusterID:       repClusterID,
+			Capabilities:    protocol.ServerCapabilitiesV3,
+		})
+		_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", shBytes)
+		// Consume AUTH
+		if _, err := protocol.ReadCommandType(c); err != nil {
+			return
+		}
+		_, _, _ = protocol.ReadAuthenticateCommand(c)
+		_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", nil)
+		// Consume REPL_STREAM
+		if _, err := protocol.ReadCommandType(c); err != nil {
+			return
+		}
+		_, _, _ = protocol.ReadReplStreamCommand(c)
+		_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", nil)
+
+		// Blast 5 contiguous ReplFrameRecord frames in one contiguous TCP write!
+		var wire []byte
+		var prevCRC uint32
+		for lsn := uint64(1); lsn <= 5; lsn++ {
+			raw, crc := store.EncodeReplRecordWithCRC(store.ReplRecord{
+				Term:          1,
+				LSN:           lsn,
+				TimestampNano: int64(lsn),
+				PrevCRC32C:    prevCRC,
+				Ops:           []store.ReplOp{{Kind: store.ReplOpSet, Key: storage.EncodeDocKey(1, fmt.Sprintf("b%d", lsn)), Value: []byte("ok")}},
+			})
+			prevCRC = crc
+			wire = append(wire, protocol.ReplFrameRecord)
+			var hdr [12]byte
+			binary.LittleEndian.PutUint64(hdr[0:8], lsn)
+			binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(raw)))
+			wire = append(wire, hdr[:]...)
+			wire = append(wire, raw...)
+		}
+		_, _ = c.Write(wire)
+		for {
+			var ack [9]byte
+			if _, rErr := readFull(c, ack[:]); rErr != nil {
+				return
+			}
+			if ack[0] == protocol.ReplAckApplied {
+				ackedLSNs <- binary.LittleEndian.Uint64(ack[1:9])
+			}
+		}
+	}()
+
+	rc := NewReplicaClient(ReplicaClientConfig{
+		PrimaryAddr: batchLN.Addr().String(),
+		Username:    "drainrepl",
+		Password:    "drainpass",
+		CertPath:    certPath,
+		ServerName:  "localhost",
+		ReplicaID:   "rep-batch-test",
+	}, nil)
+	rc.Start()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && store.GetEngine().LastLSN() < 5 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	rc.Close()
+	_ = batchLN.Close()
+	mockWG.Wait()
+	if got := store.GetEngine().LastLSN(); got != 5 {
+		t.Fatalf("expected replica LastLSN=5 after pipelined batch apply, got %d", got)
+	}
+	close(ackedLSNs)
+	var lastAck uint64
+	for a := range ackedLSNs {
+		lastAck = a
+	}
+	if lastAck != 5 {
+		t.Fatalf("expected replica to ACK LSN 5, got %d", lastAck)
 	}
 }

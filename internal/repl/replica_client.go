@@ -391,41 +391,76 @@ func (rc *ReplicaClient) runOnce() error {
 			}
 
 		case protocol.ReplFrameRecord:
-			var hdr [12]byte
-			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			const maxBatchRecords = 128
+			const maxBatchBytes = 4 << 20
+			readRecordFrame := func() (uint64, []byte, error) {
+				var hdr [12]byte
+				if _, err := io.ReadFull(br, hdr[:]); err != nil {
+					return 0, nil, err
+				}
+				lsn := binary.LittleEndian.Uint64(hdr[0:8])
+				recLen := binary.LittleEndian.Uint32(hdr[8:12])
+				recBytes := make([]byte, recLen)
+				if _, err := io.ReadFull(br, recBytes); err != nil {
+					return 0, nil, err
+				}
+				return lsn, recBytes, nil
+			}
+
+			lsn, recBytes, err := readRecordFrame()
+			if err != nil {
 				return err
 			}
-			lsn := binary.LittleEndian.Uint64(hdr[0:8])
-			recLen := binary.LittleEndian.Uint32(hdr[8:12])
-			recBytes := make([]byte, recLen)
-			if _, err := io.ReadFull(br, recBytes); err != nil {
-				return err
+			batchLSNs := make([]uint64, 1, 16)
+			batchRaw := make([][]byte, 1, 16)
+			batchLSNs[0] = lsn
+			batchRaw[0] = recBytes
+			batchBytes := len(recBytes)
+
+			// Greedily coalesce additional ReplFrameRecord frames already buffered in br
+			// (zero added latency when idle, up to 128x fewer fsyncs under primary group-commit bursts).
+			for len(batchRaw) < maxBatchRecords && batchBytes < maxBatchBytes && br.Buffered() > 0 {
+				peek, pErr := br.Peek(1)
+				if pErr != nil || peek[0] != protocol.ReplFrameRecord {
+					break
+				}
+				_, _ = br.ReadByte()
+				nextLSN, nextRaw, rErr := readRecordFrame()
+				if rErr != nil {
+					return rErr
+				}
+				batchLSNs = append(batchLSNs, nextLSN)
+				batchRaw = append(batchRaw, nextRaw)
+				batchBytes += len(nextRaw)
 			}
+
 			eng = store.GetEngine()
 			if eng == nil {
 				return store.ErrEngineClosed
 			}
-			rec, err := eng.ApplyReplRecord(context.Background(), recBytes)
+			recs, err := eng.ApplyReplRecordsBatch(context.Background(), batchRaw)
 			if err != nil {
 				if errors.Is(err, store.ErrReplDivergence) {
 					rc.forceSnapshot.Store(true)
 				}
-				return fmt.Errorf("failed to apply ReplRecord LSN %d: %w", lsn, err)
+				return fmt.Errorf("failed to apply ReplRecord batch [%d..%d]: %w", batchLSNs[0], batchLSNs[len(batchLSNs)-1], err)
 			}
 
 			// Detect catalog mutations (NSMeta/MetaCatalog) and _system mutations (colID=0)
 			touchedCatalog := false
 			touchedSystem := false
-			for _, op := range rec.Ops {
-				if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaCatalog {
-					touchedCatalog = true
-				}
-				if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaSequence {
-					touchedSystem = true
-				}
-				if len(op.Key) >= 5 && op.Key[0] == storage.NSData {
-					if binary.BigEndian.Uint32(op.Key[1:5]) == 0 {
+			for _, rec := range recs {
+				for _, op := range rec.Ops {
+					if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaCatalog {
+						touchedCatalog = true
+					}
+					if len(op.Key) >= 2 && op.Key[0] == storage.NSMeta && op.Key[1] == storage.MetaSequence {
 						touchedSystem = true
+					}
+					if len(op.Key) >= 5 && op.Key[0] == storage.NSData {
+						if binary.BigEndian.Uint32(op.Key[1:5]) == 0 {
+							touchedSystem = true
+						}
 					}
 				}
 			}
@@ -435,9 +470,10 @@ func (rc *ReplicaClient) runOnce() error {
 			if touchedSystem && rc.cfg.OnAuthInvalidated != nil {
 				rc.cfg.OnAuthInvalidated()
 			}
-			rc.appliedLSN.Store(lsn)
-			obs.Global.ReplRecordsApplied.Add(1)
-			if err := sendAck(lsn); err != nil {
+			lastLSN := batchLSNs[len(batchLSNs)-1]
+			rc.appliedLSN.Store(lastLSN)
+			obs.Global.ReplRecordsApplied.Add(uint64(len(recs)))
+			if err := sendAck(lastLSN); err != nil {
 				return err
 			}
 

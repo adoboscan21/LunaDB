@@ -119,6 +119,62 @@ func (m *Manager) ConnectedReplicaCount() int {
 	return len(m.replicas)
 }
 
+// WaitReplicasCaughtUp wakes all connected replicas and blocks until every connected replica has ACKed
+// at least targetLSN, all replicas disconnect, timeout elapses, or the manager shuts down.
+func (m *Manager) WaitReplicasCaughtUp(targetLSN uint64, timeout time.Duration) bool {
+	if m == nil || targetLSN == 0 {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.replicas) == 0 {
+		return true
+	}
+	for _, s := range m.replicas {
+		select {
+		case s.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	if timeout <= 0 {
+		for _, s := range m.replicas {
+			if s.appliedLSN.Load() < targetLSN {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	timer := time.AfterFunc(timeout, func() {
+		m.mu.Lock()
+		m.ackCond.Broadcast()
+		m.mu.Unlock()
+	})
+	defer timer.Stop()
+
+	for {
+		allCaughtUp := true
+		for _, s := range m.replicas {
+			if s.appliedLSN.Load() < targetLSN {
+				allCaughtUp = false
+				break
+			}
+		}
+		if allCaughtUp || len(m.replicas) == 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-m.quit:
+			return false
+		default:
+		}
+		m.ackCond.Wait()
+	}
+}
+
 // OnCommitHook is invoked by store.Engine immediately after a durable commit writes its ReplRecord.
 func (m *Manager) OnCommitHook(lsn uint64, _ []byte) error {
 	if m == nil {

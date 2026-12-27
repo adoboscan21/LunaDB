@@ -412,15 +412,21 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		}
 
 		// Suspension & rate-limit gate: allow CmdHello above so clients negotiate structured_errors,
-		// then reject commands immediately if the instance is suspended or rate-limited.
+		// then reject commands immediately if the instance is suspended (allowing replication auth/streaming
+		// during graceful 'draining' so replicas finish catching up before failover promotion).
 		if eng := store.GetEngine(); eng != nil {
 			if suspErr := eng.CheckActive(); suspErr != nil {
-				if h.CurrentTransactionID != "" && h.TransactionManager != nil {
-					_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
-					h.CurrentTransactionID = ""
+				_, suspReason, _ := eng.IsSuspended()
+				allowDuringDrain := suspReason == "draining" &&
+					(cmdType == protocol.CmdAuthenticate || cmdType == protocol.CmdAuthToken || cmdType == protocol.CmdReplStream)
+				if !allowDuringDrain {
+					if h.CurrentTransactionID != "" && h.TransactionManager != nil {
+						_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
+						h.CurrentTransactionID = ""
+					}
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", suspErr), suspErr)
+					return
 				}
-				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", suspErr), suspErr)
-				return
 			}
 		}
 
@@ -464,7 +470,17 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		// and close the socket immediately so persistent L4 clients reconnect through lunadb-proxy to the new primary.
 		if cmdType != protocol.CmdTokenIssue && cmdType != protocol.CmdRollback {
 			if eng := store.GetEngine(); eng != nil {
-				if fenceErr := eng.CheckReadable(); fenceErr != nil {
+				var fenceErr error
+				_, suspReason, _ := eng.IsSuspended()
+				if suspReason == "draining" &&
+					(cmdType == protocol.CmdAuthenticate || cmdType == protocol.CmdAuthToken || cmdType == protocol.CmdReplStream) {
+					if eng.IsFenced() {
+						fenceErr = store.ErrFencedPrimary
+					}
+				} else {
+					fenceErr = eng.CheckReadable()
+				}
+				if fenceErr != nil {
 					if h.CurrentTransactionID != "" && h.TransactionManager != nil {
 						_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
 						h.CurrentTransactionID = ""
@@ -478,8 +494,8 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 
 		// Framing-safe dynamic ops/sec rate-limiter: consumes the exact command payload before returning
 		// ERR_RATE_LIMITED (retryable=true) so the persistent TLS connection stays 100% synchronized.
-		// CmdRollback is explicitly exempted so aborting an active transaction can never be blocked by ops/sec quotas.
-		if cmdType != protocol.CmdRollback {
+		// CmdRollback and CmdReplStream are exempted so aborting TXs and draining replicas are never blocked by ops/sec quotas.
+		if cmdType != protocol.CmdRollback && cmdType != protocol.CmdReplStream {
 			if eng := store.GetEngine(); eng != nil {
 				if rlErr := eng.CheckRateLimit(); rlErr != nil {
 					if dErr := protocol.DiscardCommandPayload(wr, cmdType); dErr != nil {
