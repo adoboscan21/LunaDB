@@ -262,19 +262,6 @@ func tryConvertExtJSONWrapper(m map[string]any, opts Options) (any, bool, error)
 		if _, ok := m["$maxKey"]; ok {
 			return primitive.MaxKey{}, true, nil
 		}
-	case 2:
-		// Legacy Extended JSON v1 binary: {"$binary": "<b64>", "$type": "00"}
-		if b64Raw, hasBin := m["$binary"]; hasBin {
-			if subRaw, hasType := m["$type"]; hasType {
-				b64Str, ok1 := b64Raw.(string)
-				subStr, ok2 := subRaw.(string)
-				if !ok1 || !ok2 {
-					return nil, true, errors.New("extjson: legacy $binary/$type must be strings")
-				}
-				bin, err := decodeBinaryFields(b64Str, subStr)
-				return bin, true, err
-			}
-		}
 	}
 	return nil, false, nil
 }

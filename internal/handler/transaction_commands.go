@@ -24,25 +24,6 @@ func isExpectedTxCommitError(err error) bool {
 		errors.Is(err, store.ErrImmutableField)
 }
 
-// handleBegin starts a new transaction for the current connection.
-func (h *ConnectionHandler) handleBegin(_ io.Reader, conn net.Conn) {
-	if h.CurrentTransactionID != "" {
-		h.writeResponse(conn, protocol.StatusError, "ERROR: A transaction is already in progress.", nil)
-		return
-	}
-
-	txID, err := h.TransactionManager.Begin()
-	if err != nil {
-		slog.Error("Failed to begin new transaction", "error", err, "remote_addr", remoteAddrString(conn))
-		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Could not start a new transaction: %v", err), err)
-		return
-	}
-
-	h.CurrentTransactionID = txID
-	slog.Info("Transaction started", "txID", txID, "user", h.AuthenticatedUser)
-	h.writeResponse(conn, protocol.StatusOk, "OK: Transaction started.", []byte(txID))
-}
-
 // HandleCommit commits the current connection's MVCC Snapshot Isolation transaction after re-validating write RBAC.
 func (h *ConnectionHandler) HandleCommit(_ io.Reader, conn net.Conn) {
 	if h.CurrentTransactionID == "" {

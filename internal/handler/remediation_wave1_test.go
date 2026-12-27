@@ -13,14 +13,15 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
 func negotiateV2AndLogin(t *testing.T, conn net.Conn, user, pass string) {
 	t.Helper()
 	helloBytes, _ := bson.Marshal(protocol.ClientHello{
-		ProtocolVersion: 2,
-		Capabilities:    protocol.ServerCapabilitiesV2,
+		ProtocolVersion: 3,
+		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err := protocol.WriteHelloCommand(conn, helloBytes); err != nil {
 		t.Fatalf("WriteHelloCommand: %v", err)
@@ -76,7 +77,7 @@ func TestWave1_P101_BearerTokenExpiresOnPersistentSocketAndRevocationPersistsAcr
 
 	ResetAuthRateLimiter()
 	tmpDir := t.TempDir()
-	opts := store.DefaultEngineOptions(tmpDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	if err := store.InitEngine(opts); err != nil {
 		t.Fatalf("InitEngine: %v", err)
@@ -150,7 +151,7 @@ func TestWave1_P101_BearerTokenExpiresOnPersistentSocketAndRevocationPersistsAcr
 	}
 	SyncAuthGenerationFromDisk()
 
-	if _, vErr := VerifySessionToken(cm2, longTok, true); vErr == nil {
+	if _, vErr := func(cm *store.CollectionManager, tok string, loc bool) (*UserInfo, error) { u, _, e := VerifySessionTokenWithExpiry(cm, tok, loc); return u, e }(cm2, longTok, true); vErr == nil {
 		t.Fatalf("SECURITY FAILURE: revoked token resurrected after engine restart!")
 	}
 }
@@ -161,7 +162,7 @@ func TestWave1_P103_DynamicQuotaQueryMemoryBudgetAndBoundedExternalSort(t *testi
 	defer eng.SetQuota(store.RuntimeQuota{})
 
 	col := env.cm.GetCollection("events")
-	_ = col.CreateIndex("tag")
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "tag", Fields: []store.IndexFieldSpec{{Field: "tag", Direction: "asc"}}}); return e }()
 	bigPad := strings.Repeat("X", 24*1024) // 24 KiB per doc -> 60 docs = ~1.44 MiB > 1 MiB quota
 	for i := 0; i < 60; i++ {
 		raw, _ := bson.Marshal(bson.M{
@@ -187,7 +188,7 @@ func TestWave1_P103_DynamicQuotaQueryMemoryBudgetAndBoundedExternalSort(t *testi
 
 	// 1. Indexed ORDER BY without allow_disk_use exceeding 1 MiB must fail with ErrResourceExhausted!
 	lim := 100
-	_, err := h.processCollectionQuery("events", &Query{
+	_, err := func(c string, q *Query) (any, error) { r, _, e := h.processCollectionQueryEx(c, q); return r, e }("events", &Query{
 		Filter:  map[string]any{"field": "tag", "op": "=", "value": "hot"},
 		OrderBy: []OrderByClause{{Field: "seq", Direction: "asc"}},
 		Limit:   &lim,
@@ -197,7 +198,7 @@ func TestWave1_P103_DynamicQuotaQueryMemoryBudgetAndBoundedExternalSort(t *testi
 	}
 
 	// 2. Indexed COUNT(*) must stream in O(1) RAM and succeed under 1 MiB quota!
-	cntRes, err := h.processCollectionQuery("events", &Query{
+	cntRes, err := func(c string, q *Query) (any, error) { r, _, e := h.processCollectionQueryEx(c, q); return r, e }("events", &Query{
 		Filter: map[string]any{"field": "tag", "op": "=", "value": "hot"},
 		Count:  true,
 	})
@@ -210,7 +211,7 @@ func TestWave1_P103_DynamicQuotaQueryMemoryBudgetAndBoundedExternalSort(t *testi
 
 	// 3. allow_disk_use=true spills cleanly and returns exact sorted results!
 	lim5 := 5
-	sortedRes, err := h.processCollectionQuery("events", &Query{
+	sortedRes, err := func(c string, q *Query) (any, error) { r, _, e := h.processCollectionQueryEx(c, q); return r, e }("events", &Query{
 		Filter:       map[string]any{"field": "tag", "op": "=", "value": "hot"},
 		OrderBy:      []OrderByClause{{Field: "seq", Direction: "asc"}},
 		AllowDiskUse: true,
@@ -228,7 +229,7 @@ func TestWave1_P103_DynamicQuotaQueryMemoryBudgetAndBoundedExternalSort(t *testi
 		MaxQueryMemoryMB: 1,
 		MaxDiskBytes:     eng.EffectiveDiskBytes() + 1024, // Only 1 KiB headroom
 	})
-	_, spillErr := h.processCollectionQuery("events", &Query{
+	_, spillErr := func(c string, q *Query) (any, error) { r, _, e := h.processCollectionQueryEx(c, q); return r, e }("events", &Query{
 		Filter:       map[string]any{"field": "tag", "op": "=", "value": "hot"},
 		OrderBy:      []OrderByClause{{Field: "seq", Direction: "asc"}},
 		AllowDiskUse: true,
@@ -272,7 +273,7 @@ func TestWave1_P105_ReAuthRollsBackOpenTxAndCommitRevalidatesWriteRBAC(t *testin
 	defer close1()
 	negotiateV2AndLogin(t, conn1, "writer", "writepass")
 
-	_ = protocol.WriteBeginCommand(conn1)
+	_ = protocol.WriteBeginExCommand(conn1, nil)
 	if st, _, _, err := protocol.ReadResponse(conn1); err != nil || st != protocol.StatusOk {
 		t.Fatalf("BEGIN failed: st=%v err=%v", st, err)
 	}
@@ -303,7 +304,7 @@ func TestWave1_P105_ReAuthRollsBackOpenTxAndCommitRevalidatesWriteRBAC(t *testin
 	defer close2()
 	negotiateV2AndLogin(t, conn2, "writer", "writepass")
 
-	_ = protocol.WriteBeginCommand(conn2)
+	_ = protocol.WriteBeginExCommand(conn2, nil)
 	_, _, _, _ = protocol.ReadResponse(conn2)
 	_ = protocol.WriteCollectionItemSetCommand(conn2, "orders", "o2", docBytes)
 	_, _, _, _ = protocol.ReadResponse(conn2)
@@ -371,7 +372,7 @@ func TestWave1_P106_WireReaderAbsoluteCommandDeadlineAndPreAuthCommandCap(t *tes
 		t.Fatalf("Dial c1: %v", err)
 	}
 	defer c1.Close()
-	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2})
+	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3})
 	closedOrUnauth := false
 	for i := 0; i < 12; i++ {
 		if wErr := protocol.WriteHelloCommand(c1, helloBytes); wErr != nil {
@@ -422,7 +423,7 @@ func TestWave1_P202_P203_MultikeyResidualFilterExplainBadCursorAndStructuredV1Er
 		Fields:   []store.IndexFieldSpec{{Field: "tags", Direction: "asc"}},
 		Multikey: true,
 	})
-	_ = col.CreateIndex("active")
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "active", Fields: []store.IndexFieldSpec{{Field: "active", Direction: "asc"}}}); return e }()
 
 	d1, _ := bson.Marshal(bson.M{"_id": "p1", "active": true, "tags": bson.A{"go", "pebble"}, "meta": bson.M{"nested": "x"}})
 	d2, _ := bson.Marshal(bson.M{"_id": "p2", "active": true, "tags": bson.A{"rust", "lsm"}, "meta": bson.M{"nested": "y"}})
@@ -478,14 +479,57 @@ func TestWave1_P202_P203_MultikeyResidualFilterExplainBadCursorAndStructuredV1Er
 		t.Fatalf("expected StatusBadRequest on EXPLAIN with invalid after_cursor, got %v", stExp)
 	}
 
-	// 4. Structured v2 error on replica for v1 handleBegin!
+	// 4. Structured v3 error on replica for BeginEx!
 	store.GetEngine().SetRole(store.RoleReplica)
 	defer store.GetEngine().SetRole(store.RolePrimary)
 
-	_ = protocol.WriteBeginCommand(conn)
+	_ = protocol.WriteBeginExCommand(conn, nil)
 	stBeg, _, begData, _ := protocol.ReadResponse(conn)
 	seBeg := decodeStructErr(begData)
 	if stBeg != protocol.StatusError || seBeg.Code != protocol.ErrCodeReadOnlyReplica {
-		t.Fatalf("expected StatusError + ERR_READ_ONLY_REPLICA on BEGIN on replica, got st=%v code=%q", stBeg, seBeg.Code)
+		t.Fatalf("expected StatusError + ERR_READ_ONLY_REPLICA on BEGIN_EX on replica, got st=%v code=%q", stBeg, seBeg.Code)
+	}
+}
+
+func TestMandatoryCmdHelloV3Handshake(t *testing.T) {
+	env := setupHandlerTestEnv(t)
+
+	// 1. Sending CmdAuthenticate before CmdHello v3 MUST be rejected and close socket.
+	c1, close1 := env.startSession(t, false)
+	defer close1()
+	_ = protocol.WriteAuthenticateCommand(c1, "admin", "adminpass")
+	st1, _, data1, err1 := protocol.ReadResponse(c1)
+	if err1 != nil || st1 != protocol.StatusBadCommand {
+		t.Fatalf("expected StatusBadCommand before CmdHello v3, got st=%v err=%v", st1, err1)
+	}
+	if se := decodeStructErr(data1); se.Code != protocol.ErrCodeBadCommand {
+		t.Fatalf("expected ERR_BAD_COMMAND structured error before CmdHello v3, got %+v", se)
+	}
+
+	// 2. Sending CmdHello with ProtocolVersion=2 MUST be rejected.
+	c2, close2 := env.startSession(t, false)
+	defer close2()
+	hb2, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2})
+	_ = protocol.WriteHelloCommand(c2, hb2)
+	st2, _, data2, err2 := protocol.ReadResponse(c2)
+	if err2 != nil || st2 != protocol.StatusBadRequest {
+		t.Fatalf("expected StatusBadRequest for ProtocolVersion=2, got st=%v err=%v", st2, err2)
+	}
+	if se := decodeStructErr(data2); se.Code != protocol.ErrCodeBadCommand {
+		t.Fatalf("expected ERR_BAD_COMMAND for ProtocolVersion=2, got %+v", se)
+	}
+
+	// 3. Sending CmdHello with ProtocolVersion=3 succeeds and allows auth.
+	c3, close3 := env.startSession(t, false)
+	defer close3()
+	hb3, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	_ = protocol.WriteHelloCommand(c3, hb3)
+	st3, _, data3, err3 := protocol.ReadResponse(c3)
+	if err3 != nil || st3 != protocol.StatusOk {
+		t.Fatalf("expected StatusOk for ProtocolVersion=3, got st=%v err=%v", st3, err3)
+	}
+	var sh protocol.ServerHello
+	if uErr := bson.Unmarshal(data3, &sh); uErr != nil || sh.ProtocolVersion != 3 {
+		t.Fatalf("expected ServerHello ProtocolVersion=3, got %+v err=%v", sh, uErr)
 	}
 }

@@ -156,9 +156,9 @@ func dialAndAuth(t *testing.T, addr, user, pass string, sendHello bool) *tls.Con
 	}
 	if sendHello {
 		hb, _ := bson.Marshal(protocol.ClientHello{
-			ProtocolVersion: 2,
+			ProtocolVersion: 3,
 			ClientName:      "chaos-test",
-			Capabilities:    protocol.ServerCapabilitiesV2,
+			Capabilities:    protocol.ServerCapabilitiesV3,
 		})
 		if err := protocol.WriteHelloCommand(conn, hb); err != nil {
 			_ = conn.Close()
@@ -200,7 +200,8 @@ func TestChaosSIGKILLCrashRecoveryDurability(t *testing.T) {
 			setupConn := dialAndAuth(t, addr, "root", "chaosrootpass", true)
 			_ = protocol.WriteCollectionCreateCommand(setupConn, "ledger")
 			_, _, _, _ = protocol.ReadResponse(setupConn)
-			_ = protocol.WriteCollectionIndexCreateCommand(setupConn, "ledger", "seq")
+			specBytes, _ := bson.Marshal(bson.M{"name": "seq", "fields": []bson.M{{"field": "seq", "direction": "asc"}}})
+			_ = protocol.WriteIndexCreateExCommand(setupConn, "ledger", specBytes)
 			_, _, _, _ = protocol.ReadResponse(setupConn)
 			_ = setupConn.Close()
 		}
@@ -219,6 +220,13 @@ func TestChaosSIGKILLCrashRecoveryDurability(t *testing.T) {
 					return
 				}
 				defer c.Close()
+				hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+				if err := protocol.WriteHelloCommand(c, hb); err != nil {
+					return
+				}
+				if st, _, _, err := protocol.ReadResponse(c); err != nil || st != protocol.StatusOk {
+					return
+				}
 				if err := protocol.WriteAuthenticateCommand(c, "admin", "chaosadminpass"); err != nil {
 					return
 				}
@@ -237,7 +245,7 @@ func TestChaosSIGKILLCrashRecoveryDurability(t *testing.T) {
 
 					if n%3 == 0 {
 						// ACID Transaction path
-						if err := protocol.WriteBeginCommand(c); err != nil {
+						if err := protocol.WriteBeginExCommand(c, nil); err != nil {
 							return
 						}
 						if st, _, _, err := protocol.ReadResponse(c); err != nil || st != protocol.StatusOk {
@@ -403,7 +411,7 @@ func TestChaosPrimaryReplicaLiveStreamingAndReadOnlyRejection(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2, Capabilities: protocol.ServerCapabilitiesV2})
+		hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
 		_ = protocol.WriteHelloCommand(c, hb)
 		_, _, _, _ = protocol.ReadResponse(c)
 		_ = protocol.WriteAuthenticateCommand(c, "admin", "chaosadminpass")
@@ -662,6 +670,13 @@ func TestChaosHotTLSReloadMetricsFastAuthAndHTTP2Gateway(t *testing.T) {
 	c2, err := tls.Dial("tcp", addr, &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatalf("dial c2: %v", err)
+	}
+	hb2, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	if err := protocol.WriteHelloCommand(c2, hb2); err != nil {
+		t.Fatalf("hello c2: %v", err)
+	}
+	if st, msg, _, err := protocol.ReadResponse(c2); err != nil || st != protocol.StatusOk {
+		t.Fatalf("hello c2 failed: st=%v msg=%q err=%v", st, msg, err)
 	}
 	_ = protocol.WriteAuthTokenCommand(c2, sessionTok)
 	if st, msg, _, err := protocol.ReadResponse(c2); err != nil || st != protocol.StatusOk {

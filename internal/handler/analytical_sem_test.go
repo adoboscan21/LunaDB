@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,13 +24,13 @@ func TestComputeAnalyticalConcurrencyProfiles(t *testing.T) {
 	}{
 		{"low", 1, 1},
 		{"low", 8, 1},
-		{"serverless", 4, 1},
-		{"balanced", 1, 2},
+		{"balanced", 1, 1},
 		{"balanced", 2, 2},
-		{"pro", 4, 2},
+		{"balanced", 4, 2},
+		{"high", 1, 1},
+		{"high", 2, 2},
 		{"high", 4, 4},
-		{"business", 8, 4},
-		{"default", 4, 4},
+		{"high", 8, 4},
 	}
 	for _, tc := range cases {
 		if got := storage.ComputeAnalyticalConcurrency(tc.profile, tc.effCPUs); got != tc.want {
@@ -41,7 +42,7 @@ func TestComputeAnalyticalConcurrencyProfiles(t *testing.T) {
 func setupProfiledAnalyticalEnv(t *testing.T, profile string, numDocs int) (*store.CollectionManager, *ConnectionHandler, store.DataStore) {
 	t.Helper()
 	dir := t.TempDir()
-	opts := store.DefaultEngineOptions(dir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(dir)
 	opts.MinFreeDiskBytes = 0
 	opts.CacheSizeBytes = 16 << 20
 	opts.MemTableSizeBytes = 8 << 20
@@ -274,5 +275,25 @@ func TestAnalyticalScanSemCancelDoesNotLeakAndOLTPNotBlocked(t *testing.T) {
 	}
 	if eng.AnalyticalScanInFlight() != 0 {
 		t.Fatalf("expected AnalyticalScanInFlight=0 after final GROUP BY, got %d", eng.AnalyticalScanInFlight())
+	}
+}
+
+func TestResizeAnalyticalScanSemViaSetQuota(t *testing.T) {
+	_, _, _ = setupProfiledAnalyticalEnv(t, "high", 10)
+	eng := store.GetEngine()
+	prev := runtime.GOMAXPROCS(0)
+	defer runtime.GOMAXPROCS(prev)
+
+	eng.SetQuota(store.RuntimeQuota{GoMaxProcs: 1})
+	if got := eng.AnalyticalScanConcurrency(); got != 1 {
+		t.Fatalf("expected AnalyticalScanConcurrency=1 for high/1cpu, got %d", got)
+	}
+	eng.SetQuota(store.RuntimeQuota{GoMaxProcs: 2})
+	if got := eng.AnalyticalScanConcurrency(); got != 2 {
+		t.Fatalf("expected AnalyticalScanConcurrency=2 for high/2cpu, got %d", got)
+	}
+	eng.SetQuota(store.RuntimeQuota{GoMaxProcs: 4})
+	if got := eng.AnalyticalScanConcurrency(); got != 4 {
+		t.Fatalf("expected AnalyticalScanConcurrency=4 for high/4cpu, got %d", got)
 	}
 }

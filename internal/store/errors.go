@@ -25,10 +25,9 @@ const (
 )
 
 var (
-	ErrEngineClosed       = storage.ErrEngineClosed
-	ErrDiskFull           = storage.ErrDiskFull
-	ErrIncompatibleFormat = storage.ErrIncompatibleFormat
-	ErrCorruptedData      = storage.ErrCorruptedData
+	ErrEngineClosed  = storage.ErrEngineClosed
+	ErrDiskFull      = storage.ErrDiskFull
+	ErrCorruptedData = storage.ErrCorruptedData
 
 	ErrKeyExists         = errors.New("key already exists")
 	ErrKeyNotFound       = errors.New("key does not exist")

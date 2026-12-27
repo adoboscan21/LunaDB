@@ -20,7 +20,7 @@ import (
 func setupTestEngine(t *testing.T, extraOpts ...func(*EngineOptions)) (*CollectionManager, *TransactionManager, string) {
 	t.Helper()
 	tmpDir := t.TempDir()
-	opts := DefaultEngineOptions(tmpDir)
+	opts := testEngineOptions(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	for _, fn := range extraOpts {
 		fn(&opts)
@@ -55,7 +55,7 @@ func mustMarshal(t *testing.T, v any) []byte {
 
 func TestCRUDPersistenceAndBulkOperations(t *testing.T) {
 	tmpDir := t.TempDir()
-	opts := DefaultEngineOptions(tmpDir)
+	opts := testEngineOptions(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	if err := InitEngine(opts); err != nil {
 		t.Fatalf("InitEngine failed: %v", err)
@@ -109,13 +109,17 @@ func TestCRUDPersistenceAndBulkOperations(t *testing.T) {
 		t.Fatalf("SetMany mismatch: ins=%d skipped=%d err=%v", ins, skipped, err)
 	}
 
-	// UpdateMany with 1 missing key
-	updated, failed, err := col.UpdateMany(map[string][]byte{
-		"k2":      mustMarshal(t, bson.M{"qty": int64(22)}),
-		"missing": mustMarshal(t, bson.M{"qty": int64(1)}),
+	// PatchMany with 1 missing key
+	updated, failed, err := col.PatchMany(map[string]func([]byte) ([]byte, error){
+		"k2": func(existing []byte) ([]byte, error) {
+			return mustMarshal(t, bson.M{"_id": "k2", "name": "Beta", "qty": int64(22)}), nil
+		},
+		"missing": func(existing []byte) ([]byte, error) {
+			return mustMarshal(t, bson.M{"qty": int64(1)}), nil
+		},
 	})
 	if err != nil || updated != 1 || len(failed) != 1 || failed[0] != "missing" {
-		t.Fatalf("UpdateMany mismatch: updated=%d failed=%v err=%v", updated, failed, err)
+		t.Fatalf("PatchMany mismatch: updated=%d failed=%v err=%v", updated, failed, err)
 	}
 
 	// GetMany
@@ -223,8 +227,8 @@ func TestMVCCSnapshotIsolationAndWriteWriteConflict(t *testing.T) {
 	if err := tm.RecordWrite(tx1, WriteOperation{
 		Collection: "accounts",
 		Key:        "acc-1",
-		Value:      mustMarshal(t, bson.M{"balance": int64(150)}),
-		OpType:     OpTypeUpdate,
+		Value:      mustMarshal(t, bson.M{"$set": bson.M{"balance": int64(150)}}),
+		OpType:     OpTypeMutate,
 	}); err != nil {
 		t.Fatalf("TX1 RecordWrite failed: %v", err)
 	}
@@ -258,8 +262,8 @@ func TestMVCCSnapshotIsolationAndWriteWriteConflict(t *testing.T) {
 	if err := tm.RecordWrite(tx2, WriteOperation{
 		Collection: "accounts",
 		Key:        "acc-1",
-		Value:      mustMarshal(t, bson.M{"balance": int64(999)}),
-		OpType:     OpTypeUpdate,
+		Value:      mustMarshal(t, bson.M{"$set": bson.M{"balance": int64(999)}}),
+		OpType:     OpTypeMutate,
 	}); err != nil {
 		t.Fatalf("TX2 RecordWrite failed: %v", err)
 	}
@@ -407,7 +411,7 @@ func TestIndustrialIndexesUniqueCompositeCoveringMultikeyPartialTTL(t *testing.T
 	}
 
 	// 5. Case-insensitive prefix index
-	if err := col.CreateIndex("name"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), IndexSpec{Name: "name", Fields: []IndexFieldSpec{{Field: "name", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex name failed: %v", err)
 	}
 	if got, ok := col.LookupPrefixCI("name", "ALI"); !ok || len(got) != 1 || got[0] != "u1" {
@@ -547,8 +551,8 @@ func TestOnlineBackupRestoreAndPITRReplay(t *testing.T) {
 	if len(rawRecords) < 2 {
 		t.Fatalf("expected at least 2 repl records after backup, got %d (lsns %d..%d)", len(rawRecords), lsnAfterTx1, lsnAfterTx3)
 	}
-	if _, err := WriteWALArchiveSegment(archiveDir, minLSN, maxLSN, rawRecords); err != nil {
-		t.Fatalf("WriteWALArchiveSegment failed: %v", err)
+	if _, err := WriteWALArchiveSegmentEx(archiveDir, 1, minLSN, maxLSN, rawRecords, nil); err != nil {
+		t.Fatalf("WriteWALArchiveSegmentEx failed: %v", err)
 	}
 
 	// Restore to PITR target LSN = lsnAfterTx2: tx1 & tx2 MUST exist, tx3 MUST NOT exist!
@@ -615,7 +619,7 @@ func TestReplicaReadOnlyGuardAndConcurrentClose(t *testing.T) {
 			}
 		}(w)
 	}
-	if err := col.CreateIndex("worker"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), IndexSpec{Name: "worker", Fields: []IndexFieldSpec{{Field: "worker", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("concurrent online CreateIndex failed: %v", err)
 	}
 	wg.Wait()
@@ -695,9 +699,9 @@ func TestStreamAllValuesParallelBalancedOnPrefixedKeysAndMaxWorkers16(t *testing
 
 	// Also verify single-pass MetaStats reload across multiple collections & indexes.
 	col2 := cm.GetCollection("stats_col2")
-	_ = col.CreateIndex("seq")
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), IndexSpec{Name: "seq", Fields: []IndexFieldSpec{{Field: "seq", Direction: "asc"}}}); return e }()
 	_ = col2.Insert("s1", mustMarshal(t, bson.M{"_id": "s1", "tag": "alpha"}))
-	_ = col2.CreateIndex("tag")
+	_ = func() error { _, e := col2.CreateIndexEx(context.Background(), IndexSpec{Name: "tag", Fields: []IndexFieldSpec{{Field: "tag", Direction: "asc"}}}); return e }()
 	if _, err := col.Analyze(context.Background()); err != nil {
 		t.Fatalf("Analyze col failed: %v", err)
 	}

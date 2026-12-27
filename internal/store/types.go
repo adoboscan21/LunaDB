@@ -239,26 +239,20 @@ type DataStore interface {
 	Get(key string) ([]byte, bool)
 	GetWithSnapshot(snap storage.Snapshot, key string) ([]byte, bool, error)
 	GetMany(keys []string) map[string][]byte
-	Update(key string, newValue []byte) error
 	Patch(key string, patchFn func(existing []byte) ([]byte, error)) ([]byte, error)
 	PatchMany(patches map[string]func(existing []byte) ([]byte, error)) (int, []string, error)
 	Mutate(key string, opts MutateOptions) (MutateResult, error)
-	UpdateMany(patches map[string][]byte) (int, []string, error)
 	Delete(key string) error
 	DeleteMany(keys []string) (int, error)
 
 	// Full & parallel streaming (cooperative context cancellation supported)
 	StreamAll(callback func(key string, value []byte) bool)
 	StreamAllContext(ctx context.Context, callback func(key string, value []byte) bool) error
-	StreamAllParallel(callback func(key string, value []byte) bool)
-	StreamAllParallelContext(ctx context.Context, callback func(workerID int, key string, value []byte) bool) error
 	StreamAllValuesParallelContext(ctx context.Context, maxWorkers int, callback func(workerID int, payloadView []byte) bool) error
 
 	// Index DDL & Metadata
-	CreateIndex(field string) error
 	CreateIndexEx(ctx context.Context, spec IndexSpec) (IndexSpec, error)
 	DeleteIndex(fieldOrName string) error
-	DropIndex(fieldOrName string) error
 	ListIndexes() []string
 	ListIndexSpecs() []IndexSpec
 	HasIndex(field string) bool

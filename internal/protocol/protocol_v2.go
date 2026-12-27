@@ -41,7 +41,8 @@ const (
 
 // Structured error codes negotiated via CmdHello ("structured_errors").
 const (
-	ErrCodeMVCCConflict      = "ERR_MVCC_CONFLICT"
+	ErrCodeBadCommand         = "ERR_BAD_COMMAND"
+	ErrCodeMVCCConflict       = "ERR_MVCC_CONFLICT"
 	ErrCodeUniqueViolation   = "ERR_UNIQUE_VIOLATION"
 	ErrCodeSchemaViolation   = "ERR_SCHEMA_VIOLATION"
 	ErrCodeTimeout           = "ERR_TIMEOUT"
@@ -69,8 +70,8 @@ const (
 	ErrCodeReplicaLagExceeded = "ERR_REPLICA_LAG_EXCEEDED"
 )
 
-// Protocol capabilities advertised by LunaDB v2.2+.
-var ServerCapabilitiesV2 = []string{
+// Protocol capabilities advertised by LunaDB v3.
+var ServerCapabilitiesV3 = []string{
 	"structured_errors",
 	"index_v2",
 	"schema",

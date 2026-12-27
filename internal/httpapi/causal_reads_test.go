@@ -177,7 +177,6 @@ func TestPhaseH_CausalSecondaryPreferred_RYOW_LaggedPrimaryFallback_DefaultPrima
 			Port:       portP1,
 			ServerName: "localhost",
 			CAPEM:      string(caPEMP1),
-			PoolSize:   4,
 			Status:     "ready",
 			Replicas: []httpapi.ResolvedReplicaTarget{
 				{
@@ -415,7 +414,7 @@ func TestPhaseH_CausalSecondaryPreferred_RYOW_LaggedPrimaryFallback_DefaultPrima
 		code, repointOut := udsCall(repSock, "/admin/repoint", map[string]any{
 			"primary_addr":        fmt.Sprintf("127.0.0.1:%d", portP2),
 			"primary_ca_pem":      string(caPEMP2),
-			"primary_server_name": "localhost",
+			"server_name":    "localhost",
 			"min_term":            2,
 		})
 		if code != http.StatusOK {

@@ -103,7 +103,7 @@ var connectionHandlerPool = sync.Pool{
 			Permissions:     make(map[string]string),
 			Capabilities:    make(map[string]bool),
 			Timeouts:        defaultConnectionTimeouts(),
-			ProtocolVersion: 1,
+			ProtocolVersion: 0,
 		}
 	},
 }
@@ -130,7 +130,7 @@ func (h *ConnectionHandler) Reset() {
 	} else {
 		clear(h.Capabilities)
 	}
-	h.ProtocolVersion = 1
+	h.ProtocolVersion = 0
 	h.ReplStreamer = nil
 	h.TransactionManager = nil
 	h.CurrentTransactionID = ""
@@ -258,6 +258,13 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 
 		obs.Global.TotalCommands.Add(1)
 
+		// Mandatory CmdHello v3 Handshake: reject every command before protocol v3 negotiation.
+		if h.ProtocolVersion != 3 && cmdType != protocol.CmdHello {
+			slog.Warn("Closing connection: CmdHello v3 handshake required", "remote_addr", remoteAddr, "command_type", cmdType)
+			h.writeStructuredError(conn, protocol.StatusBadCommand, protocol.ErrCodeBadCommand, "PROTOCOL_ERROR: CmdHello v3 handshake required", false, nil)
+			return
+		}
+
 		// Pre-Auth Barrier: ONLY CmdHello, CmdAuthenticate, and CmdAuthToken are permitted before authentication.
 		if !h.IsAuthenticated {
 			if cmdType != protocol.CmdAuthenticate && cmdType != protocol.CmdAuthToken && cmdType != protocol.CmdHello {
@@ -382,8 +389,6 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		}
 
 		switch cmdType {
-		case protocol.CmdBegin:
-			h.handleBegin(wr, conn)
 		case protocol.CmdCommit:
 			h.HandleCommit(wr, conn)
 		case protocol.CmdRollback:
@@ -394,8 +399,6 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			h.HandleCollectionDelete(wr, conn)
 		case protocol.CmdCollectionList:
 			h.handleCollectionList(wr, conn)
-		case protocol.CmdCollectionIndexCreate:
-			h.HandleCollectionIndexCreate(wr, conn)
 		case protocol.CmdCollectionIndexDelete:
 			h.HandleCollectionIndexDelete(wr, conn)
 		case protocol.CmdCollectionIndexList:
@@ -412,8 +415,6 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			h.HandleCollectionItemDelete(wr, conn)
 		case protocol.CmdCollectionItemList:
 			h.handleCollectionItemList(wr, conn)
-		case protocol.CmdCollectionItemUpdate:
-			h.HandleCollectionItemUpdate(wr, conn)
 		case protocol.CmdCollectionItemUpdateMany:
 			h.HandleCollectionItemUpdateMany(wr, conn)
 		case protocol.CmdCollectionQuery:

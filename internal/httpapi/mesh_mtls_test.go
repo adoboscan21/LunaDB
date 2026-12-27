@@ -179,7 +179,6 @@ func TestPhaseG_HTTPAPIMeshMTLSTunnelingToRemoteNode(t *testing.T) {
 				Port:       meshPort,
 				ServerName: "localhost",
 				CAPEM:      string(tenantCAPEM),
-				PoolSize:   4,
 				Status:     "ready",
 				MeshMTLS:   true,
 				MeshSNI:    "ep_mesh_remote.mesh.internal",

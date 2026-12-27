@@ -252,14 +252,14 @@ func (rc *ReplicaClient) runOnce() error {
 		_ = conn.Close()
 	}()
 
-	// 0. Negotiate Protocol v2.1 CmdHello to verify primary timeline Term and ClusterID before replicating!
+	// 0. Negotiate mandatory Protocol v3 CmdHello to verify primary timeline Term and ClusterID before replicating.
 	var primaryTerm uint64
 	var primaryClusterID string
 	helloPayload, _ := bson.Marshal(protocol.ClientHello{
-		ProtocolVersion: 2,
+		ProtocolVersion: 3,
 		ClientName:      "lunadb-replica",
 		ClientVersion:   "3.0.0",
-		Capabilities:    protocol.ServerCapabilitiesV2,
+		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err := protocol.WriteHelloCommand(conn, helloPayload); err != nil {
 		return fmt.Errorf("failed to send HELLO to primary: %w", err)

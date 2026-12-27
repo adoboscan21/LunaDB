@@ -98,8 +98,8 @@ func TestPreReleaseV3_P102_WatchStreamRevokesImmediatelyOnAuthGenBumpOrPermissio
 	defer closeWatch1()
 
 	helloBytes, _ := bson.Marshal(protocol.ClientHello{
-		ProtocolVersion: 2,
-		Capabilities:    protocol.ServerCapabilitiesV2,
+		ProtocolVersion: 3,
+		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	_ = protocol.WriteHelloCommand(watchConn1, helloBytes)
 	_, _, _, _ = protocol.ReadResponse(watchConn1)

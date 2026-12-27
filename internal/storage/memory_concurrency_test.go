@@ -17,16 +17,12 @@ func TestComputeCompactionConcurrencyByProfile(t *testing.T) {
 	}{
 		{name: "low-1cpu", profile: "low", effCPUs: 1, wantMin: 1, wantMax: 1},
 		{name: "low-12cpu", profile: "low", effCPUs: 12, wantMin: 1, wantMax: 1},
-		{name: "serverless-12cpu", profile: "serverless", effCPUs: 12, wantMin: 1, wantMax: 1},
 		{name: "balanced-1cpu", profile: "balanced", effCPUs: 1, wantMin: 1, wantMax: 1},
 		{name: "balanced-2cpu", profile: "balanced", effCPUs: 2, wantMin: 1, wantMax: 2},
 		{name: "balanced-12cpu", profile: "balanced", effCPUs: 12, wantMin: 1, wantMax: 2},
-		{name: "pro-4cpu", profile: "pro", effCPUs: 4, wantMin: 1, wantMax: 2},
-		{name: "high-2cpu", profile: "high", effCPUs: 2, wantMin: 2, wantMax: 2},
-		{name: "high-6cpu", profile: "high", effCPUs: 6, wantMin: 2, wantMax: 3},
-		{name: "high-16cpu", profile: "high", effCPUs: 16, wantMin: 2, wantMax: 4},
-		{name: "business-12cpu", profile: "business", effCPUs: 12, wantMin: 2, wantMax: 4},
-		{name: "default-12cpu", profile: "default", effCPUs: 12, wantMin: 2, wantMax: 4},
+		{name: "high-1cpu", profile: "high", effCPUs: 1, wantMin: 1, wantMax: 1},
+		{name: "high-2cpu", profile: "high", effCPUs: 2, wantMin: 1, wantMax: 2},
+		{name: "high-16cpu", profile: "high", effCPUs: 16, wantMin: 1, wantMax: 2},
 	}
 
 	for _, tc := range tests {
@@ -47,9 +43,6 @@ func TestComputeParallelScanWorkersByProfile(t *testing.T) {
 	if got := ComputeParallelScanWorkers("low", 12); got != 1 {
 		t.Fatalf("low profile must cap parallel scan workers to 1, got %d", got)
 	}
-	if got := ComputeParallelScanWorkers("serverless", 12); got != 1 {
-		t.Fatalf("serverless profile must cap parallel scan workers to 1, got %d", got)
-	}
 	if got := ComputeParallelScanWorkers("balanced", 12); got != 4 {
 		t.Fatalf("balanced profile with 12 CPUs want 4, got %d", got)
 	}
@@ -59,8 +52,8 @@ func TestComputeParallelScanWorkersByProfile(t *testing.T) {
 	if got := ComputeParallelScanWorkers("high", 1); got != 1 {
 		t.Fatalf("high profile with 1 CPU want 1, got %d", got)
 	}
-	if got := ComputeParallelScanWorkers("default", 32); got != 16 {
-		t.Fatalf("default profile with 32 CPUs want 16, got %d", got)
+	if got := ComputeParallelScanWorkers("high", 32); got != 16 {
+		t.Fatalf("high profile with 32 CPUs want 16, got %d", got)
 	}
 }
 
@@ -100,5 +93,5 @@ func TestLowMemZstdTarRoundTripAcrossProfiles(t *testing.T) {
 			}
 		})
 	}
-	SetActiveMemoryProfile("default")
+	SetActiveMemoryProfile("balanced")
 }

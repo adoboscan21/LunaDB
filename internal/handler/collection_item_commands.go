@@ -84,7 +84,14 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record in transaction: "+err.Error(), err)
 			return
 		}
-		h.writeResponse(conn, protocol.StatusOk, "OK: Operation queued in transaction.", finalValueForTx)
+		txRespBytes, err := bson.Marshal(bson.D{
+			{Key: "document", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: finalValueForTx}},
+		})
+		if err != nil {
+			h.writeResponse(conn, protocol.StatusError, "Failed to marshal transaction response envelope", nil)
+			return
+		}
+		h.writeResponse(conn, protocol.StatusOk, "OK: Operation queued in transaction.", txRespBytes)
 		return
 	}
 
@@ -122,8 +129,20 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		insErr := colStore.Insert(candidateKey, finalValue)
 		if insErr == nil {
 			key = candidateKey
+			lsn := currentEngineLSN()
+			respDoc := bson.D{
+				{Key: "document", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: finalValue}},
+			}
+			if lsn > 0 {
+				respDoc = append(respDoc, bson.E{Key: "commit_lsn", Value: int64(lsn)})
+			}
+			respBytes, mErr := bson.Marshal(respDoc)
+			if mErr != nil {
+				h.writeResponse(conn, protocol.StatusError, "Failed to serialize set response envelope", nil)
+				return
+			}
 			slog.Info("Item set in collection", "user", h.AuthenticatedUser, "collection", collectionName, "key", key)
-			h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Key '%s' set in collection '%s'", key, collectionName), 0), finalValue)
+			h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Key '%s' set in collection '%s'", key, collectionName), respBytes)
 			return
 		}
 		if errors.Is(insErr, store.ErrKeyExists) {
@@ -138,102 +157,6 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 	}
 
 	h.writeResponse(conn, protocol.StatusError, "Failed to generate a unique ID", nil)
-}
-
-// HandleCollectionItemUpdate procesa CmdCollectionItemUpdate usando Patch atómico en disco y Read-Your-Own-Writes en TX.
-func (h *ConnectionHandler) HandleCollectionItemUpdate(r io.Reader, conn net.Conn) {
-	collectionName, key, patchValue, err := protocol.ReadCollectionItemUpdateCommand(r)
-	if err != nil {
-		recordWireError(r, err)
-		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid COLLECTION_ITEM_UPDATE command format", nil)
-		return
-	}
-
-	if err := ValidateUserCollectionName(collectionName); err != nil {
-		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
-		return
-	}
-	if key == "" || len(key) > store.MaxKeySize || len(patchValue) == 0 {
-		h.writeResponse(conn, protocol.StatusBadRequest, "Collection name, key, or patch value cannot be empty", nil)
-		return
-	}
-	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: No write permission", nil)
-		return
-	}
-
-	if h.CollectionManager.CollectionExists(collectionName) {
-		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
-			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, patchValue, colSchema); err != nil {
-				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
-				return
-			}
-		}
-	}
-
-	uPlan, compileErr := store.CompileUpdateSpec(patchValue)
-	if compileErr != nil {
-		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", compileErr), compileErr)
-		return
-	}
-
-	// Lógica Transaccional con soporte Read-Your-Own-Writes (incluye operadores atómicos $)
-	if h.CurrentTransactionID != "" {
-		existingValue, exists, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, key)
-		if effErr != nil {
-			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: "+effErr.Error(), effErr)
-			return
-		}
-		if !exists {
-			h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Key '%s' does not exist.", key), nil)
-			return
-		}
-
-		if _, _, applyErr := uPlan.Apply(existingValue, key, time.Now().UTC(), false); applyErr != nil {
-			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
-			return
-		}
-
-		op := store.WriteOperation{
-			Collection: collectionName,
-			Key:        key,
-			Value:      patchValue,
-			OpType:     store.OpTypeMutate,
-		}
-		if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-			h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
-			return
-		}
-		h.writeResponse(conn, protocol.StatusOk, "OK: Update operation queued in transaction.", nil)
-		return
-	}
-
-	if !h.checkWritableOrRespond(conn) {
-		return
-	}
-
-	if !h.CollectionManager.CollectionExists(collectionName) {
-		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", collectionName), nil)
-		return
-	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
-	now := time.Now().UTC()
-
-	updatedValue, patchErr := colStore.Patch(key, func(existingValue []byte) ([]byte, error) {
-		out, _, pErr := uPlan.Apply(existingValue, key, now, false)
-		return out, pErr
-	})
-	if patchErr != nil {
-		if errors.Is(patchErr, store.ErrKeyNotFound) {
-			h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Key '%s' does not exist.", key), nil)
-			return
-		}
-		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to update key '%s': %v", key, patchErr), patchErr)
-		return
-	}
-
-	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: Key '%s' updated in '%s'", key, collectionName), 0), updatedValue)
 }
 
 type updateManyPayload struct {
@@ -362,7 +285,7 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	var responseData []byte
 	if len(failedKeys) > 0 {
 		respObj := bson.M{"failed_keys": failedKeys}
-		if lsn > 0 && h.HasCapability("atomic_ops") {
+		if lsn > 0 {
 			respObj["commit_lsn"] = int64(lsn)
 		}
 		var mErr error
@@ -714,48 +637,6 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 
 	lsn := currentEngineLSN()
 	h.writeResponse(conn, protocol.StatusOk, h.formatMutationMessage(fmt.Sprintf("OK: %d keys deleted.", deletedCount), lsn), h.commitLSNDataOrNil(lsn))
-}
-
-// applyBSONPatchFast aplica un parche BSON preservando _id y created_at.
-func applyBSONPatchFast(existingValue []byte, patchData bson.M, now time.Time) ([]byte, error) {
-	rawDoc := bson.Raw(existingValue)
-	elements, err := rawDoc.Elements()
-	if err != nil {
-		return nil, err
-	}
-
-	newDoc := make(bson.D, 0, len(elements)+len(patchData)+1)
-	patchedKeys := make(map[string]bool)
-
-	for _, elem := range elements {
-		key := elem.Key()
-		if key == globalconst.ID || key == globalconst.CREATED_AT {
-			newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
-			continue
-		}
-		if key == globalconst.UPDATED_AT {
-			continue
-		}
-
-		if patchVal, exists := patchData[key]; exists {
-			newDoc = append(newDoc, bson.E{Key: key, Value: patchVal})
-			patchedKeys[key] = true
-		} else {
-			newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
-		}
-	}
-
-	for k, v := range patchData {
-		if !patchedKeys[k] && k != globalconst.ID && k != globalconst.CREATED_AT && k != globalconst.UPDATED_AT {
-			newDoc = append(newDoc, bson.E{Key: k, Value: v})
-		}
-	}
-
-	if !now.IsZero() {
-		newDoc = append(newDoc, bson.E{Key: globalconst.UPDATED_AT, Value: now})
-	}
-
-	return bson.Marshal(newDoc)
 }
 
 // HandleCollectionUpdateWhere procesa CmdCollectionUpdateWhere por lotes acotados.

@@ -92,7 +92,7 @@ func NewDefaultConfig() Config {
 		WorkerPoolSize:       100,
 		DefaultRootPassword:  "rootpass",
 		DefaultAdminPassword: "adminpass",
-		MemoryProfile:        "default",
+		MemoryProfile:        "balanced",
 		LogLevel:             slog.LevelInfo,
 
 		CacheSizeMB:    256,
@@ -190,32 +190,29 @@ func applyEnvConfig(cfg *Config) {
 		slog.Warn("LUNADB_ADMIN_PASSWORD not set; using default bootstrap password for initial setup")
 	}
 
-	// Optional memory profile preset ("low" / "serverless" / "balanced" / "pro" / "high" / "business" / "default") applied BEFORE explicit MiB overrides.
+	// Memory profile preset ("low" | "balanced" | "high") applied BEFORE explicit MiB overrides.
 	if profEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LUNADB_MEMORY_PROFILE"))); profEnv != "" {
 		switch profEnv {
-		case "low", "serverless":
-			cfg.MemoryProfile = profEnv
+		case "low":
+			cfg.MemoryProfile = "low"
 			cfg.CacheSizeMB = 16
 			cfg.MemTableSizeMB = 8
 			cfg.MaxOpenFiles = 256
 			cfg.MaxQueryMemoryMB = 16
 			cfg.MinFreeDiskMB = 64
 			cfg.ReplHotWindowRecords = 2048
-		case "balanced", "pro":
-			cfg.MemoryProfile = profEnv
+		case "balanced":
+			cfg.MemoryProfile = "balanced"
 			cfg.CacheSizeMB = 64
 			cfg.MemTableSizeMB = 16
 			cfg.ReplHotWindowRecords = 16384
-		case "high", "business":
-			cfg.MemoryProfile = profEnv
+		case "high":
+			cfg.MemoryProfile = "high"
 			cfg.CacheSizeMB = 256
 			cfg.MemTableSizeMB = 32
 			cfg.ReplHotWindowRecords = 65536
-		case "default", "standard":
-			cfg.MemoryProfile = "default"
-			cfg.ReplHotWindowRecords = 65536
 		default:
-			slog.Warn("Invalid LUNADB_MEMORY_PROFILE value, keeping default", "value", profEnv)
+			slog.Warn("Invalid LUNADB_MEMORY_PROFILE value (allowed: low, balanced, high), keeping balanced", "value", profEnv)
 		}
 	}
 
@@ -311,12 +308,8 @@ func applyEnvConfig(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_ACCESS_KEY")); v != "" {
 		cfg.S3AccessKey = v
-	} else if v := strings.TrimSpace(os.Getenv("LUNADB_S3_ACCESS_KEY_ID")); v != "" {
-		cfg.S3AccessKey = v
 	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_S3_SECRET_KEY")); v != "" {
-		cfg.S3SecretKey = v
-	} else if v := strings.TrimSpace(os.Getenv("LUNADB_S3_SECRET_ACCESS_KEY")); v != "" {
 		cfg.S3SecretKey = v
 	}
 	overrideBool("LUNADB_S3_FORCE_PATH_STYLE", &cfg.S3ForcePathStyle)

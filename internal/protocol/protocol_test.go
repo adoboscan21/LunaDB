@@ -9,9 +9,10 @@ import (
 
 func TestDeleteManyRejectsUntrustedHugeKeysCountWithoutOOM(t *testing.T) {
 	var raw bytes.Buffer
-	if err := WriteString(&raw, "users"); err != nil {
-		t.Fatalf("WriteString failed: %v", err)
-	}
+	var lenBuf [4]byte
+	ByteOrder.PutUint32(lenBuf[:], uint32(len("users")))
+	raw.Write(lenBuf[:])
+	raw.WriteString("users")
 	// Atacante declara 0xFFFFFFFF llaves (4.29 mil millones) sin enviar más bytes (P0-10).
 	var hugeCount [4]byte
 	ByteOrder.PutUint32(hugeCount[:], 0xFFFFFFFF)

@@ -121,53 +121,6 @@ func (h *ConnectionHandler) handleCollectionList(_ io.Reader, conn net.Conn) {
 	h.writeResponse(conn, protocol.StatusOk, "OK: Accessible collections listed", bsonData)
 }
 
-// HandleCollectionIndexCreate procesa CmdCollectionIndexCreate ejecutando backfill atómico en disco.
-func (h *ConnectionHandler) HandleCollectionIndexCreate(r io.Reader, conn net.Conn) {
-	remoteAddr := remoteAddrString(conn)
-
-	collectionName, fieldName, err := protocol.ReadCollectionIndexCreateCommand(r)
-	if err != nil {
-		recordWireError(r, err)
-		slog.Error("Failed to read CREATE_INDEX command payload", "error", err, "remote_addr", remoteAddr)
-		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid CREATE_COLLECTION_INDEX command format", nil)
-		return
-	}
-
-	if err := ValidateUserCollectionName(collectionName); err != nil {
-		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
-		return
-	}
-	if fieldName == "" {
-		h.writeResponse(conn, protocol.StatusBadRequest, "Field name cannot be empty", nil)
-		return
-	}
-
-	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
-		slog.Warn("Unauthorized index create attempt", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
-		return
-	}
-
-	if !h.CollectionManager.CollectionExists(collectionName) {
-		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
-		return
-	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
-	if err := colStore.CreateIndex(fieldName); err != nil {
-		slog.Error("Failed to create index", "collection", collectionName, "field", fieldName, "error", err)
-		if errors.Is(err, store.ErrInvalidIndexField) {
-			h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
-			return
-		}
-		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("Failed to create index: %v", err), err)
-		return
-	}
-
-	slog.Info("Index created on collection", "user", h.AuthenticatedUser, "collection", collectionName, "field", fieldName)
-	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Index for field '%s' on collection '%s' created and backfilled.", fieldName, collectionName), nil)
-}
-
 // HandleCollectionIndexDelete procesa CmdCollectionIndexDelete.
 func (h *ConnectionHandler) HandleCollectionIndexDelete(r io.Reader, conn net.Conn) {
 	remoteAddr := remoteAddrString(conn)

@@ -20,8 +20,7 @@ func TestExtJSONv2NormalizationExactPrecisionAndTypes(t *testing.T) {
 		"ratio": {"$numberDouble": "3.14159"},
 		"created_iso": {"$date": "2026-12-14T03:30:00Z"},
 		"updated_epoch": {"$date": {"$numberLong": "1797219000123"}},
-		"payload": {"$binary": {"base64": "THVuYURC", "subType": "00"}},
-		"legacy_bin": {"$binary": "THVuYQ==", "$type": "04"}
+		"payload": {"$binary": {"base64": "THVuYURC", "subType": "00"}}
 	}`
 
 	rawBSON, docID, err := MarshalNormalizedBSON(mustDecodeRawMap(t, input), Options{
@@ -63,10 +62,6 @@ func TestExtJSONv2NormalizationExactPrecisionAndTypes(t *testing.T) {
 	bin, ok := decoded["payload"].(primitive.Binary)
 	if !ok || bin.Subtype != 0x00 || string(bin.Data) != "LunaDB" {
 		t.Fatalf("unexpected $binary: %+v", decoded["payload"])
-	}
-	legBin, ok := decoded["legacy_bin"].(primitive.Binary)
-	if !ok || legBin.Subtype != 0x04 || string(legBin.Data) != "Luna" {
-		t.Fatalf("unexpected legacy $binary: %+v", decoded["legacy_bin"])
 	}
 
 	// Reject NaN/Infinity when RejectNonFinite is enabled

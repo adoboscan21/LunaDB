@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bufio"
-	"bytes"
 	"container/heap"
 	"context"
 	"encoding/base64"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -172,11 +170,8 @@ func decodeKeysetCursor(token string) (indexName string, rawIndexKey []byte, err
 	return indexName, rawIndexKey, nil
 }
 
-// marshalRawResultsEnvelopeWithCursor builds {"results": [...], "next_cursor": "..."} without intermediate bson.M copies.
+// marshalRawResultsEnvelopeWithCursor builds {"results": [...]} (and optional "next_cursor") without intermediate bson.M copies.
 func marshalRawResultsEnvelopeWithCursor(rawDocs []bson.Raw, nextCursor string) []byte {
-	if nextCursor == "" {
-		return marshalRawResultsEnvelope(rawDocs)
-	}
 	var idxBuf [20]byte
 	arrayBodyLen := 0
 	validCount := 0
@@ -189,8 +184,10 @@ func marshalRawResultsEnvelopeWithCursor(rawDocs []bson.Raw, nextCursor string) 
 		validCount++
 	}
 	arrayLen := 4 + arrayBodyLen + 1
-	// "next_cursor" BSON string element: 1 (0x02) + len("next_cursor") + 1 (0x00) + 4 (strLen+1) + len(cursor) + 1 (0x00)
-	cursorElemLen := 1 + len("next_cursor") + 1 + 4 + len(nextCursor) + 1
+	cursorElemLen := 0
+	if nextCursor != "" {
+		cursorElemLen = 1 + len("next_cursor") + 1 + 4 + len(nextCursor) + 1
+	}
 	totalLen := 4 + 1 + 7 + 1 + arrayLen + cursorElemLen + 1
 
 	buf := make([]byte, totalLen)
@@ -220,18 +217,20 @@ func marshalRawResultsEnvelopeWithCursor(rawDocs []bson.Raw, nextCursor string) 
 	buf[pos] = 0x00
 	pos++
 
-	buf[pos] = byte(bsontype.String)
-	pos++
-	copy(buf[pos:], "next_cursor")
-	pos += len("next_cursor")
-	buf[pos] = 0x00
-	pos++
-	binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(nextCursor)+1))
-	pos += 4
-	copy(buf[pos:], nextCursor)
-	pos += len(nextCursor)
-	buf[pos] = 0x00
-	pos++
+	if nextCursor != "" {
+		buf[pos] = byte(bsontype.String)
+		pos++
+		copy(buf[pos:], "next_cursor")
+		pos += len("next_cursor")
+		buf[pos] = 0x00
+		pos++
+		binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(nextCursor)+1))
+		pos += 4
+		copy(buf[pos:], nextCursor)
+		pos += len(nextCursor)
+		buf[pos] = 0x00
+		pos++
+	}
 	buf[pos] = 0x00
 	return buf
 }
@@ -389,9 +388,11 @@ func isProjectionCoveredByIndex(spec store.IndexSpec, projection []string) bool 
 // planCompositeIndexScan evaluates all ready indexes on colStore and returns the optimal composite/covering/order plan.
 // If forcedIndexName != "" (from after_cursor), only that index is considered.
 func planCompositeIndexScan(
+	h *ConnectionHandler,
 	colStore store.DataStore,
 	query *Query,
 	forcedIndexName string,
+	cardCache map[uintptr]int,
 ) (*compositeIndexPlan, error) {
 	specs := colStore.ListIndexSpecs()
 	if len(specs) == 0 {
@@ -561,11 +562,11 @@ func planCompositeIndexScan(
 				continue
 			}
 			if usedFilterCols == 0 && len(residual) > 0 {
-				// Let the legacy cost-based filter-vs-order heuristic decide when filter is completely unrelated to this index.
-				continue
+				// Use an unrelated OrderBy index only when the filter is broad (> 5000 estimated rows or unindexed).
+				if h == nil || len(query.OrderBy) == 0 || h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache) <= 5000 {
+					continue
+				}
 			}
-			// Never overtake a single-field index with zero filter match when a simpler single-field scan works identically,
-			// EXCEPT we DO want composite indexes, covering indexes, cursor pagination, and full-equality + _id order!
 		} else {
 			if !orderSatisfied {
 				return nil, fmt.Errorf("%w: after_cursor index '%s' does not match query order_by", errQueryBadRequest, forcedIndexName)
@@ -583,6 +584,9 @@ func planCompositeIndexScan(
 		//  +50 for composite index (len(Fields) > 1) when filter matches
 		//  +20 for natural forward scan (walkReverse == false)
 		score := len(eqPrefix)*1000 + 100
+		if usedFilterCols == 0 && len(residual) > 0 {
+			score = 50
+		}
 		if rangeBounds.hasBounds {
 			score += 400
 		}
@@ -1565,7 +1569,3 @@ func logSlowQuery(collectionName string, duration time.Duration, query *Query) {
 		)
 	}
 }
-
-// Keep unused imports clean if needed.
-var _ = bytes.Compare
-var _ = sort.Strings

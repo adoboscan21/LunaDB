@@ -184,36 +184,6 @@ func (s *PebbleStore) applyLoadedStats(idxID uint32, st *IndexStats) {
 	s.metaMu.Unlock()
 }
 
-func (s *PebbleStore) loadStatsFromDisk(ctx context.Context) {
-	engStorage, err := s.engine.Storage()
-	if err != nil {
-		return
-	}
-	start := storage.EncodeStatsKey(s.colID, 0)
-	end := storage.EncodeStatsKey(s.colID, ^uint32(0))
-	end = storage.PrefixUpperBound(end)
-	it, err := engStorage.NewIter(ctx, storage.IterOptions{LowerBound: start, UpperBound: end})
-	if err != nil {
-		return
-	}
-	defer it.Close()
-
-	for it.First(); it.Valid(); it.Next() {
-		colID, idxID, ok := storage.DecodeStatsKey(it.Key())
-		if !ok || colID != s.colID {
-			continue
-		}
-		dec, cErr := storage.DecodeCheckedBytes(it.Value())
-		if cErr != nil {
-			continue
-		}
-		var st IndexStats
-		if uErr := bson.Unmarshal(dec, &st); uErr == nil {
-			s.applyLoadedStats(idxID, &st)
-		}
-	}
-}
-
 // =========================================================================
 // POINT READS & SINGLE-DOC CRUD (MVCC + SCHEMA + UNIQUE + DURABLE PEBBLE)
 // =========================================================================
@@ -578,11 +548,6 @@ func (s *PebbleStore) Set(key string, value []byte) error {
 
 func (s *PebbleStore) Insert(key string, value []byte) error {
 	_, err := s.execSingleOp(opInsert, key, value, nil)
-	return err
-}
-
-func (s *PebbleStore) Update(key string, newValue []byte) error {
-	_, err := s.execSingleOp(opUpdate, key, newValue, nil)
 	return err
 }
 
@@ -1198,20 +1163,6 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 	return 0, nil, errors.New("exceeded lock-upgrade retry attempts during PatchMany")
 }
 
-func (s *PebbleStore) UpdateMany(patches map[string][]byte) (int, []string, error) {
-	if len(patches) == 0 {
-		return 0, nil, nil
-	}
-	fnMap := make(map[string]func(existing []byte) ([]byte, error), len(patches))
-	for k, rawVal := range patches {
-		valCopy := rawVal
-		fnMap[k] = func(_ []byte) ([]byte, error) {
-			return valCopy, nil
-		}
-	}
-	return s.PatchMany(fnMap)
-}
-
 func (s *PebbleStore) DeleteMany(keys []string) (int, error) {
 	if len(keys) == 0 {
 		return 0, nil
@@ -1374,12 +1325,6 @@ func (s *PebbleStore) StreamAllContext(ctx context.Context, callback func(key st
 		return ctx.Err()
 	}
 	return it.Error()
-}
-
-func (s *PebbleStore) StreamAllParallel(callback func(key string, value []byte) bool) {
-	_ = s.StreamAllParallelContext(context.Background(), func(_ int, k string, v []byte) bool {
-		return callback(k, v)
-	})
 }
 
 type docKeyInterval struct {
@@ -1670,161 +1615,6 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 					stopFlag.Store(true)
 					_ = it.Close()
 					return
-				}
-				_ = it.Close()
-			}
-		}(w)
-	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return firstErr
-}
-
-// StreamAllParallelContext partitions [colStart, colEnd) into balanced disjoint key-range partitions
-// using Adaptive LCP + SeekGE/Prev over a single shared Snapshot, providing owned value copies per callback.
-func (s *PebbleStore) StreamAllParallelContext(ctx context.Context, callback func(workerID int, key string, value []byte) bool) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	engStorage, err := s.engine.Storage()
-	if err != nil {
-		return err
-	}
-	snap, err := engStorage.NewSnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
-
-	maxWorkers := storage.ComputeParallelScanWorkers(s.engine.MemoryProfile(), runtime.GOMAXPROCS(0))
-	if maxWorkers < 1 {
-		maxWorkers = 1
-	}
-
-	colStart, colEnd := storage.CollectionDataRange(s.colID)
-	targetRanges := maxWorkers * 4
-	if maxWorkers == 1 {
-		targetRanges = 1
-	}
-	intervals, err := partitionCollectionKeyRanges(ctx, snap, colStart, colEnd, targetRanges)
-	if err != nil || len(intervals) == 0 {
-		return err
-	}
-
-	numWorkers := maxWorkers
-	if len(intervals) < numWorkers {
-		numWorkers = len(intervals)
-	}
-	if numWorkers == 1 {
-		for _, iv := range intervals {
-			it, itErr := snap.NewIter(ctx, storage.IterOptions{
-				LowerBound: iv.first,
-				UpperBound: inclusiveEndToUpperBound(iv.last),
-			})
-			if itErr != nil {
-				return itErr
-			}
-			rows := 0
-			stopped := false
-			for it.First(); it.Valid(); it.Next() {
-				rows++
-				if rows&255 == 0 {
-					if ctx.Err() != nil {
-						_ = it.Close()
-						return ctx.Err()
-					}
-					runtime.Gosched()
-				}
-				_, docID, ok := storage.DecodeDocKey(it.Key())
-				if !ok {
-					continue
-				}
-				payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
-				if decErr != nil {
-					continue
-				}
-				if !callback(0, docID, payload) {
-					stopped = true
-					break
-				}
-			}
-			iterErr := it.Error()
-			_ = it.Close()
-			if iterErr != nil {
-				return iterErr
-			}
-			if stopped {
-				break
-			}
-		}
-		return ctx.Err()
-	}
-
-	var nextIdx atomic.Uint32
-	var stopFlag atomic.Bool
-	var errMu sync.Mutex
-	var firstErr error
-	var wg sync.WaitGroup
-
-	for w := 0; w < numWorkers; w++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			for {
-				if stopFlag.Load() || ctx.Err() != nil {
-					return
-				}
-				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(intervals) {
-					return
-				}
-				iv := intervals[idx]
-				it, itErr := snap.NewIter(ctx, storage.IterOptions{
-					LowerBound: iv.first,
-					UpperBound: inclusiveEndToUpperBound(iv.last),
-				})
-				if itErr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = itErr
-					}
-					errMu.Unlock()
-					stopFlag.Store(true)
-					return
-				}
-				rows := 0
-				for it.First(); it.Valid(); it.Next() {
-					rows++
-					if rows&255 == 0 {
-						if stopFlag.Load() || ctx.Err() != nil {
-							_ = it.Close()
-							return
-						}
-						runtime.Gosched()
-					}
-					_, docID, ok := storage.DecodeDocKey(it.Key())
-					if !ok {
-						continue
-					}
-					payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
-					if decErr != nil {
-						continue
-					}
-					if !callback(workerID, docID, payload) {
-						stopFlag.Store(true)
-						_ = it.Close()
-						return
-					}
-				}
-				if iterErr := it.Error(); iterErr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = iterErr
-					}
-					errMu.Unlock()
-					stopFlag.Store(true)
 				}
 				_ = it.Close()
 			}
@@ -2331,8 +2121,6 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 	s.engine.RefreshDiskBytes()
 	return nil
 }
-
-func (s *PebbleStore) DropIndex(fieldOrName string) error { return s.DeleteIndex(fieldOrName) }
 
 func (s *PebbleStore) ListIndexes() []string {
 	s.metaMu.RLock()

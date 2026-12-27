@@ -88,7 +88,6 @@ func TestMultiTenantDynamicResolverSingleflightWakeInvalidateMetricsAndV21Errors
 				Port:       portA,
 				ServerName: "localhost",
 				CAPEM:      string(caPEMA),
-				PoolSize:   8,
 				Status:     "ready",
 			})
 		case "ep-b-fenced.lunadb.test":
@@ -98,7 +97,6 @@ func TestMultiTenantDynamicResolverSingleflightWakeInvalidateMetricsAndV21Errors
 				Port:       portB,
 				ServerName: "localhost",
 				CAPEM:      string(caPEMB),
-				PoolSize:   4,
 				Status:     "ready",
 			})
 		case "ep-waking.lunadb.test":
@@ -119,7 +117,6 @@ func TestMultiTenantDynamicResolverSingleflightWakeInvalidateMetricsAndV21Errors
 				Port:       portA,
 				ServerName: "localhost",
 				CAPEM:      string(caPEMA),
-				PoolSize:   4,
 				Status:     "ready",
 			})
 		case "ep-stuck-waking.lunadb.test":

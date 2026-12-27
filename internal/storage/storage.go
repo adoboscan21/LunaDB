@@ -30,9 +30,8 @@ const (
 var (
 	ErrNotFound           = errors.New("storage: key not found")
 	ErrEngineClosed       = errors.New("storage: engine is closed")
-	ErrDiskFull           = errors.New("storage: free disk space below configured safety watermark")
-	ErrIncompatibleFormat = errors.New("storage: incompatible on-disk data format (legacy v1 bbolt directory detected)")
-	ErrCorruptedData      = errors.New("storage: checksum verification failed (corrupted record)")
+	ErrDiskFull      = errors.New("storage: free disk space below configured safety watermark")
+	ErrCorruptedData = errors.New("storage: checksum verification failed (corrupted record)")
 )
 
 // SyncMode controls durability guarantees on batch commits.

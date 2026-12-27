@@ -16,7 +16,7 @@ import (
 
 func TestPhaseH_Monotonic500msEarlyFence_CommitTimeFencing_ReadFencing_And_WaitForLSN(t *testing.T) {
 	dir := t.TempDir()
-	opts := DefaultEngineOptions(dir)
+	opts := testEngineOptions(dir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	opts.LeaseRequired = true
@@ -122,7 +122,7 @@ func TestPhaseH_V21RollingUpgradeBackwardCompatibility(t *testing.T) {
 		t.Fatalf("rand.Read: %v", err)
 	}
 
-	opts := DefaultEngineOptions(dataDir)
+	opts := testEngineOptions(dataDir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	opts.BackupEncryptionKey = encKey
@@ -142,25 +142,30 @@ func TestPhaseH_V21RollingUpgradeBackwardCompatibility(t *testing.T) {
 		t.Fatalf("Insert d1: %v", err)
 	}
 
-	// Verify v2.1 shallow merge semantics when update payload has zero '$' operator keys!
+	// Non-$ patches are rejected cleanly under Zero-Legacy v3.2 strict $-operator policy.
 	legacyPatch, _ := bson.Marshal(bson.M{"views": int64(25)})
-	uPlan, err := CompileUpdateSpec(legacyPatch)
+	if _, err := CompileUpdateSpec(legacyPatch); !errors.Is(err, ErrInvalidUpdateOp) {
+		t.Fatalf("expected ErrInvalidUpdateOp for non-$ patch, got %v", err)
+	}
+	// Explicit $set preserves sibling fields cleanly.
+	setPatch, _ := bson.Marshal(bson.M{"$set": bson.M{"views": int64(25)}})
+	uPlan, err := CompileUpdateSpec(setPatch)
 	if err != nil {
-		t.Fatalf("CompileUpdateSpec v2.1 non-$ patch: %v", err)
+		t.Fatalf("CompileUpdateSpec $set patch: %v", err)
 	}
 	if _, err := col.Mutate("d1", MutateOptions{Update: uPlan}); err != nil {
-		t.Fatalf("v2.1 non-$ Mutate failed: %v", err)
+		t.Fatalf("$set Mutate failed: %v", err)
 	}
 	gotRaw, ok := col.Get("d1")
 	if !ok {
-		t.Fatal("expected d1 after v2.1 Patch")
+		t.Fatal("expected d1 after $set Patch")
 	}
 	var gotDoc bson.M
 	if err := bson.Unmarshal(gotRaw, &gotDoc); err != nil {
 		t.Fatalf("Unmarshal d1: %v", err)
 	}
 	if gotDoc["title"] != "Base v2.1" || gotDoc["views"] != int64(25) {
-		t.Fatalf("v2.1 shallow merge broke sibling fields: %+v", gotDoc)
+		t.Fatalf("$set merge broke sibling fields: %+v", gotDoc)
 	}
 
 	// Take an encrypted base backup at baseLSN.

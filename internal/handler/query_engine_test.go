@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net"
@@ -39,7 +40,7 @@ func execWireQuery(t *testing.T, conn net.Conn, collection string, q bson.M) (pr
 func TestNotFilterCountOver1000AndDistinctOver1000(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	col := env.cm.GetCollection("inventory")
-	_ = col.CreateIndex("status")
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "status", Fields: []store.IndexFieldSpec{{Field: "status", Direction: "asc"}}}); return e }()
 
 	// Insertar 1,350 documentos (1,200 activos y 150 archivados) para probar P0-12 (NOT) y P0-13 (COUNT/DISTINCT > 1000).
 	batch := make(map[string][]byte, 1350)
@@ -208,7 +209,7 @@ func TestLikeCaseInsensitiveAndNumericPrefixWithAndWithoutIndex(t *testing.T) {
 
 	// Antes del índice (Full Table Scan) y después del índice (B-Tree Range + Regex) deben coincidir 100% (P1-03).
 	checkLikes("unindexed")
-	if err := col.CreateIndex("label"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "label", Fields: []store.IndexFieldSpec{{Field: "label", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(label) failed: %v", err)
 	}
 	checkLikes("indexed")
@@ -272,8 +273,8 @@ func TestStrictComparatorTransitivityAndLargeInt64Queries(t *testing.T) {
 	// 2. Verificar en consultas reales que "001" != 1, true != "true", DateTime funciona y big1 != big0.
 	env := setupHandlerTestEnv(t)
 	col := env.cm.GetCollection("strict_types")
-	_ = col.CreateIndex("v")
-	_ = col.CreateIndex("ts")
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "v", Fields: []store.IndexFieldSpec{{Field: "v", Direction: "asc"}}}); return e }()
+	_ = func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "ts", Fields: []store.IndexFieldSpec{{Field: "ts", Direction: "asc"}}}); return e }()
 
 	ts1 := time.Date(2026, 3, 10, 15, 0, 0, 0, time.UTC)
 	ts2 := time.Date(2026, 3, 20, 15, 0, 0, 0, time.UTC)
@@ -349,7 +350,7 @@ func TestLookupsRBACChained1ToNAndUnhashableLocalField(t *testing.T) {
 	_ = suppliers.Insert("sup-1", sRaw)
 
 	products := env.cm.GetCollection("products")
-	_ = products.CreateIndex("category_id")
+	_ = func() error { _, e := products.CreateIndexEx(context.Background(), store.IndexSpec{Name: "category_id", Fields: []store.IndexFieldSpec{{Field: "category_id", Direction: "asc"}}}); return e }()
 	p1Raw, _ := bson.Marshal(bson.M{"_id": "prod-1", "category_id": "cat-A", "name": "Laptop", "supplierId": "sup-1"})
 	p2Raw, _ := bson.Marshal(bson.M{"_id": "prod-2", "category_id": "cat-A", "name": "Monitor", "supplierId": "sup-1"})
 	_ = products.Insert("prod-1", p1Raw)
@@ -472,7 +473,7 @@ func TestNegativeAndHugeLimitOffsetExplainRegexLRUAndConcurrentWhereMutations(t 
 			_, _ = authClient(t, wConn, "admin", "adminpass")
 
 			qB, _ := bson.Marshal(bson.M{"filter": bson.M{"field": "level", "op": "=", "value": "WARN"}})
-			pB, _ := bson.Marshal(bson.M{"patched_by": worker})
+			pB, _ := bson.Marshal(bson.M{"$set": bson.M{"patched_by": worker}})
 			_ = protocol.WriteCollectionUpdateWhereCommand(wConn, "logs_table", qB, pB)
 			if stU, _, _ := readClientResponse(t, wConn); stU != protocol.StatusOk {
 				t.Errorf("concurrent UPDATE_WHERE failed: %v", stU)
@@ -539,13 +540,13 @@ func (c *countingDataStore) GetMany(keys []string) map[string][]byte {
 func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	col := env.cm.GetCollection("planner_cache")
-	if err := col.CreateIndex("score"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "score", Fields: []store.IndexFieldSpec{{Field: "score", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(score) failed: %v", err)
 	}
-	if err := col.CreateIndex("status"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "status", Fields: []store.IndexFieldSpec{{Field: "status", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(status) failed: %v", err)
 	}
-	if err := col.CreateIndex("label"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "label", Fields: []store.IndexFieldSpec{{Field: "label", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(label) failed: %v", err)
 	}
 
@@ -603,7 +604,7 @@ func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
 		t.Fatalf("expected cached cost %d, got %d", cost1, cost2)
 	}
 	_, _, _ = h.findCandidateKeysFromFilter(spy, q.Filter, cardCache)
-	selected := h.determineSelectedFilterIndex(spy, q.Filter, cardCache)
+	selected := func() string { idx, _ := h.determineSelectedFilterIndexWithMode(spy, q.Filter, cardCache); return idx }()
 	if selected == "" {
 		t.Fatalf("expected an index selected for AND filter")
 	}
@@ -620,13 +621,13 @@ func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {
 func TestIndexOnlyOffsetSkippingCILikeExplainAndRawBSONEnvelope(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	col := env.cm.GetCollection("opt_orders")
-	if err := col.CreateIndex("seq"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "seq", Fields: []store.IndexFieldSpec{{Field: "seq", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(seq) failed: %v", err)
 	}
-	if err := col.CreateIndex("title"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "title", Fields: []store.IndexFieldSpec{{Field: "title", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(title) failed: %v", err)
 	}
-	if err := col.CreateIndex("customer_id"); err != nil {
+	if err := func() error { _, e := col.CreateIndexEx(context.Background(), store.IndexSpec{Name: "customer_id", Fields: []store.IndexFieldSpec{{Field: "customer_id", Direction: "asc"}}}); return e }(); err != nil {
 		t.Fatalf("CreateIndex(customer_id) failed: %v", err)
 	}
 
@@ -732,7 +733,7 @@ func TestIndexOnlyOffsetSkippingCILikeExplainAndRawBSONEnvelope(t *testing.T) {
 	spy := &countingDataStore{DataStore: col}
 	h := &ConnectionHandler{CollectionManager: env.cm}
 	lim := 10
-	spyRes, err := h.processCollectionQueryWithStore("opt_orders", spy, &Query{
+	spyRes, _, err := h.processCollectionQueryWithStoreEx("opt_orders", spy, &Query{
 		Filter:  map[string]any{"field": "seq", "op": ">=", "value": 100},
 		OrderBy: []OrderByClause{{Field: "seq", Direction: "asc"}},
 		Limit:   &lim,
@@ -770,8 +771,8 @@ func TestIndexOnlyOffsetSkippingCILikeExplainAndRawBSONEnvelope(t *testing.T) {
 		t.Fatalf("expected index_only_offset_skip=true on bounded order scan, got %v", expRangeDoc)
 	}
 
-	// 6. Verificar que marshalRawResultsEnvelope produce BSON 100% válido e idéntico tanto vacío como poblado.
-	emptyEnv := marshalRawResultsEnvelope(nil)
+	// 6. Verificar que marshalRawResultsEnvelopeWithCursor produce BSON 100% válido e idéntico tanto vacío como poblado.
+	emptyEnv := marshalRawResultsEnvelopeWithCursor(nil, "")
 	var emptyOut bson.M
 	if err := bson.Unmarshal(emptyEnv, &emptyOut); err != nil {
 		t.Fatalf("Unmarshal empty raw envelope failed: %v", err)
@@ -782,7 +783,7 @@ func TestIndexOnlyOffsetSkippingCILikeExplainAndRawBSONEnvelope(t *testing.T) {
 
 	raw1, _ := bson.Marshal(bson.M{"_id": "a", "n": int64(9007199254740993)})
 	raw2, _ := bson.Marshal(bson.M{"_id": "b", "s": "hola"})
-	popEnv := marshalRawResultsEnvelope([]bson.Raw{raw1, raw2})
+	popEnv := marshalRawResultsEnvelopeWithCursor([]bson.Raw{raw1, raw2}, "")
 	var popOut bson.M
 	if err := bson.Unmarshal(popEnv, &popOut); err != nil {
 		t.Fatalf("Unmarshal populated raw envelope failed: %v", err)

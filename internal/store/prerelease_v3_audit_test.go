@@ -114,8 +114,8 @@ func TestPreReleaseV3_P001_StaleSnapshotNeverPoisonsVecPageCacheAndDeleteIndexSe
 			}
 		}()
 	}
-	if err := col.DropIndex("idx_emb"); err != nil {
-		t.Fatalf("DropIndex(idx_emb): %v", err)
+	if err := col.DeleteIndex("idx_emb"); err != nil {
+		t.Fatalf("DeleteIndex(idx_emb): %v", err)
 	}
 	wg.Wait()
 }

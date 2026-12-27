@@ -7,12 +7,13 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
 func TestPhaseC_HybridQueryPlannerAndExplainModes(t *testing.T) {
 	dir := t.TempDir()
-	opts := store.DefaultEngineOptions(dir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(dir)
 	opts.MinFreeDiskBytes = 0
 	opts.CacheSizeBytes = 16 << 20
 	opts.MemTableSizeBytes = 8 << 20

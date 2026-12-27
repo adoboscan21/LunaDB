@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -466,54 +465,6 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Query executed on collection '%s'", collectionName), responseBytes)
 }
 
-// marshalRawResultsEnvelope ensambla directamente el documento BSON {"results": [doc0, doc1, ...]}
-// a partir de []bson.Raw ya validados en disco, eliminando el ciclo bson.Unmarshal -> bson.M -> bson.Marshal.
-func marshalRawResultsEnvelope(rawDocs []bson.Raw) []byte {
-	var idxBuf [20]byte
-	arrayBodyLen := 0
-	validCount := 0
-	for _, doc := range rawDocs {
-		if len(doc) < 5 {
-			continue
-		}
-		idxBytes := strconv.AppendInt(idxBuf[:0], int64(validCount), 10)
-		// 1 (bsontype.EmbeddedDocument) + len(idx) + 1 (0x00) + len(doc)
-		arrayBodyLen += 1 + len(idxBytes) + 1 + len(doc)
-		validCount++
-	}
-	arrayLen := 4 + arrayBodyLen + 1
-	// 4 (doc len) + 1 (0x04 Array) + len("results") + 1 (0x00) + arrayLen + 1 (0x00)
-	totalLen := 4 + 1 + 7 + 1 + arrayLen + 1
-
-	buf := make([]byte, totalLen)
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(totalLen))
-	buf[4] = byte(bsontype.Array)
-	copy(buf[5:12], "results")
-	buf[12] = 0x00
-	binary.LittleEndian.PutUint32(buf[13:17], uint32(arrayLen))
-
-	pos := 17
-	idx := 0
-	for _, doc := range rawDocs {
-		if len(doc) < 5 {
-			continue
-		}
-		buf[pos] = byte(bsontype.EmbeddedDocument)
-		pos++
-		idxBytes := strconv.AppendInt(idxBuf[:0], int64(idx), 10)
-		copy(buf[pos:], idxBytes)
-		pos += len(idxBytes)
-		buf[pos] = 0x00
-		pos++
-		copy(buf[pos:], doc)
-		pos += len(doc)
-		idx++
-	}
-	buf[pos] = 0x00   // fin del array "results"
-	buf[pos+1] = 0x00 // fin del documento envolvente
-	return buf
-}
-
 func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
 	if query.Offset < 0 {
 		return fmt.Errorf("%w: offset cannot be negative (%d)", errQueryBadRequest, query.Offset)
@@ -651,19 +602,9 @@ func applyAggregatedPostProcessing(rows []bson.M, query *Query) []bson.M {
 	return rows
 }
 
-func (h *ConnectionHandler) processCollectionQuery(collectionName string, query *Query) (any, error) {
-	res, _, err := h.processCollectionQueryEx(collectionName, query)
-	return res, err
-}
-
 func (h *ConnectionHandler) processCollectionQueryEx(collectionName string, query *Query) (any, string, error) {
 	colStore := h.CollectionManager.GetCollection(collectionName)
 	return h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
-}
-
-func (h *ConnectionHandler) processCollectionQueryWithStore(collectionName string, colStore store.DataStore, query *Query) (any, error) {
-	res, _, err := h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
-	return res, err
 }
 
 func (h *ConnectionHandler) processCollectionQueryWithStoreEx(collectionName string, colStore store.DataStore, query *Query) (any, string, error) {
@@ -774,7 +715,7 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 				return nil, "", cErr
 			}
 		}
-		plan, planErr := planCompositeIndexScan(colStore, query, cursorIdxName)
+		plan, planErr := planCompositeIndexScan(h, colStore, query, cursorIdxName, cardCache)
 		if planErr != nil {
 			return nil, "", planErr
 		}
@@ -794,264 +735,6 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 		}
 	}
 
-	// Permite reutilizar llaves ya obtenidas en el sondeo rápido (1 solo escaneo de índice en igualdad / LIKE prefijo).
-	var precomputedKeys []string
-	var hasPrecomputedKeys bool
-	var precomputedRemaining map[string]any
-
-	// 4. OPTIMIZACIÓN DE PAGINACIÓN PROFUNDA: B-TREE ORDER SCAN FAST PATH + INDEX-ONLY OFFSET SKIPPING (P2-02)
-	if !usedFastPath && len(query.OrderBy) == 1 && !isAggregationOrCount {
-		orderField := query.OrderBy[0].Field
-		isDesc := strings.EqualFold(query.OrderBy[0].Direction, globalconst.SortDesc)
-
-		if colStore.HasIndex(orderField) {
-			orderBounds, residualFilter := extractOrderFieldBounds(query.Filter, orderField)
-
-			if orderBounds.empty {
-				paginatedRaw = []bson.Raw{}
-				usedFastPath = true
-			} else if len(residualFilter) == 0 {
-				// El filtro (vacío o 100% acotado sobre orderField) se satisface íntegramente con el índice:
-				// saltar OFFSET directamente en el K-Way Merge sin leer ni descomprimir documentos del bucket principal.
-				limit := -1
-				if query.Limit != nil {
-					limit = *query.Limit
-				}
-				if limit == 0 {
-					paginatedRaw = []bson.Raw{}
-					usedFastPath = true
-				} else {
-					offset := query.Offset
-					seenKeys := make(map[string]struct{}, safePreallocCap(offset+max(limit, 0)))
-					var targetKeys []string
-					if limit > 0 {
-						targetKeys = make([]string, 0, safePreallocCap(limit))
-					}
-					matchCount := 0
-					stoppedEarly := false
-					var memErr error
-
-					streamFn := func(cb func(string) bool) (bool, error) {
-						if orderBounds.hasBounds {
-							return colStore.StreamByIndexRangeContext(budget.ctx, orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
-						}
-						return colStore.StreamByIndexContext(budget.ctx, orderField, isDesc, cb)
-					}
-
-					streamOk, sErr := streamFn(func(key string) bool {
-						if _, seen := seenKeys[key]; seen {
-							return true
-						}
-						if err := budget.AddMem(int64(len(key) + 32)); err != nil {
-							memErr = err
-							return false
-						}
-						seenKeys[key] = struct{}{}
-						matchCount++
-						if matchCount > offset {
-							targetKeys = append(targetKeys, key)
-							if limit != -1 && len(targetKeys) >= limit {
-								stoppedEarly = true
-								return false
-							}
-						}
-						return true
-					})
-					if memErr != nil {
-						return nil, "", memErr
-					}
-					if sErr != nil {
-						if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
-							return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, sErr)
-						}
-						return nil, "", sErr
-					}
-					if streamOk {
-						if len(targetKeys) > 0 {
-							fetchedDocs := colStore.GetMany(targetKeys)
-							paginatedRaw = make([]bson.Raw, 0, len(targetKeys))
-							for _, k := range targetKeys {
-								if vBytes, found := fetchedDocs[k]; found {
-									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
-										return nil, "", err
-									}
-									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
-								}
-							}
-						} else {
-							paginatedRaw = []bson.Raw{}
-						}
-
-						// Si una eliminación concurrente borró alguna llave entre el índice y GetMany,
-						// ejecutar respaldo con verificación viva para garantizar exactitud de LIMIT/OFFSET.
-						if stoppedEarly && limit != -1 && len(paginatedRaw) < limit {
-							paginatedRaw = make([]bson.Raw, 0, safePreallocCap(limit))
-							seenFallback := make(map[string]struct{}, safePreallocCap(offset+limit))
-							liveCount := 0
-							_, fbErr := streamFn(func(key string) bool {
-								if _, seen := seenFallback[key]; seen {
-									return true
-								}
-								if err := budget.AddMem(int64(len(key) + 32)); err != nil {
-									memErr = err
-									return false
-								}
-								seenFallback[key] = struct{}{}
-								vBytes, found := colStore.Get(key)
-								if !found {
-									return true
-								}
-								liveCount++
-								if liveCount > offset {
-									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
-										memErr = err
-										return false
-									}
-									paginatedRaw = append(paginatedRaw, bson.Raw(vBytes))
-									if len(paginatedRaw) >= limit {
-										return false
-									}
-								}
-								return true
-							})
-							if memErr != nil {
-								return nil, "", memErr
-							}
-							if fbErr != nil {
-								if errors.Is(fbErr, context.DeadlineExceeded) || errors.Is(fbErr, context.Canceled) {
-									return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, fbErr)
-								}
-								return nil, "", fbErr
-							}
-						}
-						usedFastPath = true
-					}
-				}
-			} else {
-				// El filtro tiene predicados residuales fuera de orderField.
-				// Sondeo de 1 sola pasada para filtros simples indexados (=, IS_NULL, LIKE prefijo):
-				// si caben en <= 5000 llaves, evitamos el doble escaneo IndexCount + Lookup.
-				useOrderScan := false
-				if keys, rem, handled, truncated, lErr := h.trySinglePassCappedLookupContext(budget.ctx, colStore, query.Filter, 5000); lErr != nil {
-					if errors.Is(lErr, context.DeadlineExceeded) || errors.Is(lErr, context.Canceled) {
-						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, lErr)
-					}
-					return nil, "", lErr
-				} else if handled {
-					if truncated {
-						useOrderScan = true
-					} else {
-						precomputedKeys = keys
-						precomputedRemaining = rem
-						hasPrecomputedKeys = true
-					}
-				} else {
-					filterCost := h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
-					if filterCost > 5000 || filterCost == maxInt {
-						useOrderScan = true
-					}
-				}
-
-				if useOrderScan {
-					limit := -1
-					if query.Limit != nil {
-						limit = *query.Limit
-					}
-					if limit == 0 {
-						paginatedRaw = []bson.Raw{}
-						usedFastPath = true
-					} else {
-						offset := query.Offset
-						matchCount := 0
-						seenKeys := make(map[string]struct{})
-						compiledEvaluator := h.compileFilter(residualFilter)
-
-						// Micro-batched point reads (GetMany) over Pebble storage.
-						const fetchChunkSize = 128
-						pendingKeys := make([]string, 0, fetchChunkSize)
-						done := false
-						var memErr error
-
-						flushPending := func() bool {
-							if len(pendingKeys) == 0 {
-								return true
-							}
-							fetched := colStore.GetMany(pendingKeys)
-							for _, k := range pendingKeys {
-								vBytes, found := fetched[k]
-								if !found {
-									continue
-								}
-								rawDoc := bson.Raw(vBytes)
-								if !compiledEvaluator(rawDoc) {
-									continue
-								}
-								matchCount++
-								if matchCount > offset {
-									if err := budget.AddMem(int64(len(vBytes) + 32)); err != nil {
-										memErr = err
-										done = true
-										pendingKeys = pendingKeys[:0]
-										return false
-									}
-									paginatedRaw = append(paginatedRaw, rawDoc)
-									if limit != -1 && len(paginatedRaw) >= limit {
-										done = true
-										pendingKeys = pendingKeys[:0]
-										return false
-									}
-								}
-							}
-							pendingKeys = pendingKeys[:0]
-							return true
-						}
-
-						streamFn := func(cb func(string) bool) (bool, error) {
-							if orderBounds.hasBounds {
-								return colStore.StreamByIndexRangeContext(budget.ctx, orderField, orderBounds.low, orderBounds.high, orderBounds.lInc, orderBounds.hInc, isDesc, cb)
-							}
-							return colStore.StreamByIndexContext(budget.ctx, orderField, isDesc, cb)
-						}
-
-						streamOk, sErr := streamFn(func(key string) bool {
-							if _, seen := seenKeys[key]; seen {
-								return true
-							}
-							if err := budget.AddMem(int64(len(key) + 32)); err != nil {
-								memErr = err
-								return false
-							}
-							seenKeys[key] = struct{}{}
-							pendingKeys = append(pendingKeys, key)
-							if len(pendingKeys) >= fetchChunkSize {
-								return flushPending()
-							}
-							return true
-						})
-						if memErr != nil {
-							return nil, "", memErr
-						}
-						if sErr != nil {
-							if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
-								return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, sErr)
-							}
-							return nil, "", sErr
-						}
-						if streamOk {
-							if !done {
-								flushPending()
-								if memErr != nil {
-									return nil, "", memErr
-								}
-							}
-							usedFastPath = true
-						}
-					}
-				}
-			}
-		}
-	}
-
 	var finalRawResults []bson.Raw
 
 	if !usedFastPath {
@@ -1059,25 +742,19 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 		var usedIndex bool
 		var remainingFilter map[string]any
 
-		if hasPrecomputedKeys {
-			candidateKeys = precomputedKeys
-			usedIndex = true
-			remainingFilter = precomputedRemaining
-		} else {
-			_, hasOr := query.Filter[globalconst.OpOr]
+		_, hasOr := query.Filter[globalconst.OpOr]
 
-			if canShortCircuit && hasOr {
-				usedIndex = false
-				remainingFilter = query.Filter
-			} else {
-				var candErr error
-				candidateKeys, usedIndex, remainingFilter, candErr = h.findCandidateKeysFromFilterContext(budget.ctx, colStore, query.Filter, cardCache)
-				if candErr != nil {
-					if errors.Is(candErr, context.DeadlineExceeded) || errors.Is(candErr, context.Canceled) {
-						return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, candErr)
-					}
-					return nil, "", candErr
+		if canShortCircuit && hasOr {
+			usedIndex = false
+			remainingFilter = query.Filter
+		} else {
+			var candErr error
+			candidateKeys, usedIndex, remainingFilter, candErr = h.findCandidateKeysFromFilterContext(budget.ctx, colStore, query.Filter, cardCache)
+			if candErr != nil {
+				if errors.Is(candErr, context.DeadlineExceeded) || errors.Is(candErr, context.Canceled) {
+					return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, candErr)
 				}
+				return nil, "", candErr
 			}
 		}
 
@@ -2063,104 +1740,6 @@ func buildFastLikeMatcher(pattern string) (func(string) bool, bool) {
 	}
 }
 
-// trySinglePassCappedLookup ejecuta en una sola pasada (sin IndexCount previo) filtros simples indexados
-// (=, IS_NULL, LIKE prefijo), evitando el doble escaneo B-Tree en la ruta más caliente de consultas.
-func (h *ConnectionHandler) trySinglePassCappedLookup(
-	colStore store.DataStore,
-	filter map[string]any,
-	maxKeys int,
-) (keys []string, remainingFilter map[string]any, handled bool, truncated bool) {
-	keys, remainingFilter, handled, truncated, _ = h.trySinglePassCappedLookupContext(context.Background(), colStore, filter, maxKeys)
-	return keys, remainingFilter, handled, truncated
-}
-
-func (h *ConnectionHandler) trySinglePassCappedLookupContext(
-	ctx context.Context,
-	colStore store.DataStore,
-	filter map[string]any,
-	maxKeys int,
-) (keys []string, remainingFilter map[string]any, handled bool, truncated bool, err error) {
-	if len(filter) == 0 {
-		return nil, nil, false, false, nil
-	}
-	if _, hasAnd := filter[globalconst.OpAnd]; hasAnd {
-		return nil, nil, false, false, nil
-	}
-	if _, hasOr := filter[globalconst.OpOr]; hasOr {
-		return nil, nil, false, false, nil
-	}
-	_, hasNot := filter[globalconst.OpNot]
-	field, fieldOk := filter["field"].(string)
-	op, opOk := filter["op"].(string)
-	if !fieldOk || !opOk || !colStore.HasIndex(field) {
-		return nil, nil, false, false, nil
-	}
-	value := filter["value"]
-
-	switch op {
-	case globalconst.OpEqual:
-		var lookupVal any
-		if value == nil {
-			lookupVal = store.IndexNull()
-		} else {
-			lookupVal = value
-		}
-		foundKeys, used, trunc, lErr := colStore.LookupCappedContext(ctx, field, lookupVal, maxKeys+1)
-		if lErr != nil {
-			return nil, nil, false, false, lErr
-		}
-		if !used {
-			return nil, nil, false, false, nil
-		}
-		if trunc {
-			return nil, nil, true, true, nil
-		}
-		if hasNot {
-			return foundKeys, filter, true, false, nil
-		}
-		return foundKeys, nil, true, false, nil
-
-	case globalconst.OpIsNull:
-		foundKeys, used, trunc, lErr := colStore.LookupCappedContext(ctx, field, store.IndexNull(), maxKeys+1)
-		if lErr != nil {
-			return nil, nil, false, false, lErr
-		}
-		if !used {
-			return nil, nil, false, false, nil
-		}
-		if trunc {
-			return nil, nil, true, true, nil
-		}
-		if hasNot {
-			return foundKeys, filter, true, false, nil
-		}
-		return foundKeys, nil, true, false, nil
-
-	case globalconst.OpLike:
-		strVal, isStr := value.(string)
-		if !isStr {
-			return nil, nil, false, false, nil
-		}
-		prefix, _, ok := extractLikePrefix(strVal)
-		if !ok {
-			return nil, nil, false, false, nil
-		}
-		foundKeys, used, trunc, lErr := colStore.LookupPrefixCICappedContext(ctx, field, prefix, maxKeys+1)
-		if lErr != nil {
-			return nil, nil, false, false, lErr
-		}
-		if !used {
-			return nil, nil, false, false, nil
-		}
-		if trunc {
-			return nil, nil, true, true, nil
-		}
-		return foundKeys, filter, true, false, nil
-	}
-
-	return nil, nil, false, false, nil
-}
-
 func (h *ConnectionHandler) findCandidateKeysFromFilter(
 	colStore store.DataStore,
 	filter map[string]any,
@@ -2734,13 +2313,6 @@ func compileLeafCondition(keys []string, op string, value any) func(bson.Raw) bo
 	default:
 		return func(bson.Raw) bool { return false }
 	}
-}
-
-func (h *ConnectionHandler) matchFilter(itemBSON []byte, filter map[string]any) bool {
-	if len(filter) == 0 {
-		return true
-	}
-	return h.compileFilter(filter)(bson.Raw(itemBSON))
 }
 
 func lookupTypedRawValue(doc bson.Raw, keys []string) (any, bool) {
@@ -3710,7 +3282,7 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 			}
 			cursorIdx = idx
 		}
-		if plan, pErr := planCompositeIndexScan(colStore, query, cursorIdx); pErr == nil && plan != nil {
+		if plan, pErr := planCompositeIndexScan(h, colStore, query, cursorIdx, cardCache); pErr == nil && plan != nil {
 			indexUsed = plan.Spec.Name
 			if _, okSt := colStore.GetStats(plan.Spec.ID); okSt {
 				statsAvailable = true
@@ -3799,15 +3371,6 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	}
 
 	return []bson.M{explainResult}, nil
-}
-
-func (h *ConnectionHandler) determineSelectedFilterIndex(
-	colStore store.DataStore,
-	filter map[string]any,
-	cardCache map[uintptr]int,
-) string {
-	idx, _ := h.determineSelectedFilterIndexWithMode(colStore, filter, cardCache)
-	return idx
 }
 
 func (h *ConnectionHandler) determineSelectedFilterIndexWithMode(

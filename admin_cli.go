@@ -200,9 +200,9 @@ func dialLocalLoopbackRoot() (*tls.Conn, error) {
 		return nil, err
 	}
 	hb, _ := bson.Marshal(protocol.ClientHello{
-		ProtocolVersion: 2,
+		ProtocolVersion: 3,
 		ClientName:      "lunadb-local-admin",
-		Capabilities:    protocol.ServerCapabilitiesV2,
+		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err := protocol.WriteHelloCommand(conn, hb); err != nil {
 		_ = conn.Close()

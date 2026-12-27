@@ -11,12 +11,13 @@ import (
 	"lunadb/internal/globalconst"
 	"lunadb/internal/handler"
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
 func TestBootstrapUsersAndGracefulShutdownWithTimeouts(t *testing.T) {
 	tmpDir := t.TempDir()
-	opts := store.DefaultEngineOptions(tmpDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	if err := store.InitEngine(opts); err != nil {
 		t.Fatalf("InitEngine failed: %v", err)
@@ -94,6 +95,9 @@ func TestBootstrapUsersAndGracefulShutdownWithTimeouts(t *testing.T) {
 		t.Fatalf("net.Dial activeConn failed: %v", err)
 	}
 	defer activeConn.Close()
+	hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	_ = protocol.WriteHelloCommand(activeConn, hb)
+	_, _, _, _ = protocol.ReadResponse(activeConn)
 	_ = protocol.WriteAuthenticateCommand(activeConn, "admin", cfg.DefaultAdminPassword)
 
 	if err := srv.Shutdown(); err != nil {

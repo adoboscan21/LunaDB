@@ -563,12 +563,12 @@ func (p *UpstreamPool) dialRawAndHello(ctx context.Context) (net.Conn, *protocol
 		return nil, nil, fmt.Errorf("%w: TLS handshake failed: %v", ErrUpstreamUnavailable, err)
 	}
 
-	// Negotiate Protocol v2 via CmdHello so structured_errors and server metadata are active.
+	// Negotiate mandatory Protocol v3 via CmdHello so structured_errors and server metadata are active.
 	helloPayload, err := bson.Marshal(protocol.ClientHello{
-		ProtocolVersion: 2,
+		ProtocolVersion: 3,
 		ClientName:      "lunadb-api",
 		ClientVersion:   "3.0.0",
-		Capabilities:    protocol.ServerCapabilitiesV2,
+		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err != nil {
 		_ = tlsConn.Close()

@@ -88,7 +88,7 @@ func TestPostStress_RollbackExemptFromRateLimit_ConcurrentSockets(t *testing.T) 
 
 			dupDoc, _ := bson.Marshal(bson.M{"worker": workerID})
 			for iter := 0; iter < iterationsPerWorker; iter++ {
-				if err := protocol.WriteBeginCommand(conn); err != nil {
+				if err := protocol.WriteBeginExCommand(conn, nil); err != nil {
 					t.Errorf("worker %d iter %d WriteBeginCommand: %v", workerID, iter, err)
 					return
 				}

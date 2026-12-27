@@ -349,9 +349,9 @@ func TestGatewayEndToEndHTTP2ProtocolAndPool(t *testing.T) {
 		t.Fatalf("expected 400 ERR_SCHEMA_VIOLATION, got %d %+v", r.StatusCode, b)
 	}
 
-	// Update, SetMany, Analyze, Query with keyset cursor & aggregations
-	if r, b := doReq(http.MethodPost, "/v1/rpc", authHdr, []byte(`{"op":"update","collection":"accounts","key":"a1","patch":{"score":150}}`)); r.StatusCode != 200 {
-		t.Fatalf("update a1 failed: %d %+v", r.StatusCode, b)
+	// Mutate, SetMany, Analyze, Query with keyset cursor & aggregations
+	if r, b := doReq(http.MethodPost, "/v1/rpc", authHdr, []byte(`{"op":"mutate","collection":"accounts","key":"a1","update":{"$set":{"score":150}}}`)); r.StatusCode != 200 {
+		t.Fatalf("mutate a1 failed: %d %+v", r.StatusCode, b)
 	}
 	if r, b := doReq(http.MethodPost, "/v1/rpc", authHdr, []byte(`{
 		"op":"set_many","collection":"accounts",
@@ -591,7 +591,7 @@ func TestGatewayRequestTimeout504(t *testing.T) {
 					return
 				}
 				_, _ = protocol.ReadHelloCommand(conn)
-				shBytes, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 2, ServerVersion: "2.0.0", Role: "primary"})
+				shBytes, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, ServerVersion: "2.0.0", Role: "primary"})
 				_ = protocol.WriteResponse(conn, protocol.StatusOk, "OK", shBytes)
 				// 2. Read CmdAuthenticate
 				if _, err := io.ReadFull(conn, cmd[:]); err != nil {

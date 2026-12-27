@@ -32,6 +32,7 @@ import (
 	"lunadb/internal/handler"
 	"lunadb/internal/objstore"
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
@@ -120,7 +121,7 @@ func TestManagerPITRArchiverTargetLSNAndTargetTime(t *testing.T) {
 	mgr := NewManager("async", 2*time.Second, walDir)
 	defer mgr.Close()
 
-	opts := store.DefaultEngineOptions(dataDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(dataDir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	opts.WALArchiveDir = walDir
@@ -231,7 +232,7 @@ func TestManagerSemiSyncStreamingAndReconnect(t *testing.T) {
 	mgr := NewManager("semi_sync", 3*time.Second, "")
 	defer mgr.Close()
 
-	opts := store.DefaultEngineOptions(dataDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(dataDir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	opts.OnReplCommit = mgr.OnCommitHook
@@ -308,6 +309,13 @@ func TestManagerSemiSyncStreamingAndReconnect(t *testing.T) {
 		})
 		if dErr != nil {
 			t.Fatalf("tls.Dial replica: %v", dErr)
+		}
+		hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+		if err := protocol.WriteHelloCommand(c, hb); err != nil {
+			t.Fatalf("WriteHelloCommand: %v", err)
+		}
+		if st, msg, _, err := protocol.ReadResponse(c); err != nil || st != protocol.StatusOk {
+			t.Fatalf("hello failed: st=%v msg=%q err=%v", st, msg, err)
 		}
 		if err := protocol.WriteAuthenticateCommand(c, "root", "replpass"); err != nil {
 			t.Fatalf("WriteAuthenticateCommand: %v", err)
@@ -625,7 +633,7 @@ func TestReplRecordV2ChainedCRCAndS3EncryptedStreamingBackupPITRRetention(t *tes
 	}
 
 	tmpDir := t.TempDir()
-	engOpts := store.DefaultEngineOptions(tmpDir)
+	engOpts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	engOpts.MinFreeDiskBytes = 0
 	engOpts.ObjectStore = s3Client
 	engOpts.BackupEncryptionKey = encKey
@@ -722,7 +730,7 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 
 	// 1. Prepare a snapshot of divergent Old-Primary directory (Term=1, containing "split_brain_ghost")
 	oldPrimaryDir := t.TempDir()
-	optsOld := store.DefaultEngineOptions(oldPrimaryDir)
+	optsOld := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(oldPrimaryDir)
 	optsOld.MinFreeDiskBytes = 0
 	optsOld.ReplicationEnabled = true
 	optsOld.LeaseRequired = true
@@ -749,7 +757,7 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 
 	// 2. Boot promoted Primary at Term=2 in primaryDir
 	primaryDir := t.TempDir()
-	optsNew := store.DefaultEngineOptions(primaryDir)
+	optsNew := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(primaryDir)
 	optsNew.MinFreeDiskBytes = 0
 	optsNew.ReplicationEnabled = true
 	if err := store.InitEngine(optsNew); err != nil {
@@ -828,7 +836,7 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 	defer cConn.Close()
 
 	// Verify CmdHello advertises Term = 2 and ServerVersion = 3.0.0
-	helloReq, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2, Capabilities: protocol.ServerCapabilitiesV2})
+	helloReq, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
 	_ = protocol.WriteHelloCommand(cConn, helloReq)
 	st, _, hData, err := protocol.ReadResponse(cConn)
 	if err != nil || st != protocol.StatusOk {
@@ -872,7 +880,7 @@ func TestFailoverDynamicPromoteLeaseFencingAndSplitBrainRejoinResync(t *testing.
 	// Now reopen the divergent Old-Primary directory (Term=1 with split_brain_ghost) and apply the received snapshot:
 	// MUST wipe split_brain_ghost, converge Term=2, and contain authoritative_term2!
 	_ = store.CloseEngine()
-	optsRejoin := store.DefaultEngineOptions(oldPrimaryDir)
+	optsRejoin := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(oldPrimaryDir)
 	optsRejoin.MinFreeDiskBytes = 0
 	optsRejoin.Role = store.RoleReplica
 	if err := store.InitEngine(optsRejoin); err != nil {

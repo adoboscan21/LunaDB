@@ -29,7 +29,6 @@ type TransactionOpType int
 
 const (
 	OpTypeSet TransactionOpType = iota
-	OpTypeUpdate
 	OpTypeDelete
 	OpTypeMutate
 )
@@ -398,7 +397,7 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 	now := time.Now().UTC()
 	for _, op := range matchingOps {
 		switch op.OpType {
-		case OpTypeSet, OpTypeUpdate:
+		case OpTypeSet:
 			currentVal = make([]byte, len(op.Value))
 			copy(currentVal, op.Value)
 			currentExists = true
@@ -694,44 +693,6 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					data[globalconst.UPDATED_AT] = now
 					currDoc = data
 					currVal = nil
-					docDirty = true
-					currExists = true
-
-				case OpTypeUpdate:
-					if !currExists {
-						foldErr = fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
-						break
-					}
-					var patchDoc bson.M
-					if err := bson.Unmarshal(op.Value, &patchDoc); err != nil || patchDoc == nil {
-						foldErr = fmt.Errorf("commit failed: invalid BSON for key '%s': %w", op.Key, err)
-						break
-					}
-					if currDoc == nil {
-						if len(currVal) > 0 {
-							if err := bson.Unmarshal(currVal, &currDoc); err != nil || currDoc == nil {
-								foldErr = fmt.Errorf("commit failed: corrupted document '%s': %w", op.Key, err)
-								break
-							}
-						} else {
-							currDoc = make(bson.M)
-						}
-					}
-					preservedCreated, hasPreserved := currDoc[globalconst.CREATED_AT]
-					for k, v := range patchDoc {
-						if k != globalconst.ID && k != globalconst.CREATED_AT {
-							currDoc[k] = v
-						}
-					}
-					currDoc[globalconst.ID] = op.Key
-					if hasPreserved && preservedCreated != nil {
-						currDoc[globalconst.CREATED_AT] = preservedCreated
-					} else if originallyExisted && oldCreatedNano != 0 {
-						currDoc[globalconst.CREATED_AT] = time.Unix(0, oldCreatedNano).UTC()
-					} else {
-						currDoc[globalconst.CREATED_AT] = now
-					}
-					currDoc[globalconst.UPDATED_AT] = now
 					docDirty = true
 					currExists = true
 

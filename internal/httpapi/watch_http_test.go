@@ -65,7 +65,7 @@ func TestHTTP2EdgeWatchSSEResumeLiveRBACRevocationAndSlowConsumer(t *testing.T) 
 		if dErr != nil {
 			t.Fatalf("tls.Dial root: %v", dErr)
 		}
-		helloRaw, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2, Capabilities: protocol.ServerCapabilitiesV2})
+		helloRaw, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
 		_ = protocol.WriteHelloCommand(c, helloRaw)
 		_, _, _, _ = protocol.ReadResponse(c)
 		_ = protocol.WriteAuthenticateCommand(c, "root", "httprootpass")

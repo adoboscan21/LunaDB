@@ -447,17 +447,6 @@ func buildEntriesForIndex(colID uint32, docID string, rawDoc []byte, spec IndexS
 	return entries, nil
 }
 
-// computeIndexPlan computes the exact differential deletes, puts, unique checks, BM25 merges, and HNSW vector mutations.
-func computeIndexPlan(
-	colID uint32,
-	docID string,
-	oldRaw []byte, hadOld bool,
-	newRaw []byte, hasNew bool,
-	specs []IndexSpec,
-) (indexMutationPlan, error) {
-	return computeIndexPlanWithBuildCheck(colID, docID, oldRaw, hadOld, newRaw, hasNew, specs, nil)
-}
-
 func computeIndexPlanWithBuildCheck(
 	colID uint32,
 	docID string,

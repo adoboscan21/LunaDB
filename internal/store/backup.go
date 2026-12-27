@@ -356,8 +356,8 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	}
 
 	restoredTerm := manifest.Term
-	if restoredTerm == 0 {
-		restoredTerm = 1
+	if restoredTerm < 1 {
+		return fmt.Errorf("%w: backup manifest has invalid timeline term %d", ErrInvalidBackup, manifest.Term)
 	}
 	meta := storage.EngineMetadata{
 		FormatVersion: 2,
@@ -500,12 +500,6 @@ func EncodeWALArchiveSegmentBytes(encodedRecords [][]byte, encKey []byte) ([]byt
 		}
 	}
 	return rawBuf.Bytes(), nil
-}
-
-// WriteWALArchiveSegment writes a contiguous slice of encoded ReplRecords into a compressed .lwal.zst file
-// atomically (temp file + fsync + rename + dir.Sync).
-func WriteWALArchiveSegment(archiveDir string, startLSN, endLSN uint64, encodedRecords [][]byte) (string, error) {
-	return WriteWALArchiveSegmentEx(archiveDir, 0, startLSN, endLSN, encodedRecords, nil)
 }
 
 // WriteWALArchiveSegmentEx writes a .lwal.zst (or .lwal.zst.enc) segment atomically to archiveDir.

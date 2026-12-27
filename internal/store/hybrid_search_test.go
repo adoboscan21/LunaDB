@@ -20,7 +20,7 @@ import (
 
 func openPhaseCTestEngine(t *testing.T, dir string, lowMem bool, replEnabled bool) (*Engine, *CollectionManager) {
 	t.Helper()
-	opts := DefaultEngineOptions(dir)
+	opts := testEngineOptions(dir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = replEnabled
 	if lowMem {

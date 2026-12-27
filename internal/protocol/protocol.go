@@ -13,12 +13,12 @@ type CommandType byte
 
 const (
 	// Collection Management Commands
-	CmdCollectionCreate      CommandType = iota + 1 // CREATE_COLLECTION collectionName
-	CmdCollectionDelete                             // DELETE_COLLECTION collectionName
-	CmdCollectionList                               // LIST_COLLECTIONS
-	CmdCollectionIndexCreate                        // CREATE_COLLECTION_INDEX collectionName, fieldName
-	CmdCollectionIndexDelete                        // DELETE_COLLECTION_INDEX collectionName, fieldName
-	CmdCollectionIndexList                          // LIST_COLLECTION_INDEXES collectionName
+	CmdCollectionCreate CommandType = iota + 1 // CREATE_COLLECTION collectionName
+	CmdCollectionDelete // DELETE_COLLECTION collectionName
+	CmdCollectionList   // LIST_COLLECTIONS
+	_                   // opcode 4 reserved (removed legacy CmdCollectionIndexCreate)
+	CmdCollectionIndexDelete
+	CmdCollectionIndexList
 
 	// Collection Item Commands
 	CmdCollectionItemSet        // SET_COLLECTION_ITEM collectionName, key, value
@@ -28,7 +28,7 @@ const (
 	CmdCollectionItemList       // LIST_COLLECTION_ITEMS collectionName
 	CmdCollectionQuery          // QUERY_COLLECTION collectionName, query_json
 	CmdCollectionItemDeleteMany // DELETE_COLLECTION_ITEMS_MANY collectionName, keys_array
-	CmdCollectionItemUpdate     // UPDATE_COLLECTION_ITEM collectionName, key, patch_value
+	_                           // opcode 14 reserved (removed legacy CmdCollectionItemUpdate)
 	CmdCollectionItemUpdateMany // UPDATE_COLLECTION_ITEMS_MANY collectionName, json_array
 	CmdCollectionUpdateWhere    // UPDATE_WHERE collectionName, query_json, patch_json
 	CmdCollectionDeleteWhere    // DELETE_WHERE collectionName, query_json
@@ -47,13 +47,16 @@ const (
 	CmdRestore // RESTORE backup_name
 
 	// Transaction Commands
-	CmdBegin
+	_ // opcode 25 reserved (removed legacy CmdBegin)
 	CmdCommit
 	CmdRollback
 )
 
-// IsValidCommandType verifies whether the command byte corresponds to a defined v1 or v2 protocol opcode.
+// IsValidCommandType verifies whether the command byte corresponds to a canonical v3 protocol opcode.
 func IsValidCommandType(cmd CommandType) bool {
+	if cmd == 4 || cmd == 14 || cmd == 25 {
+		return false
+	}
 	return cmd >= CmdCollectionCreate && cmd <= CmdWatch
 }
 
@@ -171,19 +174,6 @@ func ReadString(r io.Reader) (string, error) {
 	return ReadStringWithMax(r, MaxStringLen)
 }
 
-// WriteString writes a length-prefixed string to the connection in a single buffered write.
-func WriteString(w io.Writer, s string) error {
-	var buf bytes.Buffer
-	buf.Grow(4 + len(s))
-	if err := writeStringToBuf(&buf, s); err != nil {
-		return err
-	}
-	if err := flushCommandBuf(w, &buf); err != nil {
-		return fmt.Errorf("failed to write string: %w", err)
-	}
-	return nil
-}
-
 // ReadBytes reads length-prefixed bytes from the connection safely.
 func ReadBytes(r io.Reader) ([]byte, error) {
 	var byteLen uint32
@@ -198,19 +188,6 @@ func ReadBytes(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read bytes: %w", err)
 	}
 	return byteData, nil
-}
-
-// WriteBytes writes length-prefixed bytes to the connection in a single buffered write.
-func WriteBytes(w io.Writer, b []byte) error {
-	var buf bytes.Buffer
-	buf.Grow(4 + len(b))
-	if err := writeBytesToBuf(&buf, b); err != nil {
-		return err
-	}
-	if err := flushCommandBuf(w, &buf); err != nil {
-		return fmt.Errorf("failed to write bytes: %w", err)
-	}
-	return nil
 }
 
 // WriteResponse sends a structured binary response over the connection in a single buffered write.
@@ -239,14 +216,6 @@ func WriteResponse(w io.Writer, status ResponseStatus, msg string, data []byte) 
 
 	if _, err := w.Write(buf.Bytes()); err != nil {
 		return fmt.Errorf("failed to write buffered response to network: %w", err)
-	}
-	return nil
-}
-
-// WriteBeginCommand writes a BEGIN command.
-func WriteBeginCommand(w io.Writer) error {
-	if _, err := w.Write([]byte{byte(CmdBegin)}); err != nil {
-		return fmt.Errorf("failed to write command type (begin): %w", err)
 	}
 	return nil
 }
@@ -477,43 +446,6 @@ func ReadCollectionItemSetCommand(r io.Reader) (collectionName, key string, valu
 		return "", "", nil, fmt.Errorf("failed to read value: %w", err)
 	}
 	return collectionName, key, value, nil
-}
-
-// WriteCollectionItemUpdateCommand writes an UPDATE_COLLECTION_ITEM command.
-func WriteCollectionItemUpdateCommand(w io.Writer, collectionName, key string, patchValue []byte) error {
-	var buf bytes.Buffer
-	buf.Grow(1 + 12 + len(collectionName) + len(key) + len(patchValue))
-	_ = buf.WriteByte(byte(CmdCollectionItemUpdate))
-	if err := writeStringToBuf(&buf, collectionName); err != nil {
-		return err
-	}
-	if err := writeStringToBuf(&buf, key); err != nil {
-		return err
-	}
-	if err := writeBytesToBuf(&buf, patchValue); err != nil {
-		return err
-	}
-	if err := flushCommandBuf(w, &buf); err != nil {
-		return fmt.Errorf("failed to write item update command: %w", err)
-	}
-	return nil
-}
-
-// ReadCollectionItemUpdateCommand reads an UPDATE_COLLECTION_ITEM command.
-func ReadCollectionItemUpdateCommand(r io.Reader) (collectionName, key string, patchValue []byte, err error) {
-	collectionName, err = ReadString(r)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("failed to read collection name: %w", err)
-	}
-	key, err = ReadString(r)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("failed to read key: %w", err)
-	}
-	patchValue, err = ReadBytes(r)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("failed to read patch value: %w", err)
-	}
-	return collectionName, key, patchValue, nil
 }
 
 // WriteCollectionItemGetCommand writes a GET_COLLECTION_ITEM command.
@@ -819,36 +751,6 @@ func ReadCollectionItemDeleteManyCommand(r io.Reader) (collectionName string, ke
 	return collectionName, keys, nil
 }
 
-// WriteCollectionIndexCreateCommand writes a CREATE_COLLECTION_INDEX command.
-func WriteCollectionIndexCreateCommand(w io.Writer, collectionName, fieldName string) error {
-	var buf bytes.Buffer
-	buf.Grow(1 + 8 + len(collectionName) + len(fieldName))
-	_ = buf.WriteByte(byte(CmdCollectionIndexCreate))
-	if err := writeStringToBuf(&buf, collectionName); err != nil {
-		return err
-	}
-	if err := writeStringToBuf(&buf, fieldName); err != nil {
-		return err
-	}
-	if err := flushCommandBuf(w, &buf); err != nil {
-		return fmt.Errorf("failed to write index create command: %w", err)
-	}
-	return nil
-}
-
-// ReadCollectionIndexCreateCommand reads a CREATE_COLLECTION_INDEX command.
-func ReadCollectionIndexCreateCommand(r io.Reader) (collectionName, fieldName string, err error) {
-	collectionName, err = ReadString(r)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read collection name: %w", err)
-	}
-	fieldName, err = ReadString(r)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read field name: %w", err)
-	}
-	return collectionName, fieldName, nil
-}
-
 // WriteCollectionIndexDeleteCommand writes a DELETE_COLLECTION_INDEX command.
 func WriteCollectionIndexDeleteCommand(w io.Writer, collectionName, fieldName string) error {
 	var buf bytes.Buffer
@@ -914,9 +816,9 @@ func ReadCommandPayload(r io.Reader, cmdType CommandType) ([]byte, error) {
 	switch cmdType {
 	case CmdCollectionCreate, CmdCollectionDelete, CmdCollectionIndexList, CmdCollectionItemList, CmdRestore:
 		spec = payloadSpec{numStr: 1}
-	case CmdCollectionList, CmdBackup, CmdBegin, CmdCommit, CmdRollback:
+	case CmdCollectionList, CmdBackup, CmdCommit, CmdRollback:
 		spec = payloadSpec{}
-	case CmdCollectionIndexCreate, CmdCollectionIndexDelete, CmdCollectionItemGet, CmdCollectionItemDelete:
+	case CmdCollectionIndexDelete, CmdCollectionItemGet, CmdCollectionItemDelete:
 		spec = payloadSpec{numStr: 2}
 	case CmdAuthenticate, CmdChangeUserPassword:
 		spec = payloadSpec{numStr: 2, authBounded: true}
@@ -926,7 +828,7 @@ func ReadCommandPayload(r io.Reader, cmdType CommandType) ([]byte, error) {
 		spec = payloadSpec{numStr: 2, numBytes: 1, authBounded: true}
 	case CmdUserUpdate:
 		spec = payloadSpec{numStr: 1, numBytes: 1, authBounded: true}
-	case CmdCollectionItemSet, CmdCollectionItemUpdate:
+	case CmdCollectionItemSet:
 		spec = payloadSpec{numStr: 2, numBytes: 1}
 	case CmdCollectionItemSetMany, CmdCollectionQuery, CmdCollectionItemUpdateMany, CmdCollectionDeleteWhere:
 		spec = payloadSpec{numStr: 1, numBytes: 1}

@@ -67,19 +67,6 @@ type leaseState struct {
 	expiresAt time.Time
 }
 
-// DefaultEngineOptions returns sensible v2 defaults for a primary node.
-func DefaultEngineOptions(dataDir string) EngineOptions {
-	p := storage.DefaultPebbleOptions(dataDir)
-	return EngineOptions{
-		DataDir:           dataDir,
-		CacheSizeBytes:    p.CacheSizeBytes,
-		MemTableSizeBytes: p.MemTableSizeBytes,
-		MaxOpenFiles:      p.MaxOpenFiles,
-		MinFreeDiskBytes:  p.MinFreeDiskBytes,
-		Role:              RolePrimary,
-	}
-}
-
 // ReplOpKind identifies physical storage mutations recorded in a ReplRecord.
 type ReplOpKind byte
 
@@ -109,8 +96,7 @@ type ReplOp struct {
 }
 
 // ReplRecord represents an atomic committed batch serialized in NSRepl (0x05) and PITR .lwal archives.
-// Format v0x02 embeds Term and PrevCRC32C inside the CRC32C-authenticated header while DecodeReplRecord
-// remains backward-compatible with legacy v0x01 records (assigning Term=1, PrevCRC32C=0).
+// Format v0x02 embeds Term and PrevCRC32C inside the CRC32C-authenticated header.
 type ReplRecord struct {
 	Term          uint64
 	LSN           uint64
@@ -121,11 +107,9 @@ type ReplRecord struct {
 }
 
 const (
-	replMagic               = "LREP"
-	replFormatVersionV1     = byte(0x01)
-	replFormatVersionV2     = byte(0x02)
-	replHeaderSizeV1    int = 29
-	replHeaderSizeV2    int = 41
+	replMagic           = "LREP"
+	replFormatVersionV2 = byte(0x02)
+	replHeaderSizeV2    = 41
 )
 
 // EncodeReplRecord serializes a ReplRecord in v0x02 format (41-byte header + CRC32C over header metadata + ops).
@@ -207,9 +191,9 @@ func decodeReplOpsBody(raw []byte, pos int, opCount int) ([]ReplOp, error) {
 	return ops, nil
 }
 
-// DecodeReplRecord validates the header magic and CRC32C and decodes a v0x02 or legacy v0x01 ReplRecord.
+// DecodeReplRecord validates the header magic and CRC32C and decodes a v0x02 ReplRecord.
 func DecodeReplRecord(raw []byte) (ReplRecord, error) {
-	if len(raw) < replHeaderSizeV1 {
+	if len(raw) < replHeaderSizeV2 {
 		return ReplRecord{}, fmt.Errorf("%w: truncated replication record (%d bytes)", ErrCorruptedData, len(raw))
 	}
 	if string(raw[0:4]) != replMagic {
@@ -218,9 +202,6 @@ func DecodeReplRecord(raw []byte) (ReplRecord, error) {
 
 	switch raw[4] {
 	case replFormatVersionV2:
-		if len(raw) < replHeaderSizeV2 {
-			return ReplRecord{}, fmt.Errorf("%w: truncated v2 replication record (%d bytes)", ErrCorruptedData, len(raw))
-		}
 		expectedCRC := binary.LittleEndian.Uint32(raw[33:37])
 		actualCRC := storage.ChecksumCRC32CChain(raw[5:33], raw[37:])
 		if actualCRC != expectedCRC {
@@ -240,25 +221,6 @@ func DecodeReplRecord(raw []byte) (ReplRecord, error) {
 			LSN:           binary.LittleEndian.Uint64(raw[13:21]),
 			TimestampNano: int64(binary.LittleEndian.Uint64(raw[21:29])),
 			PrevCRC32C:    binary.LittleEndian.Uint32(raw[29:33]),
-			CRC32C:        expectedCRC,
-			Ops:           ops,
-		}, nil
-
-	case replFormatVersionV1:
-		expectedCRC := binary.LittleEndian.Uint32(raw[21:25])
-		if actualCRC := storage.ChecksumCRC32C(raw[replHeaderSizeV1:]); actualCRC != expectedCRC {
-			return ReplRecord{}, fmt.Errorf("%w: v1 replication record CRC32C mismatch", ErrCorruptedData)
-		}
-		opCount := int(binary.LittleEndian.Uint32(raw[25:29]))
-		ops, err := decodeReplOpsBody(raw, replHeaderSizeV1, opCount)
-		if err != nil {
-			return ReplRecord{}, err
-		}
-		return ReplRecord{
-			Term:          1,
-			LSN:           binary.LittleEndian.Uint64(raw[5:13]),
-			TimestampNano: int64(binary.LittleEndian.Uint64(raw[13:21])),
-			PrevCRC32C:    0,
 			CRC32C:        expectedCRC,
 			Ops:           ops,
 		}, nil
@@ -304,10 +266,8 @@ type Engine struct {
 	replEnabled        atomic.Bool
 	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed)
 	replMu             sync.Mutex
-	nextAllocLSN       uint64
 	lastEncodedReplCRC uint32
 	lastAppliedReplCRC uint32
-	replDone           map[uint64]bool
 	onReplHook         func(lsn uint64, recBytes []byte) error
 
 	// S3/R2 object storage, encryption key, and latest verified backup LSN anchor for WAL retention pruning
@@ -343,7 +303,7 @@ type Engine struct {
 	vecCache *vecPageCache
 
 	// Bounded analytical scan semaphore isolating OLTP queries from heavy GROUP BY / aggregation storms
-	analyticalScanSem chan struct{}
+	analyticalScanSem atomic.Pointer[chan struct{}]
 	analyticalActive  atomic.Int32
 }
 
@@ -403,18 +363,18 @@ func InitEngine(opts EngineOptions) error {
 	}
 
 	analyticalLimit := storage.ComputeAnalyticalConcurrency(opts.MemoryProfile, runtime.GOMAXPROCS(0))
+	semCh := make(chan struct{}, analyticalLimit)
 	e := &Engine{
-		opts:              opts,
-		storage:           engStorage,
-		inFlight:          make(map[uint64]struct{}, 64),
-		replDone:          make(map[uint64]bool, 64),
-		onReplHook:        opts.OnReplCommit,
-		objStore:          opts.ObjectStore,
-		backupEncKey:      append([]byte(nil), opts.BackupEncryptionKey...),
-		watchNotifyCh:     make(chan struct{}),
-		vecCache:          newVecPageCache(opts.CacheSizeBytes),
-		analyticalScanSem: make(chan struct{}, analyticalLimit),
+		opts:          opts,
+		storage:       engStorage,
+		inFlight:      make(map[uint64]struct{}, 64),
+		onReplHook:    opts.OnReplCommit,
+		objStore:      opts.ObjectStore,
+		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
+		watchNotifyCh: make(chan struct{}),
+		vecCache:      newVecPageCache(opts.CacheSizeBytes),
 	}
+	e.analyticalScanSem.Store(&semCh)
 	e.role.Store(opts.Role)
 	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
 	e.leaseRequired.Store(opts.LeaseRequired)
@@ -452,7 +412,6 @@ func InitEngine(opts EngineOptions) error {
 		_ = it.Close()
 	}
 	e.lastLSN.Store(persistedLSN)
-	e.nextAllocLSN = persistedLSN + 1
 	e.nextSeq.Store(persistedLSN + 1)
 
 	e.open.Store(true)
@@ -590,10 +549,8 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	}
 	e.replMu.Lock()
 	e.lastLSN.Store(baseLSN)
-	e.nextAllocLSN = baseLSN + 1
 	e.lastEncodedReplCRC = baseCRC
 	e.lastAppliedReplCRC = baseCRC
-	clear(e.replDone)
 	e.replMu.Unlock()
 	if baseLSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(baseLSN + 1)
@@ -775,11 +732,7 @@ func (e *Engine) Metadata() storage.EngineMetadata {
 	if err != nil {
 		return storage.EngineMetadata{Term: 1}
 	}
-	m := s.Metadata()
-	if m.Term == 0 {
-		m.Term = 1
-	}
-	return m
+	return s.Metadata()
 }
 
 // Term returns the current replication/failover timeline term (>= 1).
@@ -946,17 +899,21 @@ func (e *Engine) IsFenced() bool {
 // MemoryProfile returns the normalized memory profile configured on the engine.
 func (e *Engine) MemoryProfile() string {
 	if e == nil {
-		return "default"
+		return "balanced"
 	}
 	return storage.NormalizeMemoryProfile(e.opts.MemoryProfile)
 }
 
 // AnalyticalScanConcurrency returns the maximum number of concurrent heavy analytical queries allowed.
 func (e *Engine) AnalyticalScanConcurrency() int {
-	if e == nil || e.analyticalScanSem == nil {
+	if e == nil {
 		return 0
 	}
-	return cap(e.analyticalScanSem)
+	chPtr := e.analyticalScanSem.Load()
+	if chPtr == nil {
+		return 0
+	}
+	return cap(*chPtr)
 }
 
 // AnalyticalScanInFlight returns the number of analytical scans currently holding a semaphore slot.
@@ -967,12 +924,30 @@ func (e *Engine) AnalyticalScanInFlight() int {
 	return int(e.analyticalActive.Load())
 }
 
+// ResizeAnalyticalScanSem dynamically updates the analytical scan concurrency limit when GoMaxProcs or profile changes.
+func (e *Engine) ResizeAnalyticalScanSem(effCPUs int) {
+	if e == nil {
+		return
+	}
+	limit := storage.ComputeAnalyticalConcurrency(e.opts.MemoryProfile, effCPUs)
+	if old := e.analyticalScanSem.Load(); old != nil && cap(*old) == limit {
+		return
+	}
+	newCh := make(chan struct{}, limit)
+	e.analyticalScanSem.Store(&newCh)
+}
+
 // AcquireAnalyticalScan acquires a slot in the engine's AnalyticalScanSem, honoring ctx cancellation
 // without blocking or leaking tokens. OLTP reads/writes and BM25/HNSW bypass this semaphore.
 func (e *Engine) AcquireAnalyticalScan(ctx context.Context) (func(), error) {
-	if e == nil || e.analyticalScanSem == nil {
+	if e == nil {
 		return func() {}, nil
 	}
+	chPtr := e.analyticalScanSem.Load()
+	if chPtr == nil {
+		return func() {}, nil
+	}
+	sem := *chPtr
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -980,13 +955,13 @@ func (e *Engine) AcquireAnalyticalScan(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	select {
-	case e.analyticalScanSem <- struct{}{}:
+	case sem <- struct{}{}:
 		e.analyticalActive.Add(1)
 		var once sync.Once
 		return func() {
 			once.Do(func() {
 				e.analyticalActive.Add(-1)
-				<-e.analyticalScanSem
+				<-sem
 			})
 		}, nil
 	case <-ctx.Done():
@@ -1003,6 +978,7 @@ func (e *Engine) SetQuota(q RuntimeQuota) {
 	}
 	if cp.GoMaxProcs > 0 {
 		runtime.GOMAXPROCS(cp.GoMaxProcs)
+		e.ResizeAnalyticalScanSem(cp.GoMaxProcs)
 	}
 	e.rateMu.Lock()
 	if cp.MaxOpsPerSec > 0 {
@@ -1690,7 +1666,6 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 
 	tb.engine.replMu.Lock()
 	tb.engine.lastLSN.Store(lsn)
-	tb.engine.nextAllocLSN = lsn + 1
 	tb.engine.lastEncodedReplCRC = crc
 	tb.engine.lastAppliedReplCRC = crc
 	hook := tb.engine.onReplHook
@@ -1839,9 +1814,6 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	e.lastLSN.Store(rec.LSN)
 	e.lastAppliedReplCRC = rec.CRC32C
 	e.lastEncodedReplCRC = rec.CRC32C
-	if rec.LSN+1 > e.nextAllocLSN {
-		e.nextAllocLSN = rec.LSN + 1
-	}
 	e.replMu.Unlock()
 	if rec.LSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(rec.LSN + 1)

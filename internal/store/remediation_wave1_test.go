@@ -68,8 +68,8 @@ func TestWave1_P003_MVCCSnapshotIsolationNoLostUpdate(t *testing.T) {
 		if err := tm.RecordWrite(txID, WriteOperation{
 			Collection: "accounts",
 			Key:        "k1",
-			Value:      mustMarshal(t, bson.M{"bal": snapBal + 100}),
-			OpType:     OpTypeUpdate,
+			Value:      mustMarshal(t, bson.M{"$set": bson.M{"bal": snapBal + 100}}),
+			OpType:     OpTypeMutate,
 		}); err != nil {
 			_ = tm.Rollback(txID)
 			t.Fatalf("RecordWrite failed: %v", err)
@@ -142,7 +142,7 @@ func TestWave1_P004_ReplLSNChainNoGapOnCanceledCommitAndConsistentCheckpoint(t *
 	// Close primary temporarily, test replica gap detection on a separate temp dir, then reopen tmpDir.
 	_ = CloseEngine()
 	repDir := t.TempDir()
-	repOpts := DefaultEngineOptions(repDir)
+	repOpts := testEngineOptions(repDir)
 	repOpts.MinFreeDiskBytes = 0
 	repOpts.Role = RoleReplica
 	if err := InitEngine(repOpts); err != nil {
@@ -165,7 +165,7 @@ func TestWave1_P004_ReplLSNChainNoGapOnCanceledCommitAndConsistentCheckpoint(t *
 	_ = CloseEngine()
 
 	// Reopen original dir so t.Cleanup succeeds cleanly.
-	origOpts := DefaultEngineOptions(tmpDir)
+	origOpts := testEngineOptions(tmpDir)
 	origOpts.MinFreeDiskBytes = 0
 	if err := InitEngine(origOpts); err != nil {
 		t.Fatalf("reopen orig engine: %v", err)
@@ -230,9 +230,9 @@ func TestWave1_P104_CompositeUniqueLockUpgradeInTxPatchManyAndBackfill(t *testin
 	// exactly one must commit and one must fail with ErrUniqueViolation!
 	tx1, _ := tm.Begin()
 	tx2, _ := tm.Begin()
-	patchSameEmail := mustMarshal(t, bson.M{"email": "collision@acme.io"})
-	_ = tm.RecordWrite(tx1, WriteOperation{Collection: "members", Key: "u1", Value: patchSameEmail, OpType: OpTypeUpdate})
-	_ = tm.RecordWrite(tx2, WriteOperation{Collection: "members", Key: "u2", Value: patchSameEmail, OpType: OpTypeUpdate})
+	patchSameEmail := mustMarshal(t, bson.M{"$set": bson.M{"email": "collision@acme.io"}})
+	_ = tm.RecordWrite(tx1, WriteOperation{Collection: "members", Key: "u1", Value: patchSameEmail, OpType: OpTypeMutate})
+	_ = tm.RecordWrite(tx2, WriteOperation{Collection: "members", Key: "u2", Value: patchSameEmail, OpType: OpTypeMutate})
 
 	var wg sync.WaitGroup
 	var err1, err2 error

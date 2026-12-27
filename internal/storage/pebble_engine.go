@@ -84,24 +84,22 @@ type PebbleOptions struct {
 
 var (
 	activeMemoryProfileMu sync.RWMutex
-	activeMemoryProfile   = "default"
+	activeMemoryProfile   = "balanced"
 )
 
-// NormalizeMemoryProfile canonicalizes a LUNADB_MEMORY_PROFILE string.
+// NormalizeMemoryProfile canonicalizes a LUNADB_MEMORY_PROFILE string strictly to "low", "balanced", or "high".
 func NormalizeMemoryProfile(profile string) string {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
-	case "low", "serverless":
+	case "low":
 		return "low"
-	case "balanced", "pro":
-		return "balanced"
-	case "high", "business":
+	case "high":
 		return "high"
 	default:
-		return "default"
+		return "balanced"
 	}
 }
 
-// IsLowMemoryProfile reports whether profile corresponds to constrained serverless/free containers ("low" or "serverless").
+// IsLowMemoryProfile reports whether profile corresponds to constrained "low" containers.
 func IsLowMemoryProfile(profile string) bool {
 	return NormalizeMemoryProfile(profile) == "low"
 }
@@ -137,18 +135,17 @@ func ComputeCompactionConcurrency(profile string, effCPUs int) (int, int) {
 			maxC = 1
 		}
 		return 1, maxC
-	default: // "high", "default"
-		maxC := min(4, max(2, effCPUs/2))
-		minC := min(2, maxC)
-		if minC < 1 {
-			minC = 1
+	default: // "high"
+		maxC := min(2, effCPUs)
+		if maxC < 1 {
+			maxC = 1
 		}
-		return minC, maxC
+		return 1, maxC
 	}
 }
 
 // ComputeParallelScanWorkers bounds parallel query/aggregation/scan workers to effCPUs and profile.
-// In "low" / "serverless" profile it strictly returns 1 to avoid CFS throttling on 0.5 vCPU containers.
+// In "low" profile it strictly returns 1 to avoid CFS throttling on 0.25 vCPU containers.
 func ComputeParallelScanWorkers(profile string, effCPUs int) int {
 	if effCPUs < 1 {
 		effCPUs = 1
@@ -163,25 +160,27 @@ func ComputeParallelScanWorkers(profile string, effCPUs int) int {
 	}
 }
 
-// ComputeAnalyticalConcurrency bounds the maximum number of concurrent heavy analytical queries
-// (GROUP BY / collection-wide aggregations) by LUNADB_MEMORY_PROFILE so OLTP traffic retains CPU headroom:
-//   - "low" / "serverless" (Free):     1
-//   - "balanced" / "pro"   (Pro):      2
-//   - "high" / "business" / "default": 4
+// ComputeAnalyticalConcurrency bounds concurrent heavy analytical queries (GROUP BY / Hash Join)
+// strictly to min(profileCap, max(1, effCPUs)) so OLTP traffic retains CPU headroom:
+//   - "low" (Free 0.25 vCPU):       1
+//   - "balanced" (Pro 1.0 vCPU):    min(2, effCPUs) -> 1
+//   - "high" (Business 2.0 vCPU):   min(4, effCPUs) -> 2
 func ComputeAnalyticalConcurrency(memoryProfile string, effCPUs int) int {
-	_ = effCPUs
+	if effCPUs < 1 {
+		effCPUs = 1
+	}
 	switch NormalizeMemoryProfile(memoryProfile) {
 	case "low":
 		return 1
 	case "balanced":
-		return 2
-	default:
-		return 4
+		return min(2, effCPUs)
+	default: // "high"
+		return min(4, effCPUs)
 	}
 }
 
 // ZstdEncoderOptions returns strictly memory-bounded zstd encoder options.
-// PITR WAL archiving and "low"/"serverless" containers always use concurrency=1, lower-mem mode, and 1 MiB window
+// PITR WAL archiving and "low" containers always use concurrency=1, lower-mem mode, and 1 MiB window
 // so compression cannot spike heap into cgroup OOMKill.
 func ZstdEncoderOptions(profile string, isPITR bool) []zstd.EOption {
 	if isPITR || IsLowMemoryProfile(profile) {
@@ -270,25 +269,17 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		}
 		if meta.FormatVersion < 2 || meta.Engine != "pebble" {
 			return nil, fmt.Errorf(
-				"%w: found format_version=%d engine=%q in '%s'; LunaDB v2.0 requires a clean v2 Pebble data directory",
-				ErrIncompatibleFormat, meta.FormatVersion, meta.Engine, metaPath,
+				"storage: unsupported format_version=%d engine=%q in '%s'",
+				meta.FormatVersion, meta.Engine, metaPath,
 			)
 		}
 		if meta.ClusterID == "" {
 			meta.ClusterID = uuid.New().String()
 		}
-		if meta.Term == 0 {
-			// Seamless v2.0 Pebble data directory compatibility: missing term defaults to 1.
-			meta.Term = 1
+		if meta.Term < 1 {
+			return nil, fmt.Errorf("storage: invalid timeline term %d in '%s' (must be >= 1)", meta.Term, metaPath)
 		}
 	} else if os.IsNotExist(err) {
-		// Guard against legacy v1 bbolt shard files even if system_metadata.json was removed.
-		if legacyMatches, _ := filepath.Glob(filepath.Join(opts.DataDir, "luna_*.db")); len(legacyMatches) > 0 {
-			return nil, fmt.Errorf(
-				"%w: found legacy bbolt shard file(s) such as '%s' in '%s'",
-				ErrIncompatibleFormat, filepath.Base(legacyMatches[0]), opts.DataDir,
-			)
-		}
 		meta = EngineMetadata{
 			FormatVersion: 2,
 			Engine:        "pebble",
@@ -1072,12 +1063,6 @@ type BackupManifest struct {
 
 const BackupManifestFilename = "backup_manifest.json"
 
-// ArchiveDirTarZstd packs all regular files in srcDir into destArchivePath (atomic temp + fsync + rename + dir.Sync)
-// along with a SHA-256 verified BackupManifest.
-func ArchiveDirTarZstd(srcDir, destArchivePath string, clusterID string, baseLSN uint64) (*BackupManifest, error) {
-	return ArchiveDirTarZstdWithTerm(srcDir, destArchivePath, clusterID, 1, baseLSN)
-}
-
 // ArchiveDirTarZstdWithTerm packs srcDir into destArchivePath embedding timeline term and baseLSN in the manifest.
 func ArchiveDirTarZstdWithTerm(srcDir, destArchivePath string, clusterID string, term uint64, baseLSN uint64) (*BackupManifest, error) {
 	destDir := filepath.Dir(destArchivePath)
@@ -1118,15 +1103,10 @@ func ArchiveDirTarZstdWithTerm(srcDir, destArchivePath string, clusterID string,
 	return manifest, nil
 }
 
-// StreamDirTarZstd streams all regular files in srcDir plus backup_manifest.json as tar+zstd into w.
-func StreamDirTarZstd(srcDir string, w io.Writer, clusterID string, baseLSN uint64) (*BackupManifest, error) {
-	return StreamDirTarZstdWithTerm(srcDir, w, clusterID, 1, baseLSN)
-}
-
 // StreamDirTarZstdWithTerm streams all regular files in srcDir plus backup_manifest.json (with Term) into w.
 func StreamDirTarZstdWithTerm(srcDir string, w io.Writer, clusterID string, term uint64, baseLSN uint64) (*BackupManifest, error) {
-	if term == 0 {
-		term = 1
+	if term < 1 {
+		return nil, fmt.Errorf("storage: backup stream requires term >= 1, got %d", term)
 	}
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {

@@ -14,12 +14,13 @@ import (
 
 	"lunadb/internal/cdc"
 	"lunadb/internal/repl"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
 func setupCDCEngine(t *testing.T, walDir string, encKey []byte) (*store.Engine, *store.CollectionManager, *store.TransactionManager) {
 	t.Helper()
-	opts := store.DefaultEngineOptions(filepath.Join(t.TempDir(), "data"))
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(filepath.Join(t.TempDir(), "data"))
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	opts.WALArchiveDir = walDir

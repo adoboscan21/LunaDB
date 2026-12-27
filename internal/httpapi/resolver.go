@@ -97,7 +97,6 @@ type ResolvedEndpoint struct {
 	Port         int                     `json:"port"`
 	ServerName   string                  `json:"server_name"`
 	CAPEM        string                  `json:"ca_pem"`
-	PoolSize     int                     `json:"pool_size"`
 	MaxConns     int                     `json:"max_conns,omitempty"`
 	EdgePoolMax  int                     `json:"edge_pool_max,omitempty"`
 	Status       string                  `json:"status"` // "ready" | "waking" | "suspended"
@@ -660,9 +659,6 @@ func resolvedEdgePoolSize(res ResolvedEndpoint, fallback int) int {
 	if res.MaxConns > 0 {
 		return ComputeEdgePoolMax(res.MaxConns)
 	}
-	if res.PoolSize > 0 {
-		return res.PoolSize
-	}
 	if fallback > 0 {
 		return fallback
 	}
@@ -863,7 +859,6 @@ func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplic
 		Port:        repPort,
 		ServerName:  repSNI,
 		CAPEM:       repCA,
-		PoolSize:    res.PoolSize,
 		MaxConns:    res.MaxConns,
 		EdgePoolMax: res.EdgePoolMax,
 		Status:      "ready",

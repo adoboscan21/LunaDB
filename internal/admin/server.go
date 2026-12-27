@@ -637,11 +637,10 @@ func (cs *ControlServer) handleLease(w http.ResponseWriter, r *http.Request) {
 }
 
 type repointRequest struct {
-	PrimaryAddr       string `json:"primary_addr"`
-	PrimaryCAPEM      string `json:"primary_ca_pem,omitempty"`
-	PrimaryServerName string `json:"primary_server_name,omitempty"`
-	ServerName        string `json:"server_name,omitempty"`
-	MinTerm           uint64 `json:"min_term,omitempty"`
+	PrimaryAddr  string `json:"primary_addr"`
+	PrimaryCAPEM string `json:"primary_ca_pem,omitempty"`
+	ServerName   string `json:"server_name,omitempty"`
+	MinTerm      uint64 `json:"min_term,omitempty"`
 }
 
 func (cs *ControlServer) handleRepoint(w http.ResponseWriter, r *http.Request) {
@@ -663,10 +662,7 @@ func (cs *ControlServer) handleRepoint(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, http.StatusBadRequest, "primary_addr is required")
 		return
 	}
-	effSNI := strings.TrimSpace(req.PrimaryServerName)
-	if effSNI == "" {
-		effSNI = strings.TrimSpace(req.ServerName)
-	}
+	effSNI := strings.TrimSpace(req.ServerName)
 	if req.MinTerm > 0 && req.MinTerm < eng.Term() {
 		writeAdminJSON(w, http.StatusConflict, map[string]any{
 			"ok":           false,

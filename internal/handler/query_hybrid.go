@@ -120,7 +120,7 @@ func (h *ConnectionHandler) planVectorHybridStrategy(
 
 	if est != maxInt && est <= preThresh {
 		info.strategy = "pre_filter"
-		if fIdx := h.determineSelectedFilterIndex(colStore, query.Filter, cardCache); fIdx != "" {
+		if fIdx, _ := h.determineSelectedFilterIndexWithMode(colStore, query.Filter, cardCache); fIdx != "" {
 			info.indexUsed = spec.Name + " + " + fIdx
 		}
 		return info, nil
@@ -667,7 +667,7 @@ func (h *ConnectionHandler) explainHybridSearchQuery(
 	if len(query.Filter) > 0 {
 		if filterCost != maxInt && filterCost <= 2000 && (totalDF >= uint64(filterCost) || filterCost <= 512) {
 			strategy = "pre_filter"
-			if fIdx := h.determineSelectedFilterIndex(colStore, query.Filter, cardCache); fIdx != "" {
+			if fIdx, _ := h.determineSelectedFilterIndexWithMode(colStore, query.Filter, cardCache); fIdx != "" {
 				idxUsed = ftSpec.Name + " + " + fIdx
 			}
 		} else {

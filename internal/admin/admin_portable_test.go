@@ -5,12 +5,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
 func TestResolveSafeCheckpointDirBlocksTraversal(t *testing.T) {
 	tmpDir := t.TempDir()
-	opts := store.DefaultEngineOptions(tmpDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	if err := store.InitEngine(opts); err != nil {
 		t.Fatalf("InitEngine failed: %v", err)

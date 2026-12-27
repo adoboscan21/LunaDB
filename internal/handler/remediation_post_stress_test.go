@@ -57,7 +57,7 @@ func TestPostStress_CreatedAtSymmetrySetTxSetAndSetMany(t *testing.T) {
 	}
 
 	// 1b. Transactional Tx.Set (BEGIN -> SET -> COMMIT)
-	if err := protocol.WriteBeginCommand(conn); err != nil {
+	if err := protocol.WriteBeginExCommand(conn, nil); err != nil {
 		t.Fatalf("WriteBeginCommand: %v", err)
 	}
 	if st, msg, _, err := protocol.ReadResponse(conn); err != nil || st != protocol.StatusOk {
@@ -125,7 +125,7 @@ func TestPostStress_CreatedAtSymmetrySetTxSetAndSetMany(t *testing.T) {
 		t.Fatalf("auto Set failed: st=%v msg=%s err=%v", st, msg, err)
 	}
 
-	_ = protocol.WriteBeginCommand(conn)
+	_ = protocol.WriteBeginExCommand(conn, nil)
 	if st, msg, _, err := protocol.ReadResponse(conn); err != nil || st != protocol.StatusOk {
 		t.Fatalf("auto BEGIN failed: st=%v msg=%s err=%v", st, msg, err)
 	}
@@ -229,7 +229,7 @@ func TestPostStress_HandleCommitLogsExpectedConflictsAtDebugOnly(t *testing.T) {
 	capH.mu.Unlock()
 
 	// 1. ErrKeyExists inside Tx Commit
-	_ = protocol.WriteBeginCommand(conn1)
+	_ = protocol.WriteBeginExCommand(conn1, nil)
 	_, _, _, _ = protocol.ReadResponse(conn1)
 	_ = protocol.WriteCollectionItemSetCommand(conn1, col, "k1", seedDoc)
 	_, _, _, _ = protocol.ReadResponse(conn1)
@@ -240,7 +240,7 @@ func TestPostStress_HandleCommitLogsExpectedConflictsAtDebugOnly(t *testing.T) {
 	}
 
 	// 2. ErrUniqueViolation inside Tx Commit
-	_ = protocol.WriteBeginCommand(conn1)
+	_ = protocol.WriteBeginExCommand(conn1, nil)
 	_, _, _, _ = protocol.ReadResponse(conn1)
 	dupUniqDoc, _ := bson.Marshal(bson.M{"code": "C1"})
 	_ = protocol.WriteCollectionItemSetCommand(conn1, col, "k2", dupUniqDoc)
@@ -252,7 +252,7 @@ func TestPostStress_HandleCommitLogsExpectedConflictsAtDebugOnly(t *testing.T) {
 	}
 
 	// 3. ErrSchemaViolation inside Tx Commit
-	_ = protocol.WriteBeginCommand(conn1)
+	_ = protocol.WriteBeginExCommand(conn1, nil)
 	_, _, _, _ = protocol.ReadResponse(conn1)
 	badSchemaDoc, _ := bson.Marshal(bson.M{"code": 12345})
 	_ = protocol.WriteCollectionItemSetCommand(conn1, col, "k3", badSchemaDoc)
@@ -264,21 +264,21 @@ func TestPostStress_HandleCommitLogsExpectedConflictsAtDebugOnly(t *testing.T) {
 	}
 
 	// 4. ErrMVCCConflict inside Tx Commit (tx1 & tx2 both update k1)
-	_ = protocol.WriteBeginCommand(conn1)
+	_ = protocol.WriteBeginExCommand(conn1, nil)
 	_, _, _, _ = protocol.ReadResponse(conn1)
-	_ = protocol.WriteBeginCommand(conn2)
+	_ = protocol.WriteBeginExCommand(conn2, nil)
 	_, _, _, _ = protocol.ReadResponse(conn2)
 
-	patch1, _ := bson.Marshal(bson.M{"v": 2})
-	patch2, _ := bson.Marshal(bson.M{"v": 3})
-	_ = protocol.WriteCollectionItemUpdateCommand(conn1, col, "k1", patch1)
+	patch1, _ := bson.Marshal(bson.M{"update": bson.M{"$set": bson.M{"v": 2}}})
+	patch2, _ := bson.Marshal(bson.M{"update": bson.M{"$set": bson.M{"v": 3}}})
+	_ = protocol.WriteCollectionItemMutateCommand(conn1, col, "k1", patch1)
 	_, _, _, _ = protocol.ReadResponse(conn1)
 	_ = protocol.WriteCommitCommand(conn1)
 	if st1, msg1, _, err := protocol.ReadResponse(conn1); err != nil || st1 != protocol.StatusOk {
 		t.Fatalf("tx1 commit failed: st=%v msg=%s err=%v", st1, msg1, err)
 	}
 
-	_ = protocol.WriteCollectionItemUpdateCommand(conn2, col, "k1", patch2)
+	_ = protocol.WriteCollectionItemMutateCommand(conn2, col, "k1", patch2)
 	_, _, _, _ = protocol.ReadResponse(conn2)
 	_ = protocol.WriteCommitCommand(conn2)
 	st, _, data, _ = protocol.ReadResponse(conn2)

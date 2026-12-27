@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -96,9 +97,9 @@ func TestPebbleEngineLifecycleSnapshotCheckpointAndGuards(t *testing.T) {
 		t.Fatalf("Checkpoint failed: res=%+v err=%v", res, err)
 	}
 	archivePath := filepath.Join(t.TempDir(), "backup.tar.zst")
-	manifest, err := ArchiveDirTarZstd(ckptTmp, archivePath, eng.ClusterID(), 10)
+	manifest, err := ArchiveDirTarZstdWithTerm(ckptTmp, archivePath, eng.ClusterID(), 1, 10)
 	if err != nil || manifest.BaseLSN != 10 {
-		t.Fatalf("ArchiveDirTarZstd failed: manifest=%+v err=%v", manifest, err)
+		t.Fatalf("ArchiveDirTarZstdWithTerm failed: manifest=%+v err=%v", manifest, err)
 	}
 	_ = os.RemoveAll(ckptTmp)
 
@@ -145,20 +146,18 @@ func TestPebbleEngineLifecycleSnapshotCheckpointAndGuards(t *testing.T) {
 	_ = bFail.Close()
 }
 
-func TestOpenPebbleRejectsLegacyV1DirectoryCleanly(t *testing.T) {
+func TestOpenPebbleRejectsUnsupportedFormatCleanly(t *testing.T) {
 	legacyDir := t.TempDir()
-	// Simulate v1 bbolt system_metadata.json (no engine="pebble", format_version=0)
 	metaPath := filepath.Join(legacyDir, "system_metadata.json")
 	if err := os.WriteFile(metaPath, []byte(`{"num_shards": 16}`), 0640); err != nil {
 		t.Fatal(err)
 	}
 	_, err := OpenPebble(DefaultPebbleOptions(legacyDir))
-	if !errors.Is(err, ErrIncompatibleFormat) {
-		t.Fatalf("expected ErrIncompatibleFormat for v1 metadata, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unsupported format_version") {
+		t.Fatalf("expected unsupported format_version error, got %v", err)
 	}
-	// Ensure legacy file was untouched
 	raw, _ := os.ReadFile(metaPath)
 	if string(raw) != `{"num_shards": 16}` {
-		t.Fatalf("legacy system_metadata.json was modified!")
+		t.Fatalf("system_metadata.json was modified!")
 	}
 }

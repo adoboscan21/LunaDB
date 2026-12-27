@@ -72,7 +72,7 @@ func TestAdminUnixSocketControlPlaneQuotasSuspendBranchReinitAndLease(t *testing
 	}
 	_ = os.WriteFile(filepath.Join(orphanDir, "stale.sst"), []byte("stale"), 0600)
 
-	opts := store.DefaultEngineOptions(tmpDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	opts.ReplicationEnabled = true
 	if err := store.InitEngine(opts); err != nil {

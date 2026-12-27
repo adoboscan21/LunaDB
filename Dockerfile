@@ -1,5 +1,5 @@
 # ==============================================================================
-# Stage 1: Static Builder (0 CGO — builds lunadb-server, lunadb-client, lunadb-api)
+# Stage 1: Static Builder (0 CGO — builds lunadb-server, lunadb, lunadb-api)
 # ==============================================================================
 FROM golang:1.24.4-alpine3.21 AS builder
 
@@ -11,7 +11,6 @@ RUN go mod download && go mod verify
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-server . && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-client ./cmd/client && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb ./cmd/lunadb && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lunadb-api ./cmd/api
 
@@ -100,9 +99,9 @@ LABEL org.opencontainers.image.title="lunadb-server" \
 RUN apk add --no-cache ca-certificates openssl su-exec && \
     addgroup -g 1000 lunadb && \
     adduser -D -u 1000 -G lunadb -h /data -s /sbin/nologin lunadb && \
-    mkdir -p /data/certificates /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb && \
+    mkdir -p /data/certificates /data/data /data/backups /data/wal_archive /data/logs /run/lunadb && \
     chown -R lunadb:lunadb /data /run/lunadb && \
-    chmod 0750 /data /data/certificates /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb
+    chmod 0750 /data /data/certificates /data/data /data/backups /data/wal_archive /data/logs /run/lunadb
 
 # Entrypoint script:
 # 1. If started as root (e.g., to fix ownership of host bind-mounts or volumes), adjusts
@@ -115,12 +114,12 @@ RUN printf '%s\n' \
     'CERT_DIR="/data/certificates"' \
     'CERT_FILE="${CERT_DIR}/server.crt"' \
     'KEY_FILE="${CERT_DIR}/server.key"' \
-    'for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb; do' \
+    'for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /run/lunadb; do' \
     '  [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true' \
     'done' \
     'if [ "$(id -u)" = "0" ]; then' \
     '  [ -w /data ] && chown 1000:1000 /data 2>/dev/null || true' \
-    '  for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /data/json /run/lunadb; do' \
+    '  for d in "${CERT_DIR}" /data/data /data/backups /data/wal_archive /data/logs /run/lunadb; do' \
     '    if [ -e "$d" ] && [ -w "$d" ]; then' \
     '      chown -R 1000:1000 "$d" 2>/dev/null || true' \
     '    fi' \
@@ -158,7 +157,6 @@ RUN printf '%s\n' \
 WORKDIR /data
 
 COPY --from=builder /out/lunadb-server /usr/local/bin/lunadb-server
-COPY --from=builder /out/lunadb-client /usr/local/bin/lunadb-client
 COPY --from=builder /out/lunadb /usr/local/bin/lunadb
 
 USER lunadb:lunadb

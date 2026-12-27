@@ -936,10 +936,6 @@ func (g *Gateway) handleQuery(w http.ResponseWriter, r *http.Request) {
 	g.executeQueryOverUpstreamCausal(w, r, repPool, primPool, primEpID, preferRep, minLSN, creds, req.Collection, req.Query)
 }
 
-func (g *Gateway) executeQueryOverUpstream(w http.ResponseWriter, r *http.Request, pool *UpstreamPool, creds AuthCreds, collection string, queryMap map[string]any) {
-	g.executeQueryOverUpstreamCausal(w, r, nil, pool, "", false, 0, creds, collection, queryMap)
-}
-
 func (g *Gateway) executeQueryOverUpstreamCausal(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1271,9 +1267,14 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusHTTP(w, resp)
 			return
 		}
+		var setEnv struct {
+			Document bson.Raw `bson:"document"`
+		}
 		var savedDoc bson.M
 		if len(resp.Data) > 0 {
-			_ = bson.Unmarshal(resp.Data, &savedDoc)
+			if err := bson.Unmarshal(resp.Data, &setEnv); err == nil && len(setEnv.Document) > 0 {
+				_ = bson.Unmarshal(setEnv.Document, &savedDoc)
+			}
 		}
 		if key == "" && savedDoc != nil {
 			if id, ok := savedDoc[globalconst.ID].(string); ok {
@@ -1286,9 +1287,6 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	case "set_many":
 		rawDocs := req.Docs
-		if len(rawDocs) == 0 {
-			rawDocs = req.Items
-		}
 		arr := make([]any, len(rawDocs))
 		for i, d := range rawDocs {
 			arr[i] = normalizeMap(d)
@@ -1313,45 +1311,8 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
 		writeResponseEncoded(w, r, http.StatusOK, out)
 
-	case "update":
-		patchMap := req.Patch
-		if patchMap == nil {
-			patchMap = req.Update
-		}
-		if patchMap == nil {
-			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "patch is required", false)
-			return
-		}
-		rawPatch, err := bson.Marshal(normalizeMap(patchMap))
-		if err != nil {
-			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", err.Error(), false)
-			return
-		}
-		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
-			return protocol.WriteCollectionItemUpdateCommand(wr, req.Collection, req.Key, rawPatch)
-		})
-		if err != nil {
-			writeTransportErrHTTP(w, err)
-			return
-		}
-		if resp.Status != protocol.StatusOk {
-			writeUpstreamStatusHTTP(w, resp)
-			return
-		}
-		var outDoc bson.M
-		if len(resp.Data) > 0 {
-			_ = bson.Unmarshal(resp.Data, &outDoc)
-		}
-		out := map[string]any{"ok": true, "value": outDoc}
-		attachCommitLSNHTTP(w, out, extractCommitLSN(resp))
-		writeResponseEncoded(w, r, http.StatusOK, out)
-
 	case "mutate":
-		updMap := req.Update
-		if updMap == nil {
-			updMap = req.Patch
-		}
-		g.executeMutateOverUpstream(w, r, pool, creds, req.Collection, req.Key, updMap, req.Condition, req.Upsert, req.ReturnDocument)
+		g.executeMutateOverUpstream(w, r, pool, creds, req.Collection, req.Key, req.Update, req.Condition, req.Upsert, req.ReturnDocument)
 
 	case "update_many":
 		arr := make([]any, len(req.Items))
@@ -1467,20 +1428,6 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	case "query":
 		g.executeQueryOverUpstreamCausal(w, r, repPool, pool, primEpID, preferRep, minLSN, creds, req.Collection, req.Query)
-
-	case "index_create":
-		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
-			return protocol.WriteCollectionIndexCreateCommand(wr, req.Collection, req.Field)
-		})
-		if err != nil {
-			writeTransportErrHTTP(w, err)
-			return
-		}
-		if resp.Status != protocol.StatusOk {
-			writeUpstreamStatusHTTP(w, resp)
-			return
-		}
-		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "index_create_ex":
 		if req.IndexSpec == nil {
@@ -1637,14 +1584,6 @@ func extractCommitLSN(resp UpstreamResponse) uint64 {
 			}
 		}
 	}
-	if idx := strings.LastIndex(resp.Message, "[lsn="); idx >= 0 {
-		tail := resp.Message[idx+5:]
-		if end := strings.IndexByte(tail, ']'); end > 0 {
-			if parsed, err := strconv.ParseUint(tail[:end], 10, 64); err == nil {
-				return parsed
-			}
-		}
-	}
 	return 0
 }
 
@@ -1797,11 +1736,6 @@ func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) 
 
 	if u, ok := bodyMap["update"].(map[string]any); ok {
 		updateMap = u
-		condMap, _ = bodyMap["condition"].(map[string]any)
-		upsert, _ = bodyMap["upsert"].(bool)
-		returnDoc, _ = bodyMap["return_document"].(string)
-	} else if p, ok := bodyMap["patch"].(map[string]any); ok {
-		updateMap = p
 		condMap, _ = bodyMap["condition"].(map[string]any)
 		upsert, _ = bodyMap["upsert"].(bool)
 		returnDoc, _ = bodyMap["return_document"].(string)

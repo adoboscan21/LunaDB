@@ -141,13 +141,13 @@ func (c *l4DBClient) dialOne(ctx context.Context) (*l4Conn, error) {
 		}
 		_ = nc.SetDeadline(time.Now().Add(30 * time.Second))
 
-		// Negotiate Protocol v2 CmdHello
+		// Negotiate mandatory Protocol v3 CmdHello
 		helloBytes, _ := bson.Marshal(protocol.ClientHello{
-			ProtocolVersion: 2,
+			ProtocolVersion: 3,
 			ClientName:      "lunadb-cli",
 			ClientVersion:   cliVersion,
 			Database:        c.params.database,
-			Capabilities:    protocol.ServerCapabilitiesV2,
+			Capabilities:    protocol.ServerCapabilitiesV3,
 		})
 		if wErr := protocol.WriteHelloCommand(nc, helloBytes); wErr != nil {
 			_ = nc.Close()
@@ -507,9 +507,10 @@ func (c *l4DBClient) InsertBatch(ctx context.Context, col string, items map[stri
 }
 
 func parseSetManySummary(msg string, total int) (inserted int, duplicated int) {
-	// Server returns e.g. "Bulk set complete. Inserted: 498, Ignored (duplicates): 2"
-	n, _ := fmt.Sscanf(msg, "Bulk set complete. Inserted: %d, Ignored (duplicates): %d", &inserted, &duplicated)
-	if n == 2 {
+	// Server returns: "OK: %d items set. %d duplicates skipped. %d invalid."
+	var invalid int
+	n, _ := fmt.Sscanf(msg, "OK: %d items set. %d duplicates skipped. %d invalid.", &inserted, &duplicated, &invalid)
+	if n == 3 {
 		return inserted, duplicated
 	}
 	return total, 0

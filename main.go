@@ -476,7 +476,7 @@ func runServerHealthcheck() int {
 	if err := conn.Handshake(); err != nil {
 		return 1
 	}
-	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 2})
+	helloBytes, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3})
 	if err := protocol.WriteHelloCommand(conn, helloBytes); err != nil {
 		return 1
 	}
@@ -533,13 +533,8 @@ func main() {
 	}
 
 	logDir := resolveRuntimeSubdir(dataDir, cfg.LogDir, "logs")
-	jsonDir := resolveRuntimeSubdir(dataDir, "", "json")
 	if err := os.MkdirAll(logDir, 0750); err != nil {
 		slog.Error("Failed to create log directory", "dir", logDir, "error", err)
-		os.Exit(1)
-	}
-	if err := os.MkdirAll(jsonDir, 0750); err != nil {
-		slog.Error("Failed to create json directory", "dir", jsonDir, "error", err)
 		os.Exit(1)
 	}
 	logWriter, err := obs.NewRotatingFileWriter(filepath.Join(logDir, "lunadb.log"), cfg.LogMaxSizeMB<<20, cfg.LogMaxBackups)

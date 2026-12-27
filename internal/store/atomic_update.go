@@ -47,17 +47,15 @@ type compiledFieldOp struct {
 	pullMatch func(elem any) bool
 }
 
-// UpdatePlan is a validated, deterministic update specification supporting both legacy v2.1 shallow merges
-// (no $-prefixed keys) and v2.2+ atomic in-place operators ($set, $unset, $inc, $min, $max, $push, $addToSet, $pull).
+// UpdatePlan is a validated, deterministic update specification for atomic in-place operators
+// ($set, $unset, $inc, $min, $max, $push, $addToSet, $pull).
 type UpdatePlan struct {
-	operatorMode bool
-	legacyFields bson.D
-	ops          []compiledFieldOp
+	ops []compiledFieldOp
 }
 
-// IsOperatorMode reports whether this plan uses $-prefixed atomic operators rather than a legacy v2.1 merge.
+// IsOperatorMode reports whether this plan is valid and uses atomic operators.
 func (p *UpdatePlan) IsOperatorMode() bool {
-	return p != nil && p.operatorMode
+	return p != nil && len(p.ops) > 0
 }
 
 // MutateOptions configures an atomic single-RTT conditional update/upsert (CmdCollectionItemMutate = 38).
@@ -110,24 +108,8 @@ func CompileUpdateSpec(rawPatch []byte) (*UpdatePlan, error) {
 	if hasDollar && hasPlain {
 		return nil, fmt.Errorf("%w: cannot mix $-operators and plain fields in the same update document", ErrInvalidUpdateOp)
 	}
-
 	if !hasDollar {
-		legacy := make(bson.D, 0, len(elems))
-		for _, el := range elems {
-			k := el.Key()
-			if k == globalconst.ID || k == globalconst.CREATED_AT || k == globalconst.UPDATED_AT {
-				continue
-			}
-			val, decErr := decodeRawValueOrdered(el.Value())
-			if decErr != nil {
-				return nil, fmt.Errorf("%w: invalid value for field '%s': %v", ErrInvalidUpdateOp, k, decErr)
-			}
-			legacy = append(legacy, bson.E{Key: k, Value: val})
-		}
-		return &UpdatePlan{
-			operatorMode: false,
-			legacyFields: legacy,
-		}, nil
+		return nil, fmt.Errorf("%w: update document must use explicit $-operators ($set, $unset, $inc, $min, $max, $push, $addToSet, $pull)", ErrInvalidUpdateOp)
 	}
 
 	var ops []compiledFieldOp
@@ -294,8 +276,7 @@ func CompileUpdateSpec(rawPatch []byte) (*UpdatePlan, error) {
 	}
 
 	return &UpdatePlan{
-		operatorMode: true,
-		ops:          ops,
+		ops: ops,
 	}, nil
 }
 
@@ -640,17 +621,12 @@ func compileScalarOperatorPredicate(field string, elems []bson.RawElement) (func
 }
 
 // Apply executes the compiled UpdatePlan against existingRaw (or creates a new base document when isUpsertInsert == true).
-// Preserves _id and created_at, updates updated_at when fields mutate (or in legacy merge mode), and returns the raw BSON + UpdateDiff.
+// Preserves _id and created_at, updates updated_at when fields mutate, and returns the raw BSON + UpdateDiff.
 func (p *UpdatePlan) Apply(existingRaw []byte, docKey string, now time.Time, isUpsertInsert bool) ([]byte, *UpdateDiff, error) {
 	if p == nil {
 		return nil, nil, fmt.Errorf("%w: nil update plan", ErrInvalidUpdateOp)
 	}
 	nowDT := primitive.NewDateTimeFromTime(now.UTC())
-
-	// Fast path for legacy v2.1 shallow merge when document already exists.
-	if !p.operatorMode && !isUpsertInsert {
-		return applyLegacyMergeOrdered(existingRaw, docKey, p.legacyFields, nowDT)
-	}
 
 	var doc bson.D
 	var preservedCreated any
@@ -680,26 +656,17 @@ func (p *UpdatePlan) Apply(existingRaw []byte, docKey string, now time.Time, isU
 	}
 	changed := isUpsertInsert
 
-	if !p.operatorMode {
-		// Upsert insert with plain fields
-		for _, kv := range p.legacyFields {
-			doc = setDocFieldDirect(doc, kv.Key, cloneBSONValue(kv.Value))
-			diff.UpdatedFields[kv.Key] = kv.Value
-			changed = true
+	for _, op := range p.ops {
+		opChanged, newVal, removed, err := applySingleFieldOp(&doc, op)
+		if err != nil {
+			return nil, nil, err
 		}
-	} else {
-		for _, op := range p.ops {
-			opChanged, newVal, removed, err := applySingleFieldOp(&doc, op)
-			if err != nil {
-				return nil, nil, err
-			}
-			if opChanged {
-				changed = true
-				if removed {
-					diff.RemovedFields = append(diff.RemovedFields, op.path)
-				} else {
-					diff.UpdatedFields[op.path] = newVal
-				}
+		if opChanged {
+			changed = true
+			if removed {
+				diff.RemovedFields = append(diff.RemovedFields, op.path)
+			} else {
+				diff.UpdatedFields[op.path] = newVal
 			}
 		}
 	}
@@ -734,73 +701,6 @@ func (p *UpdatePlan) Apply(existingRaw []byte, docKey string, now time.Time, isU
 	encoded, err := bson.Marshal(doc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal updated BSON document: %w", err)
-	}
-	if uint32(len(encoded)) > protocol.MaxBytesLen {
-		return nil, nil, fmt.Errorf("%w: updated document size (%d bytes) exceeds maximum (%d bytes)", ErrResourceExhausted, len(encoded), protocol.MaxBytesLen)
-	}
-	return encoded, diff, nil
-}
-
-func applyLegacyMergeOrdered(existingRaw []byte, docKey string, legacyFields bson.D, nowDT primitive.DateTime) ([]byte, *UpdateDiff, error) {
-	rawDoc := bson.Raw(existingRaw)
-	elements, err := rawDoc.Elements()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	patchMap := make(map[string]any, len(legacyFields))
-	for _, kv := range legacyFields {
-		patchMap[kv.Key] = kv.Value
-	}
-
-	newDoc := make(bson.D, 0, len(elements)+len(legacyFields)+2)
-	patchedKeys := make(map[string]bool, len(legacyFields))
-	hasID := false
-	diff := &UpdateDiff{
-		UpdatedFields: make(map[string]any, len(legacyFields)+1),
-	}
-
-	for _, elem := range elements {
-		key := elem.Key()
-		if key == globalconst.ID {
-			hasID = true
-			if docKey != "" {
-				newDoc = append(newDoc, bson.E{Key: globalconst.ID, Value: docKey})
-			} else {
-				newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
-			}
-			continue
-		}
-		if key == globalconst.CREATED_AT {
-			newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
-			continue
-		}
-		if key == globalconst.UPDATED_AT {
-			continue
-		}
-		if patchVal, exists := patchMap[key]; exists {
-			newDoc = append(newDoc, bson.E{Key: key, Value: patchVal})
-			patchedKeys[key] = true
-			diff.UpdatedFields[key] = patchVal
-		} else {
-			newDoc = append(newDoc, bson.E{Key: key, Value: elem.Value()})
-		}
-	}
-	if !hasID && docKey != "" {
-		newDoc = append(bson.D{{Key: globalconst.ID, Value: docKey}}, newDoc...)
-	}
-	for _, kv := range legacyFields {
-		if !patchedKeys[kv.Key] {
-			newDoc = append(newDoc, bson.E{Key: kv.Key, Value: kv.Value})
-			diff.UpdatedFields[kv.Key] = kv.Value
-		}
-	}
-	newDoc = append(newDoc, bson.E{Key: globalconst.UPDATED_AT, Value: nowDT})
-	diff.UpdatedFields[globalconst.UPDATED_AT] = nowDT
-
-	encoded, err := bson.Marshal(newDoc)
-	if err != nil {
-		return nil, nil, err
 	}
 	if uint32(len(encoded)) > protocol.MaxBytesLen {
 		return nil, nil, fmt.Errorf("%w: updated document size (%d bytes) exceeds maximum (%d bytes)", ErrResourceExhausted, len(encoded), protocol.MaxBytesLen)

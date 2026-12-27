@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/hmac"
@@ -225,12 +226,6 @@ func IssueSessionToken(username string, ttlSeconds uint32) (string, time.Time, e
 	return tok, exp, nil
 }
 
-// VerifySessionToken validates a signed HMAC-SHA256 token, auth generation, expiry, and RBAC/root constraints.
-func VerifySessionToken(cm *store.CollectionManager, token string, isLocal bool) (*UserInfo, error) {
-	info, _, err := VerifySessionTokenWithExpiry(cm, token, isLocal)
-	return info, err
-}
-
 // VerifySessionTokenWithExpiry validates a signed HMAC-SHA256 token and returns both the UserInfo and token expiration timestamp.
 func VerifySessionTokenWithExpiry(cm *store.CollectionManager, token string, isLocal bool) (*UserInfo, time.Time, error) {
 	parts := strings.Split(token, ".")
@@ -351,16 +346,8 @@ func VerifyPasswordCredentials(cm *store.CollectionManager, username, password s
 }
 
 // =========================================================================
-// STRUCTURED ERROR MAPPING (v2 NEGOTIATED CAPABILITY, 100% v1 COMPATIBLE)
+// STRUCTURED ERROR MAPPING (ALWAYS EMITTED IN PROTOCOL V3)
 // =========================================================================
-
-// HasCapability reports whether the client negotiated the given protocol v2 capability via CmdHello.
-func (h *ConnectionHandler) HasCapability(capName string) bool {
-	if h == nil || h.Capabilities == nil {
-		return false
-	}
-	return h.Capabilities[capName]
-}
 
 func (h *ConnectionHandler) writeStructuredError(
 	conn net.Conn,
@@ -372,7 +359,7 @@ func (h *ConnectionHandler) writeStructuredError(
 ) {
 	obs.Global.TotalErrors.Add(1)
 	var data []byte
-	if code != "" && h.HasCapability("structured_errors") {
+	if code != "" {
 		data = protocol.EncodeStructuredError(protocol.StructuredError{
 			Code:      code,
 			Message:   msg,
@@ -518,38 +505,46 @@ func (h *ConnectionHandler) checkWritableOrRespond(conn net.Conn) bool {
 // PROTOCOL V2 COMMAND HANDLERS (OPCODES 28..37)
 // =========================================================================
 
-// handleHello (CmdHello = 28) negotiates protocol v2 and capabilities (allowed pre-authentication).
+// handleHello (CmdHello = 28) negotiates mandatory protocol v3 and capabilities (allowed pre-authentication).
 func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 	payload, err := protocol.ReadHelloCommand(r)
 	if err != nil {
 		recordWireError(r, err)
-		h.writeResponse(conn, protocol.StatusBadCommand, "Invalid HELLO command format", nil)
+		h.writeStructuredError(conn, protocol.StatusBadCommand, protocol.ErrCodeBadCommand, "Invalid HELLO command format", false, nil)
 		return
 	}
 	var ch protocol.ClientHello
-	if len(payload) > 0 {
-		if uErr := bson.Unmarshal(payload, &ch); uErr != nil {
-			h.writeResponse(conn, protocol.StatusBadRequest, "Invalid HELLO BSON payload", nil)
-			return
-		}
+	if len(payload) == 0 {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeBadCommand, "HELLO payload is required (protocol_version=3)", false, nil)
+		return
+	}
+	if uErr := bson.Unmarshal(payload, &ch); uErr != nil {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeBadCommand, "Invalid HELLO BSON payload", false, nil)
+		return
+	}
+	if ch.ProtocolVersion != 3 {
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeBadCommand,
+			fmt.Sprintf("Unsupported protocol_version %d (server requires protocol_version=3)", ch.ProtocolVersion), false, nil)
+		return
 	}
 	if db := strings.TrimSpace(ch.Database); db != "" && db != "default" {
-		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Unsupported database '%s' (only 'default' is available on this instance)", db), nil)
+		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeBadCommand,
+			fmt.Sprintf("Unsupported database '%s' (only 'default' is available on this instance)", db), false, nil)
 		return
 	}
 
-	supported := make(map[string]bool, len(protocol.ServerCapabilitiesV2))
-	for _, c := range protocol.ServerCapabilitiesV2 {
+	supported := make(map[string]bool, len(protocol.ServerCapabilitiesV3))
+	for _, c := range protocol.ServerCapabilitiesV3 {
 		supported[c] = true
 	}
 	if h.Capabilities == nil {
-		h.Capabilities = make(map[string]bool, len(protocol.ServerCapabilitiesV2))
+		h.Capabilities = make(map[string]bool, len(protocol.ServerCapabilitiesV3))
 	} else {
 		clear(h.Capabilities)
 	}
 	var negotiated []string
 	if len(ch.Capabilities) == 0 {
-		for _, c := range protocol.ServerCapabilitiesV2 {
+		for _, c := range protocol.ServerCapabilitiesV3 {
 			h.Capabilities[c] = true
 			negotiated = append(negotiated, c)
 		}
@@ -561,7 +556,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 			}
 		}
 	}
-	h.ProtocolVersion = 2
+	h.ProtocolVersion = 3
 
 	role := string(store.RolePrimary)
 	clusterID := ""
@@ -573,7 +568,7 @@ func (h *ConnectionHandler) handleHello(r io.Reader, conn net.Conn) {
 	}
 
 	sh := protocol.ServerHello{
-		ProtocolVersion: 2,
+		ProtocolVersion: 3,
 		ServerVersion:   "3.0.0",
 		Role:            role,
 		ClusterID:       clusterID,
@@ -958,13 +953,7 @@ func currentEngineLSN() uint64 {
 	return 0
 }
 
-func (h *ConnectionHandler) formatMutationMessage(baseMsg string, lsn uint64) string {
-	if lsn == 0 {
-		lsn = currentEngineLSN()
-	}
-	if lsn > 0 && h.HasCapability("atomic_ops") {
-		return fmt.Sprintf("%s [lsn=%d]", baseMsg, lsn)
-	}
+func (h *ConnectionHandler) formatMutationMessage(baseMsg string, _ uint64) string {
 	return baseMsg
 }
 
@@ -972,7 +961,7 @@ func (h *ConnectionHandler) commitLSNDataOrNil(lsn uint64) []byte {
 	if lsn == 0 {
 		lsn = currentEngineLSN()
 	}
-	if lsn > 0 && h.HasCapability("atomic_ops") {
+	if lsn > 0 {
 		b, err := bson.Marshal(bson.M{"commit_lsn": int64(lsn)})
 		if err == nil {
 			return b
@@ -1157,7 +1146,7 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 		}
 		writeMutateOK(store.MutateResult{
 			Matched:  exists,
-			Modified: !exists || !equalBytes(existingVal, nextVal),
+			Modified: !exists || !bytes.Equal(existingVal, nextVal),
 			Upserted: !exists,
 			Exists:   exists,
 			Key:      candidateKey,
@@ -1186,17 +1175,5 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 		return
 	}
 	writeMutateOK(res)
-}
-
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 

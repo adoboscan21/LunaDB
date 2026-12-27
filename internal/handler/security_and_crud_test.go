@@ -17,6 +17,7 @@ import (
 
 	"lunadb/internal/globalconst"
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
@@ -29,7 +30,7 @@ func setupHandlerTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	ResetAuthRateLimiter()
 	tmpDir := t.TempDir()
-	opts := store.DefaultEngineOptions(tmpDir)
+	opts := func(d string) store.EngineOptions { p := storage.DefaultPebbleOptions(d); return store.EngineOptions{DataDir: d, CacheSizeBytes: p.CacheSizeBytes, MemTableSizeBytes: p.MemTableSizeBytes, MaxOpenFiles: p.MaxOpenFiles, MinFreeDiskBytes: p.MinFreeDiskBytes, MemoryProfile: "balanced", Role: store.RolePrimary} }(tmpDir)
 	opts.MinFreeDiskBytes = 0
 	if err := store.InitEngine(opts); err != nil {
 		t.Fatalf("InitEngine failed: %v", err)
@@ -140,6 +141,13 @@ func readClientResponse(t *testing.T, r io.Reader) (protocol.ResponseStatus, str
 
 func authClient(t *testing.T, conn net.Conn, user, pass string) (protocol.ResponseStatus, string) {
 	t.Helper()
+	hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	if err := protocol.WriteHelloCommand(conn, hb); err != nil {
+		t.Fatalf("WriteHelloCommand failed: %v", err)
+	}
+	if st, msg, _ := readClientResponse(t, conn); st != protocol.StatusOk {
+		t.Fatalf("HELLO v3 failed: st=%v msg=%s", st, msg)
+	}
 	if err := protocol.WriteAuthenticateCommand(conn, user, pass); err != nil {
 		t.Fatalf("WriteAuthenticateCommand failed: %v", err)
 	}
@@ -158,15 +166,16 @@ func TestPrivilegeEscalationBlockedOnSystemAndInternalCollections(t *testing.T) 
 
 	// 1. admin (con "*": "write") NO debe poder leer, escribir, consultar ni borrar _system, _catalog o _idx_* (P0-01, P1-15).
 	escalateDoc, _ := bson.Marshal(bson.M{"is_root": true})
+	escalateMut, _ := bson.Marshal(bson.M{"update": bson.M{"$set": bson.M{"is_root": true}}})
 	for _, reserved := range []string{"_system", "_catalog", "_idx_5:users_email", "_2pc_prepared"} {
 		_ = protocol.WriteCollectionItemGetCommand(conn, reserved, "user:root")
 		if st, _, _ := readClientResponse(t, conn); st == protocol.StatusOk {
 			t.Fatalf("SECURITY BREACH: admin could GET from reserved collection %s", reserved)
 		}
 
-		_ = protocol.WriteCollectionItemUpdateCommand(conn, reserved, "user:admin", escalateDoc)
+		_ = protocol.WriteCollectionItemMutateCommand(conn, reserved, "user:admin", escalateMut)
 		if st, _, _ := readClientResponse(t, conn); st == protocol.StatusOk {
-			t.Fatalf("SECURITY BREACH: admin could UPDATE reserved collection %s", reserved)
+			t.Fatalf("SECURITY BREACH: admin could MUTATE reserved collection %s", reserved)
 		}
 
 		_ = protocol.WriteCollectionItemSetCommand(conn, reserved, "user:evil", escalateDoc)
@@ -263,17 +272,38 @@ func TestPreAuthOOMAndStreamDesyncClosesConnection(t *testing.T) {
 	env := setupHandlerTestEnv(t)
 	var probe [1]byte
 
-	// 1a. Pre-Auth comando sin bytes extra en el buffer: debe responder StatusUnauthorized y cerrar el socket antes de pedir payload (P0-10).
+	// 1a. Pre-Hello comando sin bytes extra en el buffer: debe responder StatusBadCommand y cerrar el socket antes de pedir payload.
 	connHdr, cleanupHdr := env.startSession(t, false)
 	defer cleanupHdr()
 	if _, err := connHdr.Write([]byte{byte(protocol.CmdCollectionUpdateWhere)}); err != nil {
-		t.Fatalf("failed writing pre-auth command byte: %v", err)
+		t.Fatalf("failed writing pre-hello command byte: %v", err)
 	}
 	stHdr, _, _ := readClientResponse(t, connHdr)
-	if stHdr != protocol.StatusUnauthorized {
-		t.Fatalf("expected StatusUnauthorized pre-auth, got %v", stHdr)
+	if stHdr != protocol.StatusBadCommand {
+		t.Fatalf("expected StatusBadCommand pre-hello, got %v", stHdr)
 	}
 	if _, err := connHdr.Read(probe[:]); !errors.Is(err, io.EOF) && err == nil {
+		t.Fatalf("expected server to close connection immediately after pre-hello command violation")
+	}
+
+	// 1a-post-hello. Post-Hello / Pre-Auth comando sin bytes extra: debe responder StatusUnauthorized y cerrar el socket antes de pedir payload (P0-10).
+	connPreAuth, cleanupPreAuth := env.startSession(t, false)
+	defer cleanupPreAuth()
+	hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+	if err := protocol.WriteHelloCommand(connPreAuth, hb); err != nil {
+		t.Fatalf("WriteHelloCommand failed: %v", err)
+	}
+	if stHello, msgHello, _ := readClientResponse(t, connPreAuth); stHello != protocol.StatusOk {
+		t.Fatalf("HELLO v3 failed: st=%v msg=%s", stHello, msgHello)
+	}
+	if _, err := connPreAuth.Write([]byte{byte(protocol.CmdCollectionUpdateWhere)}); err != nil {
+		t.Fatalf("failed writing pre-auth command byte: %v", err)
+	}
+	stPreAuth, _, _ := readClientResponse(t, connPreAuth)
+	if stPreAuth != protocol.StatusUnauthorized {
+		t.Fatalf("expected StatusUnauthorized pre-auth post-hello, got %v", stPreAuth)
+	}
+	if _, err := connPreAuth.Read(probe[:]); !errors.Is(err, io.EOF) && err == nil {
 		t.Fatalf("expected server to close connection immediately after pre-auth command violation")
 	}
 
@@ -285,13 +315,16 @@ func TestPreAuthOOMAndStreamDesyncClosesConnection(t *testing.T) {
 
 	var attack bytes.Buffer
 	attack.WriteByte(byte(protocol.CmdCollectionItemDeleteMany))
-	_ = protocol.WriteString(&attack, "users")
+	var strLen [4]byte
+	protocol.ByteOrder.PutUint32(strLen[:], uint32(len("users")))
+	attack.Write(strLen[:])
+	attack.WriteString("users")
 	_ = binary.Write(&attack, protocol.ByteOrder, uint32(0xFFFFFFFF))
 	_, _ = conn.Write(attack.Bytes())
 
 	if st, _, _, readErr := tryReadClientResponse(conn); readErr == nil {
-		if st != protocol.StatusUnauthorized {
-			t.Fatalf("expected StatusUnauthorized pre-auth, got %v", st)
+		if st != protocol.StatusUnauthorized && st != protocol.StatusBadCommand {
+			t.Fatalf("expected StatusUnauthorized/StatusBadCommand pre-auth, got %v", st)
 		}
 	}
 	if _, err := conn.Read(probe[:]); err == nil {
@@ -481,7 +514,7 @@ func TestTransactionWireReadYourOwnWritesAndItemList(t *testing.T) {
 	_, _ = authClient(t, conn, "root", "rootpass")
 
 	// BEGIN -> SET -> UPDATE -> GET (Read-Your-Own-Writes) -> COMMIT -> ITEM_LIST
-	_ = protocol.WriteBeginCommand(conn)
+	_ = protocol.WriteBeginExCommand(conn, nil)
 	if st, _, _ := readClientResponse(t, conn); st != protocol.StatusOk {
 		t.Fatalf("BEGIN failed")
 	}
@@ -492,10 +525,10 @@ func TestTransactionWireReadYourOwnWritesAndItemList(t *testing.T) {
 		t.Fatalf("SET in TX failed")
 	}
 
-	patchDoc, _ := bson.Marshal(bson.M{"title": "Published", "views": 10})
-	_ = protocol.WriteCollectionItemUpdateCommand(conn, "articles", "art-1", patchDoc)
+	patchDoc, _ := bson.Marshal(bson.M{"update": bson.M{"$set": bson.M{"title": "Published", "views": 10}}})
+	_ = protocol.WriteCollectionItemMutateCommand(conn, "articles", "art-1", patchDoc)
 	if st, msg, _ := readClientResponse(t, conn); st != protocol.StatusOk {
-		t.Fatalf("UPDATE after SET in same TX failed: %v %s", st, msg)
+		t.Fatalf("MUTATE after SET in same TX failed: %v %s", st, msg)
 	}
 
 	_ = protocol.WriteCollectionItemGetCommand(conn, "articles", "art-1")
@@ -601,7 +634,7 @@ func TestPerIPUserRateLimiterIsolationBoundedMapAndDisableRemoteRoot(t *testing.
 	if err != nil {
 		t.Fatalf("IssueSessionToken root: %v", err)
 	}
-	if _, err := VerifySessionToken(env.cm, rootToken, true); err != nil {
+	if _, err := func(cm *store.CollectionManager, tok string, loc bool) (*UserInfo, error) { u, _, e := VerifySessionTokenWithExpiry(cm, tok, loc); return u, e }(env.cm, rootToken, true); err != nil {
 		t.Fatalf("expected root token to succeed when disableRemoteRoot=false, got %v", err)
 	}
 
@@ -609,7 +642,7 @@ func TestPerIPUserRateLimiterIsolationBoundedMapAndDisableRemoteRoot(t *testing.
 	if _, err := VerifyPasswordCredentials(env.cm, "root", "rootpass", true, "127.0.0.1"); err == nil {
 		t.Fatalf("expected root password login over TCP to be rejected when LUNADB_DISABLE_REMOTE_ROOT=true")
 	}
-	if _, err := VerifySessionToken(env.cm, rootToken, true); err == nil {
+	if _, err := func(cm *store.CollectionManager, tok string, loc bool) (*UserInfo, error) { u, _, e := VerifySessionTokenWithExpiry(cm, tok, loc); return u, e }(env.cm, rootToken, true); err == nil {
 		t.Fatalf("expected root token over TCP to be rejected when LUNADB_DISABLE_REMOTE_ROOT=true")
 	}
 	// Non-root admin login still succeeds cleanly!

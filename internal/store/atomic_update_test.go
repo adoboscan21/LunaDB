@@ -340,19 +340,24 @@ func TestV21RollingUpgradeBackwardCompatibility(t *testing.T) {
 		t.Fatalf("Insert: %v", err)
 	}
 
-	// Legacy v2.1 shallow merge (no $-prefix) must preserve 'a', overwrite 'b', add 'c', and ignore '_id'
+	// Non-$ patches are rejected cleanly under Zero-Legacy v3.2 strict $-operator policy.
 	legacyPlan, err := CompileUpdateSpec(mustMarshal(t, bson.M{"_id": "ignored", "b": int32(2), "c": true}))
-	if err != nil || legacyPlan.IsOperatorMode() {
-		t.Fatalf("expected legacy non-operator plan, got opMode=%v err=%v", legacyPlan.IsOperatorMode(), err)
+	if err == nil || !errors.Is(err, ErrInvalidUpdateOp) || legacyPlan != nil {
+		t.Fatalf("expected ErrInvalidUpdateOp for non-$ patch, got plan=%v err=%v", legacyPlan, err)
 	}
-	res, err := col.Mutate("doc1", MutateOptions{Update: legacyPlan})
+	// Explicit $set preserves sibling field 'a', updates 'b', adds 'c', and ignores '_id'
+	setPlan, err := CompileUpdateSpec(mustMarshal(t, bson.M{"$set": bson.M{"b": int32(2), "c": true}}))
+	if err != nil || !setPlan.IsOperatorMode() {
+		t.Fatalf("expected operator plan for $set, got err=%v", err)
+	}
+	res, err := col.Mutate("doc1", MutateOptions{Update: setPlan})
 	if err != nil || !res.Modified {
-		t.Fatalf("legacy Mutate failed: res=%+v err=%v", res, err)
+		t.Fatalf("$set Mutate failed: res=%+v err=%v", res, err)
 	}
 	var merged bson.M
 	_ = bson.Unmarshal(res.Document, &merged)
 	if merged["_id"] != "doc1" || merged["a"] != "keep" || merged["b"] != int32(2) || merged["c"] != true {
-		t.Fatalf("legacy v2.1 merge broken: %+v", merged)
+		t.Fatalf("$set merge broken: %+v", merged)
 	}
 
 	// Verify pure ReplRecord v0x02 wire compatibility

@@ -52,7 +52,6 @@ func newVecPageCache(pebbleCacheBytes int64) *vecPageCache {
 	}
 	c := &vecPageCache{}
 	for i := range c.shards {
-		c.shards[i].items = make(map[string]vecCacheEntry, 256)
 		c.shards[i].maxBytes = perShard
 	}
 	return c
@@ -122,6 +121,9 @@ func (c *vecPageCache) PutOwnedString(keyStr string, ownedVal []byte, commitSeq 
 	}
 
 	sh.mu.Lock()
+	if sh.items == nil {
+		sh.items = make(map[string]vecCacheEntry, 64)
+	}
 	if prev, existed := sh.items[keyStr]; existed {
 		// Never overwrite a newer committed MVCC version with a stale snapshot read-fill!
 		if prev.commitSeq > commitSeq {
@@ -162,6 +164,10 @@ func (c *vecPageCache) DeleteKeyString(keyStr string) {
 	}
 	sh := &c.shards[vecCacheShardIndexStr(keyStr)]
 	sh.mu.Lock()
+	if sh.items == nil {
+		sh.mu.Unlock()
+		return
+	}
 	if prev, existed := sh.items[keyStr]; existed {
 		sh.usedBytes -= int64(len(keyStr) + len(prev.val) + vecCacheEntryOvh)
 		if sh.usedBytes < 0 {
