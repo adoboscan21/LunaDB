@@ -1775,7 +1775,10 @@ func (g *Gateway) executeMGetOverUpstream(
 			Missing []string `bson:"missing"`
 		}
 		if len(resp.Data) > 0 {
-			_ = bson.Unmarshal(resp.Data, &wire)
+			if uErr := bson.Unmarshal(resp.Data, &wire); uErr != nil {
+				writeErrorJSON(w, http.StatusBadGateway, "ERR_UPSTREAM_DECODE", fmt.Sprintf("failed to decode upstream mget response: %v", uErr), true)
+				return
+			}
 		}
 		docsMap := make(map[string]any, len(wire.Results))
 		resultsList := make([]map[string]any, 0, len(wire.Results))
@@ -1795,34 +1798,109 @@ func (g *Gateway) executeMGetOverUpstream(
 		})
 	}
 
+	// Build causal MGET payload via CmdCollectionQuery (_id IN uniqueKeys + min_lsn) so X-LunaDB-Min-LSN
+	// is enforced identically on replicas and static single-upstream mode with transparent primary fallback.
+	execCausalMGet := func(targetPool *UpstreamPool) (UpstreamResponse, error) {
+		uniqueKeys := make([]string, 0, len(keys))
+		seen := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if k == "" || len(k) > 32768 {
+				return UpstreamResponse{Status: protocol.StatusBadRequest, Message: "keys must be non-empty and <= 32768 bytes"}, nil
+			}
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				uniqueKeys = append(uniqueKeys, k)
+			}
+		}
+		if len(uniqueKeys) == 0 {
+			emptyRaw, _ := bson.Marshal(bson.D{{Key: "results", Value: bson.A{}}, {Key: "missing", Value: bson.A{}}})
+			return UpstreamResponse{Status: protocol.StatusOk, Message: "OK", Data: emptyRaw}, nil
+		}
+		lim := len(uniqueKeys)
+		qBytes, mErr := bson.Marshal(bson.M{
+			"filter":  bson.M{"field": globalconst.ID, "op": "in", "value": uniqueKeys},
+			"limit":   lim,
+			"min_lsn": minLSN,
+		})
+		if mErr != nil {
+			return UpstreamResponse{}, mErr
+		}
+		qResp, qErr := g.execUpstream(r, targetPool, creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
+		})
+		if qErr != nil || qResp.Status != protocol.StatusOk {
+			return qResp, qErr
+		}
+		var qr struct {
+			Results []bson.Raw `bson:"results"`
+		}
+		if len(qResp.Data) > 0 {
+			if uErr := bson.Unmarshal(qResp.Data, &qr); uErr != nil {
+				return UpstreamResponse{}, fmt.Errorf("decode causal mget query response: %w", uErr)
+			}
+		}
+		byID := make(map[string]bson.Raw, len(qr.Results))
+		for _, doc := range qr.Results {
+			if rv, lErr := doc.LookupErr(globalconst.ID); lErr == nil && rv.Type == bsontype.String {
+				byID[rv.StringValue()] = doc
+			}
+		}
+		results := make(bson.A, 0, len(byID))
+		missing := make(bson.A, 0)
+		for _, k := range uniqueKeys {
+			if doc, found := byID[k]; found {
+				results = append(results, bson.D{
+					{Key: globalconst.ID, Value: k},
+					{Key: "doc", Value: bson.RawValue{Type: bsontype.EmbeddedDocument, Value: doc}},
+				})
+			} else {
+				missing = append(missing, k)
+			}
+		}
+		outBytes, mErr := bson.Marshal(bson.D{{Key: "results", Value: results}, {Key: "missing", Value: missing}})
+		if mErr != nil {
+			return UpstreamResponse{}, mErr
+		}
+		return UpstreamResponse{Status: protocol.StatusOk, Message: "OK", Data: outBytes}, nil
+	}
+
 	if preferRep && repPool != nil {
-		// Wait for replica catch-up when minLSN > 0 only if supported; otherwise serve from replica only when minLSN == 0.
-		if minLSN == 0 {
-			repResp, repErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+		var repResp UpstreamResponse
+		var repErr error
+		if minLSN > 0 {
+			repResp, repErr = execCausalMGet(repPool)
+		} else {
+			repResp, repErr = g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
 				return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
 			})
-			if !shouldFallbackReplicaReadToPrimary(repResp, repErr) {
-				if repErr != nil {
-					writeTransportErrHTTP(w, repErr)
-					return
-				}
-				if repResp.Status != protocol.StatusOk {
-					writeUpstreamStatusHTTP(w, repResp)
-					return
-				}
-				w.Header().Set("X-LunaDB-Read-Source", "replica")
-				writeMGetResp(repResp)
+		}
+		if !shouldFallbackReplicaReadToPrimary(repResp, repErr) {
+			if repErr != nil {
+				writeTransportErrHTTP(w, repErr)
 				return
 			}
+			if repResp.Status != protocol.StatusOk {
+				writeUpstreamStatusHTTP(w, repResp)
+				return
+			}
+			w.Header().Set("X-LunaDB-Read-Source", "replica")
+			writeMGetResp(repResp)
+			return
 		}
 		if primEpID != "" {
 			setMeteredEndpointID(w, primEpID)
 		}
 	}
 
-	resp, err := g.execUpstream(r, primPool, creds, func(wr io.Writer) error {
-		return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
-	})
+	var resp UpstreamResponse
+	var err error
+	if minLSN > 0 {
+		resp, err = execCausalMGet(primPool)
+	} else {
+		resp, err = g.execUpstream(r, primPool, creds, func(wr io.Writer) error {
+			return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
+		})
+	}
 	if err != nil {
 		writeTransportErrHTTP(w, err)
 		return

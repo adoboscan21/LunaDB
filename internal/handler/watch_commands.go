@@ -107,8 +107,11 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 	if writeTO <= 0 {
 		writeTO = 20 * time.Second
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(writeTO))
-	if err := protocol.WriteResponse(conn, protocol.StatusOk, "OK: Change stream active", ackRaw); err != nil {
+	prevWriteTO := h.Timeouts.WriteTimeout
+	h.Timeouts.WriteTimeout = writeTO
+	h.writeResponse(conn, protocol.StatusOk, "OK: Change stream active", ackRaw)
+	h.Timeouts.WriteTimeout = prevWriteTO
+	if h.writeErr != nil {
 		return true
 	}
 

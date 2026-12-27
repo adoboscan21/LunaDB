@@ -384,14 +384,28 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 
 	if _, statErr := os.Stat(livePebble); statErr == nil {
 		if err := os.Rename(livePebble, backupOldPebble); err != nil {
-			_ = InitEngine(savedOpts)
+			if reErr := InitEngine(savedOpts); reErr == nil {
+				activeManagersMu.Lock()
+				cm := activeCM
+				activeManagersMu.Unlock()
+				if cm != nil {
+					_ = cm.ReloadFromDisk(GetEngine())
+				}
+			}
 			return fmt.Errorf("failed to move old pebble dir aside: %w", err)
 		}
 	}
 
 	if err := os.Rename(stagingPebble, livePebble); err != nil {
 		_ = os.Rename(backupOldPebble, livePebble)
-		_ = InitEngine(savedOpts)
+		if reErr := InitEngine(savedOpts); reErr == nil {
+			activeManagersMu.Lock()
+			cm := activeCM
+			activeManagersMu.Unlock()
+			if cm != nil {
+				_ = cm.ReloadFromDisk(GetEngine())
+			}
+		}
 		return fmt.Errorf("failed to swap restored pebble dir into place: %w", err)
 	}
 	_ = storage.AtomicWriteFile(filepath.Join(dataDir, "system_metadata.json"), metaBytes, 0640)

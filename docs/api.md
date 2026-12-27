@@ -1,8 +1,8 @@
-# LunaDB Standalone HTTP/2 Edge API Gateway (`cmd/api` — `v3.0.0`)
+# LunaDB Standalone HTTP/2 Edge API Gateway (`cmd/api` — `v3.2.0`)
 
-**`lunadb-api`** (`cmd/api`) is a standalone, stateless **HTTP/2 + HTTP/1.1 Edge & Serverless API gateway** decoupled completely from the core `lunadb-server` database engine. It has **zero dependencies** on `internal/store`, `internal/storage`, `internal/handler`, or Pebble — communicating exclusively with `lunadb-server` over **persistent, `TCP_NODELAY` TLS 1.2+ binary connection pools** with automatic Protocol v2.1 negotiation (`CmdHello`) and Fast-Auth session tokens (`CmdAuthToken`).
+**`lunadb-api`** (`cmd/api`) is a standalone, stateless **HTTP/2 + HTTP/1.1 Edge & Serverless API gateway** decoupled completely from the core `lunadb-server` database engine. It has **zero dependencies** on `internal/store`, `internal/storage`, `internal/handler`, or Pebble — communicating exclusively with `lunadb-server` over **persistent, `TCP_NODELAY` TLS 1.2+ binary connection pools** with mandatory Protocol v3 negotiation (`CmdHello`) and Fast-Auth session tokens (`CmdAuthToken`).
 
-In **`v3.0.0`**, `lunadb-api` supports **two clean operating modes**:
+In **`v3.2.0`**, `lunadb-api` supports **two clean operating modes**:
 1. **Static Single-Tenant Mode (default self-hosted):** Routes all requests directly to one configured upstream `lunadb-server` (`LUNADB_API_UPSTREAM_HOST` / `LUNADB_API_UPSTREAM_PORT`).
 2. **Dynamic Multi-Tenant Mode (`LUNADB_API_RESOLVER_URL`):** Resolves incoming `Host` / `X-LunaDB-Endpoint` headers dynamically against an external HTTP control-plane resolver with an in-memory **LRU route cache**, **`singleflight` Scale-to-Zero wake-up coalescing**, a bounded **`TenantPoolRegistry`** with idle pool eviction, instant route invalidation (`POST /internal/invalidate`), and per-endpoint Prometheus egress metering (`GET /metrics`).
 
@@ -107,7 +107,7 @@ All `POST` endpoints accept **`Content-Type: application/json`** (decoding exact
 - **Single CRUD:** `get` (returns HTTP 200 `{ ok: true, found: false }` on miss), `set`, `update`, `delete`
 - **Bulk & Conditional CRUD:** `set_many`, `update_many`, `delete_many`, `update_where`, `delete_where`
 - **Queries:** `query` (equivalent to `/v1/query`)
-- **Indexes, Schemas & Stats:** `index_create`, `index_create_ex`, `index_list`, `index_delete`, `schema_set`, `schema_get`, `analyze`
+- **Indexes, Schemas & Stats:** `index_create_ex`, `index_list`, `index_delete`, `schema_set`, `schema_get`, `analyze`
 
 ### Structured Error HTTP Status Mapping
 
@@ -138,8 +138,8 @@ All `POST` endpoints accept **`Content-Type: application/json`** (decoding exact
 
 ```bash
 # Build standalone images
-docker build --target server -t lunadb-server:v3.0.0 .
-docker build --target api -t lunadb-api:v3.0.0 .
+docker build --target server -t lunadb-server:v3.2.0 .
+docker build --target api -t lunadb-api:v3.2.0 .
 
 # Run full stack (lunadb + lunadb-api over internal Docker TLS network)
 docker compose up -d

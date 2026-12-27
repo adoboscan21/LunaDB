@@ -140,7 +140,7 @@ func encodeMicroInt128FromRaw(rv bson.RawValue) (lo uint64, hi int64, ok bool) {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return 0, 0, false
 		}
-		if math.Abs(f) < 9e12 {
+		if math.Abs(f) < 9e9 {
 			scaled := int64(math.Round(f * 1e6))
 			if scaled < 0 {
 				return uint64(scaled), -1, true
@@ -311,6 +311,9 @@ func normalizeRollupSpec(spec RollupSpec) (RollupSpec, error) {
 		if m.Alias == "" || m.Field == "" {
 			return RollupSpec{}, fmt.Errorf("%w: rollup metric requires non-empty alias and field", ErrInvalidIndexField)
 		}
+		if _, collides := seenGrp[m.Alias]; collides {
+			return RollupSpec{}, fmt.Errorf("%w: rollup metric alias '%s' collides with group_by field", ErrInvalidIndexField, m.Alias)
+		}
 		if _, dup := seenAlias[m.Alias]; dup {
 			return RollupSpec{}, fmt.Errorf("%w: duplicate rollup metric alias '%s'", ErrInvalidIndexField, m.Alias)
 		}
@@ -344,8 +347,74 @@ func equalRollupShape(a, b RollupSpec) bool {
 			return false
 		}
 	}
-	ab, _ := bson.Marshal(a.PartialFilter)
-	bb, _ := bson.Marshal(b.PartialFilter)
+	return equalCanonicalFilterMaps(a.PartialFilter, b.PartialFilter)
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalizeFilterValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		d := make(bson.D, 0, len(keys))
+		for _, k := range keys {
+			d = append(d, bson.E{Key: k, Value: canonicalizeFilterValue(tv[k])})
+		}
+		return d
+	case bson.M:
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		d := make(bson.D, 0, len(keys))
+		for _, k := range keys {
+			d = append(d, bson.E{Key: k, Value: canonicalizeFilterValue(tv[k])})
+		}
+		return d
+	case []any:
+		out := make(bson.A, len(tv))
+		for i, elem := range tv {
+			out[i] = canonicalizeFilterValue(elem)
+		}
+		return out
+	case bson.A:
+		out := make(bson.A, len(tv))
+		for i, elem := range tv {
+			out[i] = canonicalizeFilterValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func equalCanonicalFilterMaps(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	ab, aErr := bson.Marshal(canonicalizeFilterValue(a))
+	bb, bErr := bson.Marshal(canonicalizeFilterValue(b))
+	if aErr != nil || bErr != nil {
+		return false
+	}
 	return bytes.Equal(ab, bb)
 }
 
@@ -551,6 +620,9 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 	if err := s.engine.CheckWritable(); err != nil {
 		return RollupSpec{}, err
 	}
+	if err := s.engine.CheckQuotaForGrowth(); err != nil {
+		return RollupSpec{}, err
+	}
 	norm, err := normalizeRollupSpec(spec)
 	if err != nil {
 		return RollupSpec{}, err
@@ -624,7 +696,24 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 
 	cleanupOwnedIndexes := func() {
 		for _, own := range spec.OwnedSupportIndexes {
-			_ = s.deleteIndexInternal(own, true)
+			s.metaMu.RLock()
+			var idxSpec IndexSpec
+			ok := false
+			for _, candidate := range s.indexes {
+				if candidate.Name == own {
+					idxSpec = candidate
+					ok = true
+					break
+				}
+			}
+			inUse := false
+			if ok {
+				_, inUse = s.hasSupportIndexRefLocked(idxSpec.ID)
+			}
+			s.metaMu.RUnlock()
+			if ok && !inUse {
+				_ = s.deleteIndexInternal(own, true)
+			}
 		}
 	}
 
@@ -917,9 +1006,58 @@ func (s *PebbleStore) DeleteRollup(name string) error {
 		return err
 	}
 	prevRollups := s.rollups
+	prevIndexes := s.indexes
 	s.rollups = nextRollups
+
+	// Drop unreferenced auto-created support indexes atomically inside the SAME TrackedBatch
+	// under LockAllStripes + metaMu.Lock() so zero crash/race orphans remain.
+	var droppedIdxIDs []uint32
+	if len(removed.OwnedSupportIndexes) > 0 {
+		ownedSet := make(map[string]struct{}, len(removed.OwnedSupportIndexes))
+		for _, own := range removed.OwnedSupportIndexes {
+			ownedSet[own] = struct{}{}
+		}
+		keptIndexes := make([]IndexSpec, 0, len(s.indexes))
+		for _, idx := range s.indexes {
+			if _, isOwned := ownedSet[idx.Name]; isOwned {
+				if _, stillReferenced := s.hasSupportIndexRefLocked(idx.ID); !stillReferenced {
+					iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, idx.ID)
+					if err := tb.DeleteRange(iStart, iEnd); err != nil {
+						s.rollups = prevRollups
+						_ = tb.Close()
+						s.metaMu.Unlock()
+						unlockStripes()
+						return err
+					}
+					if idx.HasCI {
+						ciStart, ciEnd := storage.IndexRange(storage.NSIndexCI, s.colID, idx.ID)
+						if err := tb.DeleteRange(ciStart, ciEnd); err != nil {
+							s.rollups = prevRollups
+							_ = tb.Close()
+							s.metaMu.Unlock()
+							unlockStripes()
+							return err
+						}
+					}
+					if err := tb.Delete(storage.EncodeStatsKey(s.colID, idx.ID)); err != nil {
+						s.rollups = prevRollups
+						_ = tb.Close()
+						s.metaMu.Unlock()
+						unlockStripes()
+						return err
+					}
+					droppedIdxIDs = append(droppedIdxIDs, idx.ID)
+					continue
+				}
+			}
+			keptIndexes = append(keptIndexes, idx)
+		}
+		s.indexes = keptIndexes
+	}
+
 	if err := s.persistCatalogLocked(ctx, tb); err != nil {
 		s.rollups = prevRollups
+		s.indexes = prevIndexes
 		_ = tb.Close()
 		s.metaMu.Unlock()
 		unlockStripes()
@@ -927,19 +1065,19 @@ func (s *PebbleStore) DeleteRollup(name string) error {
 	}
 	if err := tb.Commit(ctx); err != nil {
 		s.rollups = prevRollups
+		s.indexes = prevIndexes
 		_ = tb.Close()
 		s.metaMu.Unlock()
 		unlockStripes()
 		return err
 	}
+	for _, id := range droppedIdxIDs {
+		delete(s.statsByIdx, id)
+	}
 	_ = tb.Close()
 	s.metaMu.Unlock()
 	unlockStripes()
 
-	// Drop auto-created support indexes outside locks.
-	for _, own := range removed.OwnedSupportIndexes {
-		_ = s.deleteIndexInternal(own, true)
-	}
 	s.engine.RefreshDiskBytes()
 	return nil
 }
@@ -984,19 +1122,32 @@ func (s *PebbleStore) QueryRollup(ctx context.Context, name string) ([]bson.M, R
 		} else {
 			valid = supIt.First()
 		}
-		if !valid || !supIt.Valid() {
-			return nil
+		for ; valid && supIt.Valid(); {
+			k := supIt.Key()
+			if len(k) > 9+len(rawGroupTuple) {
+				tail := k[9+len(rawGroupTuple):]
+				if len(tail) > 0 && tail[0] != storage.IdxTypeBool {
+					if val, _, okDec := storage.DecodeScalar(tail); okDec {
+						switch v := val.(type) {
+						case bool:
+							// Never let booleans pollute MIN/MAX numeric/string/date aggregates.
+						case float64:
+							if !math.IsNaN(v) && !math.IsInf(v, 0) {
+								return v
+							}
+						default:
+							return v
+						}
+					}
+				}
+			}
+			if wantMax {
+				valid = supIt.Prev()
+			} else {
+				valid = supIt.Next()
+			}
 		}
-		k := supIt.Key()
-		if len(k) <= 9 {
-			return nil
-		}
-		tail := k[9+len(rawGroupTuple):]
-		val, _, okDec := storage.DecodeScalar(tail)
-		if !okDec {
-			return nil
-		}
-		return val
+		return nil
 	}
 
 	var rows []bson.M

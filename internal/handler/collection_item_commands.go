@@ -344,8 +344,20 @@ func (h *ConnectionHandler) handleCollectionItemGet(r io.Reader, conn net.Conn) 
 		return
 	}
 
+	var (
+		bufferedEncoded bool
+		payloadCopy     []byte
+		encodeErr       error
+	)
 	found, vErr := colStore.GetView(context.Background(), nil, key, func(payload []byte) error {
-		h.writeResponse(conn, protocol.StatusOk, "OK", payload)
+		// Never flush/write to net.Conn while holding Pebble's engine RLock & closer.
+		if uint32(len(payload)) <= protocol.MaxBytesLen && h.bw != nil && 11+len(payload) <= h.bw.Available() {
+			encodeErr = protocol.WriteResponse(h.bw, protocol.StatusOk, "OK", payload)
+			bufferedEncoded = encodeErr == nil
+			return encodeErr
+		}
+		payloadCopy = make([]byte, len(payload))
+		copy(payloadCopy, payload)
 		return nil
 	})
 	if vErr != nil {
@@ -354,7 +366,13 @@ func (h *ConnectionHandler) handleCollectionItemGet(r io.Reader, conn net.Conn) 
 	}
 	if !found {
 		h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
+		return
 	}
+	if bufferedEncoded {
+		h.flushBufferedResponse(conn)
+		return
+	}
+	h.writeResponse(conn, protocol.StatusOk, "OK", payloadCopy)
 }
 
 // handleCollectionItemGetMany procesa CmdCollectionItemGetMany (40) en un único snapshot ordenado sin bson.Unmarshal.
@@ -375,6 +393,17 @@ func (h *ConnectionHandler) handleCollectionItemGetMany(r io.Reader, conn net.Co
 		return
 	}
 
+	for _, k := range keys {
+		if k == "" {
+			h.writeResponse(conn, protocol.StatusBadRequest, "Key cannot be empty", nil)
+			return
+		}
+		if len(k) > store.MaxKeySize {
+			h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Key exceeds maximum size of %d bytes", store.MaxKeySize), nil)
+			return
+		}
+	}
+
 	// Deduplicate preserving caller's original request order.
 	uniqueKeys := make([]string, 0, len(keys))
 	keyToIdx := make(map[string]int, len(keys))
@@ -385,6 +414,12 @@ func (h *ConnectionHandler) handleCollectionItemGetMany(r io.Reader, conn net.Co
 		keyToIdx[k] = len(uniqueKeys)
 		uniqueKeys = append(uniqueKeys, k)
 	}
+
+	maxRespBytes := int64(protocol.MaxBytesLen) - 4096
+	if maxQueryMem, _, _ := GetQueryRuntimeConfig(); maxQueryMem > 0 && maxQueryMem < maxRespBytes {
+		maxRespBytes = maxQueryMem
+	}
+	var estRespBytes int64
 
 	type rawSpan struct {
 		off   int
@@ -397,18 +432,22 @@ func (h *ConnectionHandler) handleCollectionItemGetMany(r io.Reader, conn net.Co
 
 	if h.CurrentTransactionID != "" {
 		for i, k := range uniqueKeys {
-			if k == "" || len(k) > store.MaxKeySize {
-				continue
-			}
 			val, found, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, k)
 			if effErr != nil {
 				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: "+effErr.Error(), effErr)
 				return
 			}
 			if found {
+				estRespBytes += int64(len(k) + len(val) + 32)
+				if estRespBytes > maxRespBytes {
+					h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: MGET response exceeded memory/frame limit", store.ErrResourceExhausted)
+					return
+				}
 				off := len(arena)
 				arena = append(arena, val...)
 				spans[i] = rawSpan{off: off, ln: len(val), found: true}
+			} else {
+				estRespBytes += int64(len(k) + 8)
 			}
 		}
 	} else {
@@ -418,6 +457,10 @@ func (h *ConnectionHandler) handleCollectionItemGetMany(r io.Reader, conn net.Co
 				idx, ok := keyToIdx[k]
 				if !ok {
 					return nil
+				}
+				estRespBytes += int64(len(k) + len(payloadView) + 32)
+				if estRespBytes > maxRespBytes {
+					return fmt.Errorf("%w: MGET response exceeded memory/frame limit", store.ErrResourceExhausted)
 				}
 				off := len(arena)
 				arena = append(arena, payloadView...)

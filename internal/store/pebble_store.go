@@ -554,7 +554,7 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 	if snap == nil {
 		dc = s.engine.docCache
 	}
-	if dc != nil {
+	if dc != nil && dc.InFlightWrites() == 0 {
 		globalGen := dc.GlobalWriteGen()
 		cachedPayloads := make([][]byte, len(uniq))
 		allHit := true
@@ -578,7 +578,7 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 			}
 			cachedPayloads[i] = cached
 		}
-		if allHit && dc.GlobalWriteGen() == globalGen {
+		if allHit && dc.GlobalWriteGen() == globalGen && dc.InFlightWrites() == 0 {
 			var readCount uint64
 			for i, k := range uniq {
 				if i&255 == 0 {
@@ -636,7 +636,7 @@ func (s *PebbleStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot,
 			payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(raw)
 			if decErr != nil {
 				slog.Error("Corrupted record detected on GetManyOrdered", "collection", s.colName, "key", k, "error", decErr)
-				return nil
+				return decErr
 			}
 			if rules != nil && isPayloadExpiredTTL(payloadView, *rules, now) {
 				return nil
@@ -2445,6 +2445,12 @@ func equalIndexShape(a, b IndexSpec) bool {
 		if a.Fields[i] != b.Fields[i] {
 			return false
 		}
+	}
+	if !equalStringSlices(a.Include, b.Include) {
+		return false
+	}
+	if !equalCanonicalFilterMaps(a.PartialFilter, b.PartialFilter) {
+		return false
 	}
 	if a.EffectiveType() == IndexTypeVector {
 		if (a.Vector == nil) != (b.Vector == nil) {

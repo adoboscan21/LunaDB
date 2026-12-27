@@ -166,6 +166,12 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 	expectedRollups := make(map[colIdxPair]*expectedRollupState)
 	for colID, rSpecs := range readyRollupsByCol {
 		for _, rs := range rSpecs {
+			for field, supID := range rs.SupportIndexIDs {
+				supPair := colIdxPair{colID: colID, idxID: supID}
+				if activeIdxStates[supPair] != IndexStateReady {
+					rep.addViolation("rollup %q (colID=%d rollupID=%d) references missing/non-READY support index id=%d for field %q", rs.Name, colID, rs.ID, supID, field)
+				}
+			}
 			expectedRollups[colIdxPair{colID: colID, idxID: rs.ID}] = &expectedRollupState{
 				spec: rs,
 				rows: make(map[string]*expectedRollupRow),

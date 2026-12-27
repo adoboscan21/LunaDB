@@ -834,8 +834,25 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		hasMore := false
 		var memErr error
 
-		scanErr := colStore.StreamByIndexEx(
+		var snap storage.Snapshot
+		if eng := store.GetEngine(); eng != nil {
+			engStorage, sErr := eng.Storage()
+			if sErr != nil {
+				return nil, "", true, sErr
+			}
+			s, nErr := engStorage.NewSnapshot(budget.ctx)
+			if nErr != nil {
+				if errors.Is(nErr, context.DeadlineExceeded) || errors.Is(nErr, context.Canceled) {
+					return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, nErr)
+				}
+				return nil, "", true, nErr
+			}
+			snap = s
+			defer snap.Close()
+		}
+		scanErr := colStore.StreamByIndexExWithSnapshot(
 			budget.ctx,
+			snap,
 			plan.Spec,
 			plan.EqPrefix,
 			plan.Low,
@@ -883,8 +900,20 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		}
 
 		var paginatedRaw []bson.Raw
-			if len(targetKeys) > 0 {
-			fetchedDocs := colStore.GetMany(targetKeys)
+		if len(targetKeys) > 0 {
+			fetchedDocs := make(map[string][]byte, len(targetKeys))
+			gErr := colStore.GetManyOrdered(budget.ctx, snap, targetKeys, func(k string, payloadView []byte) error {
+				cp := make([]byte, len(payloadView))
+				copy(cp, payloadView)
+				fetchedDocs[k] = cp
+				return nil
+			})
+			if gErr != nil {
+				if errors.Is(gErr, context.DeadlineExceeded) || errors.Is(gErr, context.Canceled) {
+					return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, gErr)
+				}
+				return nil, "", true, gErr
+			}
 			paginatedRaw = make([]bson.Raw, 0, len(targetKeys))
 			for _, k := range targetKeys {
 				if vBytes, found := fetchedDocs[k]; found {
@@ -922,6 +951,20 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 	done := false
 	var memErr error
 
+	var resSnap storage.Snapshot
+	if eng := store.GetEngine(); eng != nil {
+		engStorage, sErr := eng.Storage()
+		if sErr != nil {
+			return nil, "", true, sErr
+		}
+		s, nErr := engStorage.NewSnapshot(budget.ctx)
+		if nErr != nil {
+			return nil, "", true, nErr
+		}
+		resSnap = s
+		defer resSnap.Close()
+	}
+
 	flushPending := func() bool {
 		if len(pending) == 0 {
 			return true
@@ -930,7 +973,18 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		for i, p := range pending {
 			ids[i] = p.docID
 		}
-		fetched := colStore.GetMany(ids)
+		fetched := make(map[string][]byte, len(ids))
+		if gErr := colStore.GetManyOrdered(budget.ctx, resSnap, ids, func(k string, payloadView []byte) error {
+			cp := make([]byte, len(payloadView))
+			copy(cp, payloadView)
+			fetched[k] = cp
+			return nil
+		}); gErr != nil {
+			memErr = gErr
+			done = true
+			pending = pending[:0]
+			return false
+		}
 		for _, p := range pending {
 			vBytes, found := fetched[p.docID]
 			if !found {
@@ -963,8 +1017,9 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		return true
 	}
 
-	scanErr := colStore.StreamByIndexEx(
+	scanErr := colStore.StreamByIndexExWithSnapshot(
 		budget.ctx,
+		resSnap,
 		plan.Spec,
 		plan.EqPrefix,
 		plan.Low,

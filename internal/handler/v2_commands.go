@@ -942,6 +942,9 @@ func (h *ConnectionHandler) handleReplStream(r io.Reader, conn net.Conn) bool {
 	}
 
 	h.writeResponse(conn, protocol.StatusOk, "OK: Replication stream started.", nil)
+	if h.writeErr != nil {
+		return true
+	}
 	streamConn := h.detachBufferedConn(conn)
 	if sErr := h.ReplStreamer(streamConn, fromLSN, replicaID); sErr != nil {
 		slog.Warn("Replication stream ended with error", "replica_id", replicaID, "error", sErr)

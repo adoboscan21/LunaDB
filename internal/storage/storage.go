@@ -89,6 +89,11 @@ type WriteBatch interface {
 	Count() int
 	EstimatedBytes() int
 	Commit(ctx context.Context, sync SyncMode) error
+	// CommitNoSyncWait publishes a durable WAL write to the memtable without waiting for fsync;
+	// callers MUST invoke SyncWait (or Close) before exposing durability or reusing buffers.
+	CommitNoSyncWait(ctx context.Context) error
+	// SyncWait blocks until the WAL fsync queued by CommitNoSyncWait completes durably.
+	SyncWait() error
 	Close() error
 }
 

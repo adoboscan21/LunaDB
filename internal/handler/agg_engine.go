@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -577,6 +578,19 @@ func planCompositeAggIndexScan(
 			if len(residual) > 0 || len(ttlFields) > 0 {
 				continue
 			}
+			// Key-only index scans decode scalar numbers via float64 (lossy above 2^53 and
+			// alters int32/int64 output types). Restrict key-only Covering Group By strictly
+			// to COUNT(*)/COUNT(field); SUM/AVG/MIN/MAX require a covering doc (Include).
+			allCountOnly := true
+			for _, op := range ops {
+				if op.Func != globalconst.AggCount {
+					allCountOnly = false
+					break
+				}
+			}
+			if !allCountOnly {
+				continue
+			}
 			covered := true
 			groupColMap = make([]int, len(query.GroupBy))
 			for i, gf := range query.GroupBy {
@@ -658,8 +672,16 @@ func planCompositeAggIndexScan(
 
 		orderSatisfied := false
 		if isStreaming {
+			aggAliasSet := make(map[string]struct{}, len(ops))
+			for _, op := range ops {
+				aggAliasSet[op.Alias] = struct{}{}
+			}
 			var activeOrder []OrderByClause
 			for _, ob := range query.OrderBy {
+				if _, shadowed := aggAliasSet[ob.Field]; shadowed {
+					activeOrder = append(activeOrder, ob)
+					continue
+				}
 				if _, fixed := eqFields[ob.Field]; !fixed {
 					activeOrder = append(activeOrder, ob)
 				}
@@ -669,6 +691,10 @@ func planCompositeAggIndexScan(
 			} else if len(eqPrefix)+len(activeOrder) <= len(spec.Fields) {
 				allInGroup := true
 				for _, ob := range activeOrder {
+					if _, shadowed := aggAliasSet[ob.Field]; shadowed {
+						allInGroup = false
+						break
+					}
 					if _, inGrp := activeGroupSet[ob.Field]; !inGrp {
 						allInGroup = false
 						break
@@ -1011,6 +1037,7 @@ func (h *ConnectionHandler) executeCompositeAggIndexPlan(
 						if query.GroupBy[i] == globalconst.ID {
 							keyBuf = append(keyBuf, byte(catString))
 							var lb [4]byte
+							binary.BigEndian.PutUint32(lb[:], uint32(len(row.DocID)))
 							keyBuf = append(keyBuf, lb[:]...)
 							keyBuf = append(keyBuf, row.DocID...)
 						} else {
@@ -1024,8 +1051,10 @@ func (h *ConnectionHandler) executeCompositeAggIndexPlan(
 				for _, colIdx := range plan.GroupColMap {
 					if colIdx == -2 {
 						keyBuf = append(keyBuf, byte(catString))
+						var lb [4]byte
+						binary.BigEndian.PutUint32(lb[:], uint32(len(row.DocID)))
+						keyBuf = append(keyBuf, lb[:]...)
 						keyBuf = append(keyBuf, row.DocID...)
-						keyBuf = append(keyBuf, 0x00)
 					} else if seg, ok := keyColumnSlice(keyTail, colIdx); ok {
 						keyBuf = append(keyBuf, seg...)
 					} else {
@@ -1267,12 +1296,19 @@ func (h *ConnectionHandler) streamAggregationsIndexed(
 
 	var snap storage.Snapshot
 	if eng := store.GetEngine(); eng != nil {
-		if engStorage, sErr := eng.Storage(); sErr == nil {
-			if s, nErr := engStorage.NewSnapshot(budget.ctx); nErr == nil {
-				snap = s
-				defer snap.Close()
-			}
+		engStorage, sErr := eng.Storage()
+		if sErr != nil {
+			return nil, sErr
 		}
+		s, nErr := engStorage.NewSnapshot(budget.ctx)
+		if nErr != nil {
+			if errors.Is(nErr, context.DeadlineExceeded) || errors.Is(nErr, context.Canceled) {
+				return nil, fmt.Errorf("%w: %v", store.ErrTimeout, nErr)
+			}
+			return nil, nErr
+		}
+		snap = s
+		defer snap.Close()
 	}
 
 	groups := make(map[string]*aggAccumulator, 64)

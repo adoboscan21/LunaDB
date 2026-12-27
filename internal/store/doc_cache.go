@@ -14,6 +14,8 @@ const (
 	maxDocCacheEntryBytes = 64 << 10 // 64 KiB; larger documents go straight to Pebble
 	docCacheEntryOvh      = 96       // approximate node + map slot overhead in bytes
 	docCacheMaxFreq       = 3
+	docCacheGhostMaxKey   = 256
+	docCacheGhostEntryOvh = 48
 )
 
 type docCacheNode struct {
@@ -77,10 +79,10 @@ func (q *docCacheQueue) remove(n *docCacheNode) {
 }
 
 type ghostNode struct {
-	key   string
-	colID uint32
-	prev  *ghostNode
-	next  *ghostNode
+	keyHash uint64
+	colID   uint32
+	prev    *ghostNode
+	next    *ghostNode
 }
 
 type ghostQueue struct {
@@ -132,7 +134,7 @@ type docCacheShard struct {
 	items           map[string]*docCacheNode
 	small           docCacheQueue
 	main            docCacheQueue
-	ghostMap        map[string]*ghostNode
+	ghostMap        map[uint64]*ghostNode
 	ghost           ghostQueue
 	usedBytes       int64
 	maxBytes        int64
@@ -147,6 +149,8 @@ type docCacheShard struct {
 type docHotCache struct {
 	shards          [numDocCacheShards]docCacheShard
 	globalWriteGen  atomic.Uint64
+	inFlightWrites  atomic.Int64
+	closed          atomic.Bool
 	totalUsedBytes  atomic.Int64
 	allocatedShards atomic.Int32
 	maxBytes        int64
@@ -181,7 +185,7 @@ func newDocHotCache(totalBytes int64) *docHotCache {
 		}
 	}
 	mainMax := perShard - smallMax
-	ghostMax := int(smallMax / 128)
+	ghostMax := int((smallMax / 2) / docCacheGhostEntryOvh)
 	if ghostMax < 32 {
 		ghostMax = 32
 	} else if ghostMax > 4096 {
@@ -216,8 +220,46 @@ func docCacheShardIndexStr(key string) uint32 {
 	return h & (numDocCacheShards - 1)
 }
 
+func docCacheHash64(key string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func (c *docHotCache) BeginWrite() {
+	if c == nil {
+		return
+	}
+	c.inFlightWrites.Add(1)
+}
+
+func (c *docHotCache) EndWrite() {
+	if c == nil {
+		return
+	}
+	c.inFlightWrites.Add(-1)
+}
+
+func (c *docHotCache) InFlightWrites() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.inFlightWrites.Load()
+}
+
+func (c *docHotCache) Close() {
+	if c == nil {
+		return
+	}
+	c.closed.Store(true)
+	c.Clear()
+}
+
 func (c *docHotCache) Enabled() bool {
-	return c != nil && c.maxBytes > 0
+	return c != nil && c.maxBytes > 0 && !c.closed.Load()
 }
 
 func (c *docHotCache) MaxBytes() int64 {
@@ -311,10 +353,11 @@ func (c *docHotCache) removeNodeLocked(sh *docCacheShard, n *docCacheNode, evict
 }
 
 func (c *docHotCache) pushGhostLocked(sh *docCacheShard, key string, colID uint32) {
-	if sh.ghostMaxEntries <= 0 {
+	if sh.ghostMaxEntries <= 0 || len(key) > docCacheGhostMaxKey {
 		return
 	}
-	if prev, exists := sh.ghostMap[key]; exists {
+	kh := docCacheHash64(key)
+	if prev, exists := sh.ghostMap[kh]; exists {
 		sh.ghost.remove(prev)
 		sh.ghost.pushHead(prev)
 		return
@@ -324,10 +367,10 @@ func (c *docHotCache) pushGhostLocked(sh *docCacheShard, key string, colID uint3
 		if old == nil {
 			break
 		}
-		delete(sh.ghostMap, old.key)
+		delete(sh.ghostMap, old.keyHash)
 	}
-	gn := &ghostNode{key: key, colID: colID}
-	sh.ghostMap[key] = gn
+	gn := &ghostNode{keyHash: kh, colID: colID}
+	sh.ghostMap[kh] = gn
 	sh.ghost.pushHead(gn)
 }
 
@@ -433,7 +476,7 @@ func (c *docHotCache) enforceHardCapLocked(sh *docCacheShard) {
 // PutIfGen inserts an immutable copy of payload into docHotCache iff the shard's invalidation generation
 // still equals expectedGen (blocking concurrent stale read-miss fills).
 func (c *docHotCache) PutIfGen(docKey []byte, colID uint32, payload []byte, expectedGen uint64) {
-	if c == nil || len(docKey) < 6 || docKey[0] != storage.NSData || len(payload) > maxDocCacheEntryBytes {
+	if c == nil || c.closed.Load() || len(docKey) < 6 || docKey[0] != storage.NSData || len(payload) > maxDocCacheEntryBytes {
 		return
 	}
 	cost := int64(len(docKey) + len(payload) + docCacheEntryOvh)
@@ -443,19 +486,37 @@ func (c *docHotCache) PutIfGen(docKey []byte, colID uint32, payload []byte, expe
 	}
 
 	sh.mu.Lock()
-	if sh.gen.Load() != expectedGen {
+	if c.closed.Load() || sh.gen.Load() != expectedGen {
 		sh.mu.Unlock()
 		return
 	}
 	if sh.items == nil {
 		sh.items = make(map[string]*docCacheNode, 64)
-		sh.ghostMap = make(map[string]*ghostNode, 32)
+		sh.ghostMap = make(map[uint64]*ghostNode, 32)
 		c.allocatedShards.Add(1)
 	}
 
 	keyStr := string(docKey)
-	if existing, ok := sh.items[keyStr]; ok {
-		c.removeNodeLocked(sh, existing, false)
+	if _, ok := sh.items[keyStr]; ok {
+		// Same shard generation means the existing cached entry is already current;
+		// avoid churning/demoting a concurrent read-miss fill or promoted main entry.
+		sh.mu.Unlock()
+		return
+	}
+
+	var gn *ghostNode
+	var inGhost bool
+	if len(keyStr) <= docCacheGhostMaxKey {
+		gn, inGhost = sh.ghostMap[docCacheHash64(keyStr)]
+	}
+	if inGhost {
+		if cost > sh.mainMaxBytes {
+			sh.mu.Unlock()
+			return
+		}
+	} else if cost > sh.smallMaxBytes {
+		sh.mu.Unlock()
+		return
 	}
 
 	cp := make([]byte, len(payload))
@@ -467,9 +528,9 @@ func (c *docHotCache) PutIfGen(docKey []byte, colID uint32, payload []byte, expe
 		cost:    cost,
 	}
 
-	if gn, inGhost := sh.ghostMap[keyStr]; inGhost {
+	if inGhost {
 		sh.ghost.remove(gn)
-		delete(sh.ghostMap, keyStr)
+		delete(sh.ghostMap, gn.keyHash)
 		node.inMain = true
 		sh.main.pushHead(node)
 		sh.items[keyStr] = node
@@ -576,10 +637,10 @@ func (c *docHotCache) Clear() {
 			sh.main = docCacheQueue{}
 			sh.ghost = ghostQueue{}
 			sh.usedBytes = 0
+			c.allocatedShards.Add(-1)
 		}
 		sh.mu.Unlock()
 	}
-	c.allocatedShards.Store(0)
 }
 
 func parseExactCollectionDataRange(start, end []byte) (uint32, bool) {

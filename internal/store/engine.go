@@ -267,6 +267,7 @@ type Engine struct {
 	replEnabled        atomic.Bool
 	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed)
 	replMu             sync.Mutex
+	assignedLSN        uint64 // highest LSN published to Pebble memtable (protected by replMu)
 	lastEncodedReplCRC uint32
 	lastAppliedReplCRC uint32
 	onReplHook         func(lsn uint64, recBytes []byte) error
@@ -381,7 +382,6 @@ func InitEngine(opts EngineOptions) error {
 		onReplHook:    opts.OnReplCommit,
 		objStore:      opts.ObjectStore,
 		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
-		watchNotifyCh: make(chan struct{}),
 		vecCache:      newVecPageCache(opts.CacheSizeBytes),
 		docCache:      newDocHotCache(docCacheBytes),
 	}
@@ -423,6 +423,7 @@ func InitEngine(opts EngineOptions) error {
 		_ = it.Close()
 	}
 	e.lastLSN.Store(persistedLSN)
+	e.assignedLSN = persistedLSN
 	e.nextSeq.Store(persistedLSN + 1)
 
 	e.open.Store(true)
@@ -457,14 +458,15 @@ func closeEngineLocked() error {
 
 	e := globalEngine
 	globalEngine = nil
+	e.ckptMu.Lock()
+	defer e.ckptMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.open.Swap(false) {
 		return nil
 	}
-	e.vecCache.Clear()
-	e.docCache.Clear()
 	e.BroadcastWatchers()
+	var err error
 	if e.storage != nil {
 		// Persist monotonic last_lsn checkpoint cleanly on shutdown (if writable).
 		if lsn := e.lastLSN.Load(); lsn > 0 && !e.IsReplica() {
@@ -475,11 +477,14 @@ func closeEngineLocked() error {
 			_ = b.Commit(context.Background(), storage.SyncDurable)
 			_ = b.Close()
 		}
-		err := e.storage.Close()
+		err = e.storage.Close()
 		e.storage = nil
-		return err
 	}
-	return nil
+	// Close and clear caches strictly AFTER closing Pebble storage so concurrent GetMany readers
+	// cannot re-insert stale entries into an orphaned docHotCache during shutdown fsync.
+	e.vecCache.Clear()
+	e.docCache.Close()
+	return err
 }
 
 // Storage returns the underlying StorageEngine safely.
@@ -561,6 +566,7 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	}
 	e.replMu.Lock()
 	e.lastLSN.Store(baseLSN)
+	e.assignedLSN = baseLSN
 	e.lastEncodedReplCRC = baseCRC
 	e.lastAppliedReplCRC = baseCRC
 	e.replMu.Unlock()
@@ -622,13 +628,13 @@ func (e *Engine) WatchNotifyChan() <-chan struct{} {
 	return ch
 }
 
-// BroadcastWatchers wakes all waiting Change Stream cursors in O(1) without blocking commits.
+// BroadcastWatchers wakes all waiting Change Stream cursors in O(1) without allocating when idle.
 func (e *Engine) BroadcastWatchers() {
 	e.watchNotifyMu.Lock()
 	if e.watchNotifyCh != nil {
 		close(e.watchNotifyCh)
+		e.watchNotifyCh = nil
 	}
-	e.watchNotifyCh = make(chan struct{})
 	e.watchNotifyMu.Unlock()
 }
 
@@ -1652,10 +1658,10 @@ func (tb *TrackedBatch) DeleteRange(start, end []byte) error {
 			}
 		}
 	}
-	if len(start) > 0 && start[0] <= storage.NSVector && (len(end) == 0 || end[0] >= storage.NSVector) {
+	if (len(start) == 0 || start[0] <= storage.NSVector) && (len(end) == 0 || end[0] >= storage.NSVector) {
 		tb.vecClearAll = true
 	}
-	if tb.engine != nil && tb.engine.docCache != nil && !tb.docClearAll && len(start) > 0 && start[0] <= storage.NSData && (len(end) == 0 || end[0] >= storage.NSData) {
+	if tb.engine != nil && tb.engine.docCache != nil && !tb.docClearAll && (len(start) == 0 || start[0] <= storage.NSData) && (len(end) == 0 || end[0] >= storage.NSData) {
 		if colID, ok := parseExactCollectionDataRange(start, end); ok {
 			tb.docClearCols = append(tb.docClearCols, colID)
 		} else {
@@ -1729,15 +1735,17 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 			return ErrFencedPrimary
 		}
 		tb.invalidatePreCommitVecCache()
+		tb.engine.docCache.BeginWrite()
 		tb.invalidateDocCache()
 		err := tb.batch.Commit(ctx, storage.SyncDurable)
+		tb.invalidateDocCache()
+		tb.engine.docCache.EndWrite()
 		curLSN := tb.engine.lastLSN.Load()
 		tb.engine.ckptMu.RUnlock()
 		if err != nil {
 			return err
 		}
 		tb.applyPostCommitVecCache()
-		tb.invalidateDocCache()
 		tb.assignedLSN = curLSN
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
@@ -1753,7 +1761,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	term := tb.engine.Term()
 	nowNano := time.Now().UTC().UnixNano()
 	tb.engine.replMu.Lock()
-	lsn := tb.engine.lastLSN.Load() + 1
+	lsn := tb.engine.assignedLSN + 1
 	prevCRC := tb.engine.lastEncodedReplCRC
 	tb.engine.replMu.Unlock()
 
@@ -1778,25 +1786,42 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	}
 
 	tb.invalidatePreCommitVecCache()
+	tb.engine.docCache.BeginWrite()
 	tb.invalidateDocCache()
-	if err := tb.batch.Commit(ctx, storage.SyncDurable); err != nil {
+	if err := tb.batch.CommitNoSyncWait(ctx); err != nil {
+		tb.invalidateDocCache()
+		tb.engine.docCache.EndWrite()
 		tb.engine.replCommitMu.Unlock()
 		tb.engine.ckptMu.RUnlock()
 		return err
 	}
 	tb.applyPostCommitVecCache()
 	tb.invalidateDocCache()
-	tb.assignedLSN = lsn
-	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)) + 24)
+	tb.engine.docCache.EndWrite()
 
 	tb.engine.replMu.Lock()
-	tb.engine.lastLSN.Store(lsn)
+	tb.engine.assignedLSN = lsn
 	tb.engine.lastEncodedReplCRC = crc
 	tb.engine.lastAppliedReplCRC = crc
 	hook := tb.engine.onReplHook
 	tb.engine.replMu.Unlock()
 
+	// Release replCommitMu BEFORE waiting on WAL fdatasync so concurrent writes coalesce
+	// inside Pebble's native WAL group-commit pipeline while holding ckptMu.RLock().
 	tb.engine.replCommitMu.Unlock()
+
+	if err := tb.batch.SyncWait(); err != nil {
+		tb.engine.ckptMu.RUnlock()
+		return err
+	}
+	for {
+		cur := tb.engine.lastLSN.Load()
+		if lsn <= cur || tb.engine.lastLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	tb.assignedLSN = lsn
+	tb.engine.addLiveWriteDelta(estBytes + int64(len(recBytes)) + 24)
 	tb.engine.ckptMu.RUnlock()
 	tb.engine.BroadcastWatchers()
 
@@ -1904,10 +1929,10 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 				return ReplRecord{}, err
 			}
 		case ReplOpDeleteRange:
-			if len(op.Key) > 0 && op.Key[0] <= storage.NSVector && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
+			if (len(op.Key) == 0 || op.Key[0] <= storage.NSVector) && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
 				clearVecAll = true
 			}
-			if e.docCache != nil && !clearDocAll && len(op.Key) > 0 && op.Key[0] <= storage.NSData && (len(op.Value) == 0 || op.Value[0] >= storage.NSData) {
+			if e.docCache != nil && !clearDocAll && (len(op.Key) == 0 || op.Key[0] <= storage.NSData) && (len(op.Value) == 0 || op.Value[0] >= storage.NSData) {
 				if colID, ok := parseExactCollectionDataRange(op.Key, op.Value); ok {
 					clearDocCols = append(clearDocCols, colID)
 				} else {
@@ -1941,18 +1966,23 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 			e.vecCache.DeleteKey(vk)
 		}
 	}
+	e.docCache.BeginWrite()
 	invalidateReplDocCache()
 	// Persist a bounded hot window of ReplRecords in NSRepl (0x05) on live replicas so that if this replica is
 	// promoted to a new Term primary, Change Stream consumers resuming from pre-failover Term N-1 resume_tokens
 	// and sibling replicas catching up incrementally find contiguous WAL records without data loss or gaps.
 	if !allowTermAdvance && e.replEnabled.Load() {
 		if err := b.Set(storage.EncodeReplKey(rec.LSN), raw); err != nil {
+			invalidateReplDocCache()
+			e.docCache.EndWrite()
 			return ReplRecord{}, err
 		}
 		const replicaHotWindowRecords uint64 = 4096
 		if rec.LSN > replicaHotWindowRecords && rec.LSN%128 == 0 {
 			pruneEnd := rec.LSN - replicaHotWindowRecords
 			if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
+				invalidateReplDocCache()
+				e.docCache.EndWrite()
 				return ReplRecord{}, err
 			}
 		}
@@ -1960,14 +1990,20 @@ func (e *Engine) applyReplRecordInternal(ctx context.Context, raw []byte, allowT
 	var lsnBuf [8]byte
 	binary.BigEndian.PutUint64(lsnBuf[:], rec.LSN)
 	if err := b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:]); err != nil {
+		invalidateReplDocCache()
+		e.docCache.EndWrite()
 		return ReplRecord{}, err
 	}
 	if err := b.Commit(ctx, storage.SyncDurable); err != nil {
+		invalidateReplDocCache()
+		e.docCache.EndWrite()
 		return ReplRecord{}, err
 	}
 	invalidateReplDocCache()
+	e.docCache.EndWrite()
 	e.replMu.Lock()
 	e.lastLSN.Store(rec.LSN)
+	e.assignedLSN = rec.LSN
 	e.lastAppliedReplCRC = rec.CRC32C
 	e.lastEncodedReplCRC = rec.CRC32C
 	e.replMu.Unlock()

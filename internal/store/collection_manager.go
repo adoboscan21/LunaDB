@@ -199,6 +199,51 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 					_ = tbClean.Close()
 					return err
 				}
+				if len(orpR.OwnedSupportIndexes) > 0 {
+					ownedSet := make(map[string]struct{}, len(orpR.OwnedSupportIndexes))
+					for _, own := range orpR.OwnedSupportIndexes {
+						ownedSet[own] = struct{}{}
+					}
+					keptIdx := make([]IndexSpec, 0, len(cl.meta.Indexes))
+					for _, idx := range cl.meta.Indexes {
+						if _, isOwned := ownedSet[idx.Name]; isOwned {
+							stillRef := false
+							for _, activeR := range cl.meta.Rollups {
+								for _, supID := range activeR.SupportIndexIDs {
+									if supID == idx.ID {
+										stillRef = true
+										break
+									}
+								}
+								if stillRef {
+									break
+								}
+							}
+							if !stillRef {
+								iStart, iEnd := storage.IndexRange(storage.NSIndex, cl.meta.ID, idx.ID)
+								if err := tbClean.DeleteRange(iStart, iEnd); err != nil {
+									_ = tbClean.Close()
+									return err
+								}
+								if idx.HasCI {
+									ciStart, ciEnd := storage.IndexRange(storage.NSIndexCI, cl.meta.ID, idx.ID)
+									if err := tbClean.DeleteRange(ciStart, ciEnd); err != nil {
+										_ = tbClean.Close()
+										return err
+									}
+								}
+								if err := tbClean.Delete(storage.EncodeStatsKey(cl.meta.ID, idx.ID)); err != nil {
+									_ = tbClean.Close()
+									return err
+								}
+								slog.Warn("Purged orphaned rollup support index during catalog recovery", "collection", cl.meta.Name, "rollup", orpR.Name, "index", idx.Name, "idx_id", idx.ID)
+								continue
+							}
+						}
+						keptIdx = append(keptIdx, idx)
+					}
+					cl.meta.Indexes = keptIdx
+				}
 				slog.Warn("Purged orphaned BUILDING rollup during catalog recovery", "collection", cl.meta.Name, "rollup", orpR.Name, "rollup_id", orpR.ID)
 			}
 			rawMeta, mErr := bson.Marshal(cl.meta)

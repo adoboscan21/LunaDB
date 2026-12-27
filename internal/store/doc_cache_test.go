@@ -146,7 +146,7 @@ func TestDocHotCache_S3FIFO_ScanResistanceAndGhostPromotion(t *testing.T) {
 	for i := 2; i < 42; i++ {
 		kStr := string(keysOnShard0[i])
 		if _, inItems := sh.items[kStr]; !inItems {
-			if _, inGhost := sh.ghostMap[kStr]; inGhost {
+			if _, inGhost := sh.ghostMap[docCacheHash64(kStr)]; inGhost {
 				ghostKey = keysOnShard0[i]
 				break
 			}

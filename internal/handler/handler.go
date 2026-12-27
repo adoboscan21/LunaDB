@@ -140,6 +140,7 @@ type ConnectionHandler struct {
 	ReplStreamer          func(conn net.Conn, fromLSN uint64, replicaID string) error
 	br                    *bufio.Reader
 	bw                    *bufio.Writer
+	writeErr              error
 	wr                    wireReader
 	sessionCheckedThisCmd bool
 }
@@ -184,6 +185,7 @@ func (h *ConnectionHandler) Reset() {
 	h.Timeouts = defaultConnectionTimeouts()
 	h.br = nil
 	h.bw = nil
+	h.writeErr = nil
 	h.wr = wireReader{}
 	h.sessionCheckedThisCmd = false
 }
@@ -230,24 +232,46 @@ func PutConnectionHandlerToPool(h *ConnectionHandler) {
 	connectionHandlerPool.Put(h)
 }
 
+func (h *ConnectionHandler) flushBufferedResponse(conn net.Conn) {
+	if conn == nil || h.bw == nil {
+		return
+	}
+	if h.Timeouts.WriteTimeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(h.Timeouts.WriteTimeout))
+	}
+	if err := h.bw.Flush(); err != nil {
+		h.writeErr = err
+		slog.Error("Failed to flush response to client", "remote_addr", remoteAddrString(conn), "error", err)
+	}
+}
+
 func (h *ConnectionHandler) writeResponse(conn net.Conn, status protocol.ResponseStatus, msg string, data []byte) {
 	if conn == nil {
 		return
+	}
+	if uint32(len(data)) > protocol.MaxBytesLen {
+		slog.Error("Refusing to write oversized wire frame", "remote_addr", remoteAddrString(conn), "bytes", len(data), "max", protocol.MaxBytesLen)
+		status = protocol.StatusError
+		msg = fmt.Sprintf("ERROR: response payload (%d bytes) exceeds maximum wire frame size (%d bytes)", len(data), protocol.MaxBytesLen)
+		data = nil
 	}
 	if h.Timeouts.WriteTimeout > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(h.Timeouts.WriteTimeout))
 	}
 	if h.bw != nil {
 		if err := protocol.WriteResponse(h.bw, status, msg, data); err != nil {
+			h.writeErr = err
 			slog.Error("Failed to write buffered response to client", "remote_addr", remoteAddrString(conn), "error", err)
 			return
 		}
 		if err := h.bw.Flush(); err != nil {
+			h.writeErr = err
 			slog.Error("Failed to flush response to client", "remote_addr", remoteAddrString(conn), "error", err)
 		}
 		return
 	}
 	if err := protocol.WriteResponse(conn, status, msg, data); err != nil {
+		h.writeErr = err
 		slog.Error("Failed to write response to client", "remote_addr", remoteAddrString(conn), "error", err)
 	}
 }
@@ -555,7 +579,11 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			return
 		}
 
-		// Si ocurrió cualquier error de lectura de payload / framing, cerramos la conexión para impedir desincronización TCP (P1-09).
+		// Si ocurrió cualquier error de lectura de payload / framing o escritura, cerramos la conexión para impedir desincronización TCP (P1-09).
+		if h.writeErr != nil {
+			slog.Warn("Closing connection due to wire write error", "remote_addr", remoteAddr, "command_type", cmdType, "error", h.writeErr)
+			return
+		}
 		if wr.err != nil {
 			slog.Warn("Closing connection due to wire framing error", "remote_addr", remoteAddr, "command_type", cmdType, "error", wr.err)
 			return

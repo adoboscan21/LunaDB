@@ -420,6 +420,9 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 			currentExists = false
 		}
 	}
+	if currentExists && ps != nil && ps.IsPayloadExpiredTTL(currentVal, now) {
+		return nil, false, nil
+	}
 	return currentVal, currentExists, nil
 }
 

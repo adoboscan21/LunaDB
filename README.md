@@ -1,13 +1,12 @@
-# LunaDB v3.0.0
+# LunaDB v3.2.0
 
 [![License: BSL 1.1](https://img.shields.io/badge/License-BSL%201.1-blue.svg)](LICENSE) [![CLI License: Apache 2.0](https://img.shields.io/badge/CLI-Apache%202.0-green.svg)](cmd/lunadb/LICENSE)
 
 LunaDB is a high-performance, crash-safe, **ACID-compliant Open Core document, full-text & vector database** written in pure Go (`CGO_ENABLED=0`) with native BSON storage, **MVCC Snapshot Isolation**, **atomic in-place document operators (`$inc`, `$set`, `$unset`, `$push`, `$pull`, `$addToSet`, `$min`, `$max`)**, **Change Streams CDC (`CmdWatch` & HTTP/2 SSE `/v1/watch`)**, **BM25 Full-Text Search + Pebble-paged HNSW Vector Search + Reciprocal Rank Fusion (RRF)**, industrial secondary indexing, **sub-10 ms Scale-to-Zero cold starts**, **Primary-Replica WAL streaming with monotonic HA timelines (`Term`) & causal read-after-write replica routing**, **zero-dependency AWS SigV4 S3/Cloudflare R2 streaming backups & Point-in-Time Recovery (PITR)**, mandatory **TLS 1.2+**, and a clean four-binary architecture:
 
-- **`lunadb-server`** (`.`): Core TCP/TLS 1.2+ binary protocol database server (Pebble v2 LSM + MVCC SI + Atomic Operators + CDC + BM25/HNSW + HA timelines/PITR + optional `0600` Unix Domain Socket `/admin/*` control plane + Prometheus `/metrics`).
-- **`lunadb`** (`./cmd/lunadb`, Apache-2.0): Official Cloud, CI/CD, schema migration, streaming NDJSON/Extended-JSON import/export, hybrid query, and Change Stream CLI.
-- **`lunadb-client`** (`./cmd/client`): Interactive TLS 1.2+ REPL client supporting `lunadb://` URIs and OS Root CAs ([docs/client.md](docs/client.md)).
-- **`lunadb-api`** (`./cmd/api`): Standalone, decoupled HTTP/2 + HTTP/1.1 Edge/Serverless gateway supporting static single-tenant and dynamic multi-tenant resolution with `singleflight` Scale-to-Zero wake-up coalescing, SSE `/v1/watch`, `/v1/mutate`, and causal `X-LunaDB-Read-Preference` replica routing ([docs/api.md](docs/api.md)).
+- **`lunadb-server`** (`.`): Core TCP/TLS 1.2+ binary protocol database server (Pebble v2 LSM + MVCC SI + Atomic Operators + CDC + BM25/HNSW + Native Rollups + HA timelines/PITR + optional `0600` Unix Domain Socket `/admin/*` control plane + Prometheus `/metrics`).
+- **`lunadb`** (`./cmd/lunadb`, Apache-2.0): Official Cloud, CI/CD, schema migration, streaming NDJSON/Extended-JSON import/export, hybrid query, interactive REPL, and Change Stream CLI.
+- **`lunadb-api`** (`./cmd/api`): Standalone, decoupled HTTP/2 + HTTP/1.1 Edge/Serverless gateway supporting static single-tenant and dynamic multi-tenant resolution with `singleflight` Scale-to-Zero wake-up coalescing, SSE `/v1/watch`, `/v1/mutate`, `/v1/collections/{col}/mget`, and causal `X-LunaDB-Read-Preference` replica routing ([docs/api.md](docs/api.md)).
 
 ---
 
@@ -35,7 +34,7 @@ LunaDB is a high-performance, crash-safe, **ACID-compliant Open Core document, f
 
 ## 1. Overview & Internal Architecture
 
-LunaDB v3.0.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
+LunaDB v3.2.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
 
 - **Unified Ordered Keyspace (`NewLunaDBComparer` / `"lunadb.v2"`):** Documents (`0x01`), ordered secondary/composite/unique/covering indexes (`0x02`), case-folded prefix indexes (`0x03`), catalog/schemas/statistics/auth metadata (`0x04`), monotonic LSN replication & CDC records (`0x05`), BM25 Full-Text postings/frequencies (`0x06`), and Pebble-paged HNSW vector graphs (`0x07`) share a single globally ordered LSM keyspace with custom prefix splitting (`Comparer.Split`) for 10-bit Prefix Bloom filters.
 - **100% Real Durability & Crash Safety:** Every durable commit executes `pebble.Sync` (`fsync`) with Pebble's native lock-free WAL Group Commit coalescing concurrent writers into sequential disk appends. Every document envelope carries a 22-byte header with a **CRC32C (`crc32.Castagnoli`)** checksum, metadata and backup renames call portable `SyncParentDir()` (`fsync` on parent directories), and an anti-`ENOSPC` safety watermark (`LUNADB_MIN_FREE_DISK_MB`) cleanly switches the node to read-only (`ERR_DISK_FULL`) before exhausting disk space.
@@ -43,7 +42,7 @@ LunaDB v3.0.0 is built on a single unified **LSM-Tree + WAL** storage engine pow
 - **MVCC Snapshot Isolation (SI):** Transactions read from a point-in-time `pebble.Snapshot` tracked by an in-flight commit watermark (`inFlight`), guaranteeing zero dirty reads, zero non-repeatable reads, and zero read tearing. Concurrent write-write conflicts are blocked atomically under ascending striped key locks (`4,096` stripes) using a bounded sharded `commitLog` + live `CommitSeq` check, returning `ERR_MVCC_CONFLICT` (First-Committer-Wins).
 - **Industrial Indexes v2 & Online DDL:** Supports `UNIQUE` (simple and composite, with configurable `unique_nulls_distinct`), composite multi-field indexes with mixed `ASC`/`DESC` bit-inverted ordering, **Covering Indexes (`include`)** that satisfy projections with zero document reads, **Multikey** (scalar array elements), **Partial** (`partial_filter`), **TTL** (`ttl_seconds` with incremental background expiry), and an automatic case-folded auxiliary index (`_idx_ci_`) for O(1) `LIKE 'prefix%'` range scans. Index creation runs online in 3 phases (`BUILDING` -> paginated `Snapshot` backfill -> `READY`) without Stop-The-World freezes.
 - **Scalable Query Execution & Adaptive LCP Parallel `GROUP BY`:** Cooperative `context.Context` cancellation and per-query memory budgets (`QueryBudget`, `LUNADB_MAX_QUERY_MEMORY_MB`, `LUNADB_MAX_QUERY_DURATION`), **External K-Way Merge Sort** spilling temporary `.run` files to `data/tmp/` when `allow_disk_use: true`, persistent optimizer statistics (`CmdAnalyze` -> `_stats`), **O(log N) Keyset Cursor Pagination** (`after_cursor` / `next_cursor`), O(1)-RAM streaming `COUNT(*)`, and zero-copy **Adaptive BFS LCP + `SeekGE`/`Prev` parallel `GROUP BY`** (`StreamAllValuesParallelContext` + `DecodeRecordEnvelopeView`) that evenly partitions arbitrary key prefixes across CPU cores without per-row heap allocations.
-- **Sub-10 ms Cold Starts & Serverless Profiles:** Static precomputed anti-timing `bcrypt` hash, single-iterator `_stats` loading, optional pre-hashed bootstrap credentials (`LUNADB_ROOT_PASSWORD_HASH` / `LUNADB_ADMIN_PASSWORD_HASH`), and `LUNADB_MEMORY_PROFILE=serverless` (`16 MiB` cache / `8 MiB` MemTable) enable populated Pebble databases to reach `/readyz` in **`~7.3 ms` p50**.
+- **Sub-10 ms Cold Starts & Memory Profiles:** Static precomputed anti-timing `bcrypt` hash, single-iterator `_stats` loading, optional pre-hashed bootstrap credentials (`LUNADB_ROOT_PASSWORD_HASH` / `LUNADB_ADMIN_PASSWORD_HASH`), and `LUNADB_MEMORY_PROFILE=low` (`16 MiB` cache / `8 MiB` MemTable) enable populated Pebble databases to reach `/readyz` in **`~7.3 ms` p50**.
 - **Zero-Downtime Hot Backups, HA Timelines (`Term`) & Pure-Go S3/R2 PITR:** `CmdBackup` creates an ephemeral Pebble `Checkpoint()` hardlink snapshot (sub-millisecond, non-blocking) and streams it either to a local `.tar.zst[.enc]` archive or **directly over `io.Pipe()` into S3 / Cloudflare R2 / MinIO** via a zero-dependency pure-Go SigV4 5 MiB multipart uploader (`internal/objstore`) with optional chunked 64 KiB **AES-256-GCM (`"LENC"`)** encryption and zero local temporary archive disk usage. Replication WAL records (`ReplRecord v0x02`) carry a monotonic **`Term`** and chained **`PrevCRC32C`** inside Castagnoli `CRC32C`, preventing split-brain after dynamic failover (`/admin/promote` + `/admin/lease`).
 - **Defense-in-Depth & Proxy-Aware Security:** Mandatory TLS 1.2+ with zero-downtime certificate hot-reload (`SIGHUP` + portable mtime watcher), binary **`PROXY protocol v2`** pre-TLS client IP decoding (`LUNADB_TRUSTED_PROXY_CIDRS`), optional remote `root` lockdown (`LUNADB_DISABLE_REMOTE_ROOT`), bounded `(realClientIP, username)` auth rate limiting (preventing single-user typos from locking out shared NAT gateways), Fast-Auth HMAC-SHA256 session tokens (`CmdAuthToken` / `CmdTokenIssue`) bound to `globalAuthGeneration`, and complete process isolation between `lunadb-server` and `lunadb-api`.
 
@@ -62,13 +61,11 @@ LunaDB v3.0.0 is built on a single unified **LSM-Tree + WAL** storage engine pow
 # Build all static binaries (zero CGO)
 CGO_ENABLED=0 go build -o lunadb-server .
 CGO_ENABLED=0 go build -o lunadb ./cmd/lunadb
-CGO_ENABLED=0 go build -o lunadb-client ./cmd/client
 CGO_ENABLED=0 go build -o lunadb-api ./cmd/api
 
 # Cross-compile for Windows (amd64)
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-server.exe .
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb.exe ./cmd/lunadb
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-client.exe ./cmd/client
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o lunadb-api.exe ./cmd/api
 ```
 
@@ -111,11 +108,11 @@ docker compose --profile s3 up -d
 docker compose --profile observability up -d
 
 # Build standalone non-root images manually (CGO_ENABLED=0)
-docker build --target server -t lunadb-server:v3.0.0 .
-docker build --target api -t lunadb-api:v3.0.0 .
+docker build --target server -t lunadb-server:v3.2.0 .
+docker build --target api -t lunadb-api:v3.2.0 .
 ```
 
-> **Storage format compatibility:** LunaDB v3.0.0 opens existing `v2.0` / `v2.1` Pebble directories and `.lwal.zst[.enc]` segments seamlessly. If pointed at an incompatible legacy v1 `bbolt` data directory (`format_version < 2`), the server refuses to start with `ErrIncompatibleFormat` without modifying existing files.
+> **Storage format:** LunaDB v3.2.0 runs strictly on Protocol v3 (`CmdHello` v3 required) and the unified Pebble v2 LSM keyspace (`0x01..0x08`).
 
 ---
 
@@ -135,7 +132,7 @@ LunaDB loads `.env` from the current working directory if present; already-expor
 | `LUNADB_ADMIN_PASSWORD` | `adminpass` | Initial password for `admin` on first primary bootstrap (`<= 72` UTF-8 bytes; **must be changed in production**). |
 | `LUNADB_ROOT_PASSWORD_HASH` | `""` | Optional precomputed `$2a$`/`$2b$` `bcrypt` hash for `root` (eliminates first-boot `bcrypt` CPU hashing when provisioning at scale). |
 | `LUNADB_ADMIN_PASSWORD_HASH` | `""` | Optional precomputed `$2a$`/`$2b$` `bcrypt` hash for `admin`. |
-| `LUNADB_MEMORY_PROFILE` | `default` | Memory preset applied before explicit MiB overrides: `default` (`256 MiB` cache / `64 MiB` MemTable) or `serverless` / `low` (`16 MiB` cache / `8 MiB` MemTable / `256` max open files). |
+| `LUNADB_MEMORY_PROFILE` | `balanced` | Memory preset applied before explicit MiB overrides: `low` (`16 MiB` cache / `8 MiB` MemTable / `docHotCache` off), `balanced` (`64 MiB` cache / `16 MiB` MemTable / `48 MiB` `docHotCache`), or `high` (`256 MiB` cache / `32 MiB` MemTable / `256 MiB` `docHotCache`). |
 | `LUNADB_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown draining deadline for in-flight requests and background workers. |
 | `LUNADB_TLS_HANDSHAKE_TIMEOUT` | `10s` | Maximum time allowed for a client TLS handshake. |
 | `LUNADB_READ_TIMEOUT` | `30s` | Per-command socket read deadline. |
@@ -469,11 +466,9 @@ See **[docs/api.md](docs/api.md)** and **[cmd/api/.example.env](cmd/api/.example
 
 ---
 
-## 6. Interactive CLI Client
+## 6. Official CLI (`lunadb`)
 
-LunaDB ships with a full-featured interactive TLS CLI (`./cmd/client`) with tab autocompletion, command history (automatically excluding sensitive password/token commands), JSON file/inline payloads, `int64 > 2^53` fidelity, transactions, and all v2 commands (`hello`, `login token`, `token issue`, `begin ex`, `collection index create ex`, `collection schema set/get`, `collection analyze`, `collection compact`).
-
-See the complete guide in **[docs/client.md](docs/client.md)**.
+LunaDB ships with the official Apache-2.0 CLI (`./cmd/lunadb`) supporting cloud branching, backups/PITR, streaming import/export, schema migrations, queries, Change Streams, and interactive operations.
 
 ---
 
@@ -517,9 +512,9 @@ Measured end-to-end by the automated parity & benchmark suite (`LunaDB-test`, sc
 
 ## 8. Official Connectors & CLI
 
-- **Go (`github.com/adoboscan21/lunadb-client-go/v2`, `v3.0.0`, Apache-2.0):** Pooled TLS 1.2+ Go client & `httpclient` Edge client with `lunadb://` URI support, atomic `Update()` / `CollectionItemMutate`, `Watch()` Change Streams, BM25 + HNSW + RRF hybrid queries, causal `ReadSecondaryPreferred` + `SessionLSN()`, and `RunInTx` MVCC retry helper.
-- **Node.js / TypeScript & Edge (`lunadb-client@3.0.0`, Apache-2.0):** Zero-CGO ESM/TypeScript L4 TLS client and zero-`node:*` **`lunadb-client/http`** Web/Serverless Edge client with atomic `collectionItemMutate`, Web `ReadableStream` & `AsyncIterable` `watch()`, hybrid BM25 + Vector search, and causal `secondaryPreferred` read routing.
-- **Official CLI (`./cmd/lunadb`, `v3.0.0`, Apache-2.0):** Cloud branching (`lunadb branch`), backups/PITR (`lunadb backup`/`restore`), O(1)-RAM streaming `import`/`export`, declarative `schema pull/diff/apply`, `query`/`explain`, and live `watch`.
+- **Go (`github.com/adoboscan21/lunadb-client-go/v3`, `v3.2.0`, Apache-2.0):** Pooled TLS 1.2+ Go client & `httpclient` Edge client with `lunadb://` URI support, atomic `Update()` / `CollectionItemMutate`, `MGET`, `Rollups`, `Watch()` Change Streams, BM25 + HNSW + RRF hybrid queries, causal `ReadSecondaryPreferred` + `SessionLSN()`, and `RunInTx` MVCC retry helper.
+- **Node.js / TypeScript & Edge (`lunadb-client@3.2.0`, Apache-2.0):** Zero-CGO ESM/TypeScript L4 TLS client and zero-`node:*` **`lunadb-client/http`** Web/Serverless Edge client with atomic `collectionItemMutate`, `mget`, `rollups`, Web `ReadableStream` & `AsyncIterable` `watch()`, hybrid BM25 + Vector search, and causal `secondaryPreferred` read routing.
+- **Official CLI (`./cmd/lunadb`, `v3.2.0`, Apache-2.0):** Cloud branching (`lunadb branch`), backups/PITR (`lunadb backup`/`restore`), O(1)-RAM streaming `import`/`export`, declarative `schema pull/diff/apply`, `query`/`explain`, and live `watch`.
 
 ---
 

@@ -315,18 +315,23 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 	}
 
 	SetActiveMemoryProfile(opts.MemoryProfile)
+	normProfile := NormalizeMemoryProfile(opts.MemoryProfile)
 	cache := pebble.NewCache(opts.CacheSizeBytes)
-	minCompactions, maxCompactions := ComputeCompactionConcurrency(opts.MemoryProfile, runtime.GOMAXPROCS(0))
+	minCompactions, maxCompactions := ComputeCompactionConcurrency(normProfile, runtime.GOMAXPROCS(0))
+	bytesPerSync := 2 << 20
+	if normProfile == "low" {
+		bytesPerSync = 1 << 20
+	}
 	pOpts := &pebble.Options{
 		Cache:                       cache,
 		Comparer:                    NewLunaDBComparer(),
 		Merger:                      NewLunaDBMerger(),
 		MemTableSize:                opts.MemTableSizeBytes,
 		MemTableStopWritesThreshold: 4,
-		L0CompactionThreshold:       2,
+		L0CompactionThreshold:       4,
 		L0CompactionFileThreshold:   64,
-		L0StopWritesThreshold:       12,
-		BytesPerSync:                512 << 10,
+		L0StopWritesThreshold:       20,
+		BytesPerSync:                bytesPerSync,
 		WALBytesPerSync:             0,
 		MaxOpenFiles:                opts.MaxOpenFiles,
 		FormatMajorVersion:          pebble.FormatTableFormatV6,
@@ -346,6 +351,9 @@ func OpenPebble(opts PebbleOptions) (StorageEngine, error) {
 		} else {
 			pOpts.Levels[i].Compression = func() *sstable.CompressionProfile { return sstable.ZstdCompression }
 		}
+	}
+	if normProfile == "balanced" || normProfile == "high" {
+		pOpts.TargetFileSizes[0] = 4 << 20
 	}
 
 	db, err := pebble.Open(pebbleDir, pOpts)
@@ -607,9 +615,8 @@ func (e *pebbleEngine) View(ctx context.Context, key []byte, fn func(val []byte)
 		}
 		return false, err
 	}
-	fnErr := fn(val)
-	_ = closer.Close()
-	return true, fnErr
+	defer func() { _ = closer.Close() }()
+	return true, fn(val)
 }
 
 func (e *pebbleEngine) NewSnapshot(ctx context.Context) (Snapshot, error) {
@@ -820,9 +827,8 @@ func (s *pebbleSnapshot) View(ctx context.Context, key []byte, fn func(val []byt
 		}
 		return false, err
 	}
-	fnErr := fn(val)
-	_ = closer.Close()
-	return true, fnErr
+	defer func() { _ = closer.Close() }()
+	return true, fn(val)
 }
 
 func (s *pebbleSnapshot) NewIter(ctx context.Context, opts IterOptions) (Iterator, error) {
@@ -856,11 +862,12 @@ func (s *pebbleSnapshot) Close() error {
 // --- WriteBatch wrapper ---
 
 type pebbleBatch struct {
-	engine    *pebbleEngine
-	batch     *pebble.Batch
-	indexed   bool
-	hasGrowth bool
-	closed    atomic.Bool
+	engine          *pebbleEngine
+	batch           *pebble.Batch
+	indexed         bool
+	hasGrowth       bool
+	pendingSyncWait bool
+	closed          atomic.Bool
 }
 
 func isUserGrowthNamespace(key []byte) bool {
@@ -1084,9 +1091,57 @@ func (b *pebbleBatch) Commit(ctx context.Context, sync SyncMode) error {
 	return nil
 }
 
+func (b *pebbleBatch) CommitNoSyncWait(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if b.batch == nil || b.closed.Load() {
+		return ErrEngineClosed
+	}
+	if err := b.engine.checkDiskSpaceForBatch(b.batch.Len(), b.hasGrowth); err != nil {
+		return err
+	}
+	b.engine.mu.RLock()
+	defer b.engine.mu.RUnlock()
+	if b.engine.closed.Load() || b.engine.db == nil {
+		return ErrEngineClosed
+	}
+	if err := b.engine.db.ApplyNoSyncWait(b.batch, pebble.Sync); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no space left on device") {
+			b.engine.diskConstrained.Store(true)
+			return fmt.Errorf("%w: %v", ErrDiskFull, err)
+		}
+		return err
+	}
+	b.pendingSyncWait = true
+	return nil
+}
+
+func (b *pebbleBatch) SyncWait() error {
+	if !b.pendingSyncWait {
+		return nil
+	}
+	b.pendingSyncWait = false
+	if b.batch == nil {
+		return nil
+	}
+	if err := b.batch.SyncWait(); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no space left on device") {
+			b.engine.diskConstrained.Store(true)
+			return fmt.Errorf("%w: %v", ErrDiskFull, err)
+		}
+		return err
+	}
+	return nil
+}
+
 func (b *pebbleBatch) Close() error {
 	if b.closed.Swap(true) || b.batch == nil {
 		return nil
+	}
+	if b.pendingSyncWait {
+		b.pendingSyncWait = false
+		_ = b.batch.SyncWait()
 	}
 	return b.batch.Close()
 }

@@ -145,35 +145,35 @@ func joinKeyTokenFromRaw(rv bson.RawValue) (string, bool) {
 	}
 }
 
-// extractScalarJoinTargets extracts one or multiple scalar join keys (including arrays from chained 1-to-N lookups).
+// extractScalarJoinTargets extracts one or multiple scalar join keys (flattening nested arrays from chained 1-to-N lookups).
 func extractScalarJoinTargets(doc bson.M, fieldPath string) []any {
 	val, ok := getNestedValue(doc, fieldPath)
 	if !ok || val == nil {
 		return nil
 	}
-	switch v := val.(type) {
-	case bson.A:
-		out := make([]any, 0, len(v))
-		for _, elem := range v {
-			if _, ok := joinKeyToken(elem); ok {
-				out = append(out, elem)
+	var out []any
+	var flatten func(v any, depth int)
+	flatten = func(v any, depth int) {
+		if v == nil || depth > 8 {
+			return
+		}
+		switch tv := v.(type) {
+		case bson.A:
+			for _, elem := range tv {
+				flatten(elem, depth+1)
+			}
+		case []any:
+			for _, elem := range tv {
+				flatten(elem, depth+1)
+			}
+		default:
+			if _, ok := joinKeyToken(v); ok {
+				out = append(out, v)
 			}
 		}
-		return out
-	case []any:
-		out := make([]any, 0, len(v))
-		for _, elem := range v {
-			if _, ok := joinKeyToken(elem); ok {
-				out = append(out, elem)
-			}
-		}
-		return out
-	default:
-		if _, ok := joinKeyToken(val); ok {
-			return []any{val}
-		}
-		return nil
 	}
+	flatten(val, 0)
+	return out
 }
 
 func isLookupCoveringIndex(
@@ -230,6 +230,16 @@ func projectRawDocToMap(raw bson.Raw, projection []string, parsedProj [][]string
 		if err != nil {
 			if fieldPath == globalconst.ID && docID != "" {
 				proj[globalconst.ID] = docID
+				continue
+			}
+			// Handle array-of-subdoc projection paths (e.g. "items.price") consistently with applyProjection.
+			if len(parsedProj[i]) > 1 {
+				var docMap bson.M
+				if uErr := bson.Unmarshal(raw, &docMap); uErr == nil {
+					if v, ok := getNestedValue(docMap, fieldPath); ok {
+						setNestedValue(proj, fieldPath, v)
+					}
+				}
 			}
 			continue
 		}
@@ -287,8 +297,13 @@ func (h *ConnectionHandler) executeLookupsDepth(
 				}
 			}
 			targets := extractScalarJoinTargets(parentDocs[i], lookupSpec.LocalField)
+			seenParentTok := make(map[string]struct{}, len(targets))
 			for _, tVal := range targets {
 				if tok, ok := joinKeyToken(tVal); ok {
+					if _, dup := seenParentTok[tok]; dup {
+						continue
+					}
+					seenParentTok[tok] = struct{}{}
 					docTokens[i] = append(docTokens[i], tok)
 					if _, exists := tokenToSampleVal[tok]; !exists {
 						tokenToSampleVal[tok] = tVal
@@ -456,12 +471,19 @@ func (h *ConnectionHandler) executeBatchedPKJoin(
 
 	var snap storage.Snapshot
 	if eng := store.GetEngine(); eng != nil {
-		if engStorage, sErr := eng.Storage(); sErr == nil {
-			if s, nErr := engStorage.NewSnapshot(budget.ctx); nErr == nil {
-				snap = s
-				defer snap.Close()
-			}
+		engStorage, sErr := eng.Storage()
+		if sErr != nil {
+			return sErr
 		}
+		s, nErr := engStorage.NewSnapshot(budget.ctx)
+		if nErr != nil {
+			if errors.Is(nErr, context.DeadlineExceeded) || errors.Is(nErr, context.Canceled) {
+				return fmt.Errorf("%w: %v", store.ErrTimeout, nErr)
+			}
+			return nErr
+		}
+		snap = s
+		defer snap.Close()
 	}
 
 	processed := 0
@@ -541,12 +563,19 @@ func (h *ConnectionHandler) executeBatchedIndexJoin(
 
 	var snap storage.Snapshot
 	if eng := store.GetEngine(); eng != nil {
-		if engStorage, sErr := eng.Storage(); sErr == nil {
-			if s, nErr := engStorage.NewSnapshot(budget.ctx); nErr == nil {
-				snap = s
-				defer snap.Close()
-			}
+		engStorage, sErr := eng.Storage()
+		if sErr != nil {
+			return sErr
 		}
+		s, nErr := engStorage.NewSnapshot(budget.ctx)
+		if nErr != nil {
+			if errors.Is(nErr, context.DeadlineExceeded) || errors.Is(nErr, context.Canceled) {
+				return fmt.Errorf("%w: %v", store.ErrTimeout, nErr)
+			}
+			return nErr
+		}
+		snap = s
+		defer snap.Close()
 	}
 
 	useCovering := isLookupCoveringIndex(h, foreignColStore, spec, lookupSpec)

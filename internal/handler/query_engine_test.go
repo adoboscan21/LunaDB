@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/protocol"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
 
@@ -535,6 +536,11 @@ func (c *countingDataStore) Get(key string) ([]byte, bool) {
 func (c *countingDataStore) GetMany(keys []string) map[string][]byte {
 	atomic.AddInt64(&c.getManyKeyCount, int64(len(keys)))
 	return c.DataStore.GetMany(keys)
+}
+
+func (c *countingDataStore) GetManyOrdered(ctx context.Context, snap storage.Snapshot, keys []string, fn func(key string, payloadView []byte) error) error {
+	atomic.AddInt64(&c.getManyKeyCount, int64(len(keys)))
+	return c.DataStore.GetManyOrdered(ctx, snap, keys, fn)
 }
 
 func TestCardCacheMemoizationHitsWithoutRedundantDiskScans(t *testing.T) {

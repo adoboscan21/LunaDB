@@ -290,11 +290,94 @@ func buildCoveringBSON(docID string, raw bson.Raw, spec IndexSpec) ([]byte, erro
 		}
 	}
 	for _, inc := range spec.Include {
-		if v, ok := getNestedMapValue(doc, inc); ok {
-			setNestedMapValue(cov, inc, v)
+		if !strings.ContainsRune(inc, '.') {
+			if v, ok := doc[inc]; ok {
+				cov[inc] = v
+			}
+			continue
 		}
+		extractNestedPathInto(doc, cov, strings.Split(inc, "."))
 	}
 	return bson.Marshal(cov)
+}
+
+func extractNestedPathInto(src any, dst bson.M, parts []string) {
+	if len(parts) == 0 || src == nil || dst == nil {
+		return
+	}
+	key := parts[0]
+	var m map[string]any
+	switch tv := src.(type) {
+	case bson.M:
+		m = tv
+	case map[string]any:
+		m = tv
+	default:
+		return
+	}
+	nextVal, exists := m[key]
+	if !exists {
+		return
+	}
+	if len(parts) == 1 {
+		dst[key] = nextVal
+		return
+	}
+	switch arr := nextVal.(type) {
+	case bson.A:
+		dstArr, _ := dst[key].(bson.A)
+		if len(dstArr) != len(arr) {
+			grown := make(bson.A, len(arr))
+			copy(grown, dstArr)
+			dstArr = grown
+		}
+		anyExtracted := false
+		for i, elem := range arr {
+			subDst, ok := dstArr[i].(bson.M)
+			if !ok {
+				subDst = make(bson.M)
+			}
+			extractNestedPathInto(elem, subDst, parts[1:])
+			if len(subDst) > 0 {
+				dstArr[i] = subDst
+				anyExtracted = true
+			}
+		}
+		if anyExtracted {
+			dst[key] = dstArr
+		}
+	case []any:
+		dstArr, _ := dst[key].(bson.A)
+		if len(dstArr) != len(arr) {
+			grown := make(bson.A, len(arr))
+			copy(grown, dstArr)
+			dstArr = grown
+		}
+		anyExtracted := false
+		for i, elem := range arr {
+			subDst, ok := dstArr[i].(bson.M)
+			if !ok {
+				subDst = make(bson.M)
+			}
+			extractNestedPathInto(elem, subDst, parts[1:])
+			if len(subDst) > 0 {
+				dstArr[i] = subDst
+				anyExtracted = true
+			}
+		}
+		if anyExtracted {
+			dst[key] = dstArr
+		}
+	case bson.M, map[string]any:
+		subDst, ok := dst[key].(bson.M)
+		if !ok {
+			subDst = make(bson.M)
+		}
+		extractNestedPathInto(nextVal, subDst, parts[1:])
+		if len(subDst) > 0 {
+			dst[key] = subDst
+		}
+	}
 }
 
 func getNestedMapValue(doc bson.M, path string) (any, bool) {

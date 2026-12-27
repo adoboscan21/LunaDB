@@ -178,6 +178,17 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, "BAD REQUEST: offset and limit must be non-negative", nil)
 		return
 	}
+	for _, ob := range req.OrderBy {
+		if strings.TrimSpace(ob.Field) == "" {
+			h.writeResponse(conn, protocol.StatusBadRequest, "BAD REQUEST: order_by field cannot be empty", nil)
+			return
+		}
+		dir := strings.ToLower(strings.TrimSpace(ob.Direction))
+		if dir != "" && dir != globalconst.SortAsc && dir != globalconst.SortDesc {
+			h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: invalid sort direction '%s'", ob.Direction), nil)
+			return
+		}
+	}
 	if err := validateFilterRegexes(req.Filter); err != nil {
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
@@ -186,9 +197,12 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
+	budget := newQueryBudget(context.Background(), &Query{OrderBy: req.OrderBy, Limit: req.Limit, Offset: req.Offset})
+	defer budget.Close()
+
 	if req.MinLSN > 0 {
 		if eng := store.GetEngine(); eng != nil {
-			if !eng.WaitForLSN(context.Background(), req.MinLSN, 40*time.Millisecond) {
+			if !eng.WaitForLSN(budget.ctx, req.MinLSN, 40*time.Millisecond) {
 				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", store.ErrReplicaLagExceeded), store.ErrReplicaLagExceeded)
 				return
 			}
@@ -207,14 +221,33 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 	}
 
 	colStore := h.CollectionManager.GetCollection(colName)
-	rows, _, qErr := colStore.QueryRollup(context.Background(), rollupName)
+	rows, _, qErr := colStore.QueryRollup(budget.ctx, rollupName)
+	if qErr != nil && req.MinLSN > 0 && errors.Is(qErr, store.ErrKeyNotFound) {
+		if eng := store.GetEngine(); eng != nil && eng.IsReplica() {
+			_ = h.CollectionManager.InitializeFromDisk()
+			if h.CollectionManager.CollectionExists(colName) {
+				colStore = h.CollectionManager.GetCollection(colName)
+				rows, _, qErr = colStore.QueryRollup(budget.ctx, rollupName)
+			}
+		}
+	}
 	if qErr != nil {
+		if errors.Is(qErr, context.DeadlineExceeded) || errors.Is(qErr, context.Canceled) {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", store.ErrTimeout), store.ErrTimeout)
+			return
+		}
 		status := protocol.StatusError
 		if errors.Is(qErr, store.ErrKeyNotFound) {
 			status = protocol.StatusNotFound
 		}
 		h.writeMappedStoreError(conn, status, fmt.Sprintf("ERROR: %v", qErr), qErr)
 		return
+	}
+	for _, row := range rows {
+		if mErr := budget.AddMem(int64(64 + len(row)*48)); mErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", mErr), mErr)
+			return
+		}
 	}
 
 	if len(req.Filter) > 0 {
@@ -386,6 +419,9 @@ func (h *ConnectionHandler) executeRollupRewrite(
 ) ([]bson.M, error) {
 	rawRows, _, err := colStore.QueryRollup(budget.ctx, rSpec.Name)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("%w: %v", store.ErrTimeout, err)
+		}
 		return nil, err
 	}
 	var resEval func(bson.Raw) bool
@@ -398,6 +434,9 @@ func (h *ConnectionHandler) executeRollupRewrite(
 	}
 	out := make([]bson.M, 0, len(rawRows))
 	for _, rRow := range rawRows {
+		if err := budget.CheckCtx(); err != nil {
+			return nil, err
+		}
 		if resEval != nil {
 			okR, rErr := evalHavingOnRow(resEval, rRow)
 			if rErr != nil {
@@ -421,6 +460,9 @@ func (h *ConnectionHandler) executeRollupRewrite(
 			return nil, hErr
 		}
 		if okH {
+			if mErr := budget.AddMem(int64(64 + len(proj)*48)); mErr != nil {
+				return nil, mErr
+			}
 			out = append(out, proj)
 		}
 	}

@@ -494,6 +494,11 @@ func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
 		}
 	}
 
+	if (len(query.GroupBy) > 0 || len(query.Aggregations) > 0) &&
+		(len(query.Lookups) > 0 || len(query.Projection) > 0 || query.Count || query.Distinct != "") {
+		return fmt.Errorf("%w: group_by/aggregations cannot be combined with lookups, projection, count, or distinct", errQueryBadRequest)
+	}
+
 	if err := h.validateLookups(query.Lookups, 1); err != nil {
 		return err
 	}
@@ -672,6 +677,11 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 			evalFn = h.compileFilter(remainingFilter)
 		}
 		if usedIndex {
+			// Re-verify full query filter against the aggregation snapshot so docs modified between
+			// index lookup and snapshot acquisition cannot leak stale pre-update values into aggregates.
+			if len(query.Filter) > 0 {
+				evalFn = h.compileFilter(query.Filter)
+			}
 			rows, err := h.streamAggregationsIndexed(budget, colStore, query, candidateKeys, evalFn)
 			if err != nil {
 				return nil, "", err
