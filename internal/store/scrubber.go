@@ -29,6 +29,7 @@ type ScrubReport struct {
 	Collections         int      `json:"collections"`
 	TotalDocuments      int      `json:"total_documents"`
 	TotalIndexKeys      int      `json:"total_index_keys"`
+	TotalRollupKeys     int      `json:"total_rollup_keys"`
 	CanonicalSHA256     string   `json:"canonical_sha256"`
 	PhysicalIndexSHA256 string   `json:"physical_index_sha256"`
 	Violations          []string `json:"violations,omitempty"`
@@ -55,6 +56,16 @@ type expectedFTState struct {
 type expectedVecState struct {
 	spec IndexSpec
 	docs map[string][]float32 // docID -> raw float32 vector
+}
+
+type expectedRollupRow struct {
+	count int64
+	lanes []rollupMetricLane
+}
+
+type expectedRollupState struct {
+	spec RollupSpec
+	rows map[string]*expectedRollupRow
 }
 
 // ScrubEngineBijectiveIntegrity verifies 1-to-1 bijection between every live document in NSData (0x01)
@@ -99,6 +110,8 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 	readySpecsByCol := make(map[uint32][]IndexSpec)
 	activeIdxStates := make(map[colIdxPair]string)
 	idxSpecByPair := make(map[colIdxPair]IndexSpec)
+	readyRollupsByCol := make(map[uint32][]RollupSpec)
+	activeRollupStates := make(map[colIdxPair]string)
 
 	for catIt.First(); catIt.Valid(); catIt.Next() {
 		rawBSON, decErr := storage.DecodeCheckedBytes(catIt.Value())
@@ -127,6 +140,17 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 				readySpecsByCol[meta.ID] = append(readySpecsByCol[meta.ID], idx)
 			}
 		}
+		for _, r := range meta.Rollups {
+			pair := colIdxPair{colID: meta.ID, idxID: r.ID}
+			state := r.State
+			if state == "" {
+				state = RollupStateReady
+			}
+			activeRollupStates[pair] = state
+			if state == RollupStateReady {
+				readyRollupsByCol[meta.ID] = append(readyRollupsByCol[meta.ID], r)
+			}
+		}
 	}
 	if iErr := catIt.Error(); iErr != nil {
 		_ = catIt.Close()
@@ -139,6 +163,15 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 	expected03 := make(map[string]struct{})
 	expectedFT := make(map[colIdxPair]*expectedFTState)
 	expectedVec := make(map[colIdxPair]*expectedVecState)
+	expectedRollups := make(map[colIdxPair]*expectedRollupState)
+	for colID, rSpecs := range readyRollupsByCol {
+		for _, rs := range rSpecs {
+			expectedRollups[colIdxPair{colID: colID, idxID: rs.ID}] = &expectedRollupState{
+				spec: rs,
+				rows: make(map[string]*expectedRollupRow),
+			}
+		}
+	}
 
 	for colID, specs := range readySpecsByCol {
 		for _, sp := range specs {
@@ -286,6 +319,29 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 					copy(cp, vec)
 					vecState.docs[docID] = cp
 				}
+			}
+		}
+
+		for _, rs := range readyRollupsByCol[colID] {
+			if len(rs.PartialFilter) > 0 && !MatchesPartialFilter(bson.Raw(payload), rs.PartialFilter) {
+				continue
+			}
+			tup, okTup := extractRollupGroupTuple(colID, docID, payload, rs.GroupBy)
+			if !okTup {
+				continue
+			}
+			rk := string(encodeRollupRowKey(colID, rs.ID, tup))
+			er := expectedRollups[colIdxPair{colID: colID, idxID: rs.ID}]
+			row := er.rows[rk]
+			if row == nil {
+				row = &expectedRollupRow{lanes: make([]rollupMetricLane, len(rs.Metrics))}
+				er.rows[rk] = row
+			}
+			row.count++
+			docLanes := computeRollupLanesForDoc(payload, rs.Metrics, +1)
+			for i := range docLanes {
+				row.lanes[i].nonNull += docLanes[i].nonNull
+				row.lanes[i].sumLo, row.lanes[i].sumHi = addInt128(row.lanes[i].sumLo, row.lanes[i].sumHi, docLanes[i].sumLo, docLanes[i].sumHi)
 			}
 		}
 	}
@@ -759,6 +815,103 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 						rep.addViolation("invalid HNSW neighbor %d on layer=%d node=%d", nb, layer, nodeID)
 						break
 					}
+				}
+			}
+		}
+	}
+
+	// 7. Scrub NSRollup (0x08) for bijective exact int128 convergence against NSData.
+	seenRollups := make(map[colIdxPair]map[string]struct{}, len(expectedRollups))
+	for pair := range expectedRollups {
+		seenRollups[pair] = make(map[string]struct{})
+	}
+	it08, err := snap.NewIter(ctx, storage.IterOptions{
+		LowerBound: []byte{storage.NSRollup},
+		UpperBound: []byte{storage.NSRollup + 1},
+	})
+	if err != nil {
+		return nil, err
+	}
+	for it08.First(); it08.Valid(); it08.Next() {
+		k := it08.Key()
+		v := it08.Value()
+		if len(k) < 10 {
+			rep.addViolation("malformed NSRollup (0x08) key %x", k)
+			continue
+		}
+		colID := binary.BigEndian.Uint32(k[1:5])
+		rID := binary.BigEndian.Uint32(k[5:9])
+		pair := colIdxPair{colID: colID, idxID: rID}
+		if _, ok := metasByID[colID]; !ok {
+			rep.addViolation("orphan NSRollup (0x08) key for dropped colID=%d rollupID=%d", colID, rID)
+			continue
+		}
+		st, ok := activeRollupStates[pair]
+		if !ok {
+			rep.addViolation("orphan NSRollup (0x08) key for dropped rollupID=%d on colID=%d", rID, colID)
+			continue
+		}
+		if st == RollupStateBuilding {
+			continue
+		}
+		switch k[9] {
+		case 'b':
+			rep.addViolation("orphan NSRollup build marker colID=%d rollupID=%d key=%x", colID, rID, k)
+		case 'r':
+			cnt, lanes, okDec := decodeRollupValue(v)
+			if !okDec {
+				rep.addViolation("corrupted NSRollup value colID=%d rollupID=%d key=%x", colID, rID, k)
+				continue
+			}
+			rep.TotalRollupKeys++
+			if cnt < 0 {
+				rep.addViolation("negative NSRollup count=%d colID=%d rollupID=%d key=%x", cnt, colID, rID, k)
+				continue
+			}
+			if cnt == 0 {
+				if !isZeroRollupDelta(0, lanes) {
+					rep.addViolation("non-zero NSRollup lanes with count=0 colID=%d rollupID=%d key=%x", colID, rID, k)
+				}
+				continue
+			}
+			hashIndexKV(colID, k, v)
+			ks := string(k)
+			seenRollups[pair][ks] = struct{}{}
+			expState := expectedRollups[pair]
+			expRow, exists := expState.rows[ks]
+			if !exists {
+				rep.addViolation("orphan NSRollup row colID=%d rollupID=%d count=%d key=%x", colID, rID, cnt, k)
+				continue
+			}
+			if expRow.count != cnt {
+				rep.addViolation("NSRollup count mismatch colID=%d rollupID=%d got=%d want=%d", colID, rID, cnt, expRow.count)
+				continue
+			}
+			for i := range expRow.lanes {
+				var got rollupMetricLane
+				if i < len(lanes) {
+					got = lanes[i]
+				}
+				if got != expRow.lanes[i] {
+					rep.addViolation("NSRollup lane[%d] mismatch colID=%d rollupID=%d got=%+v want=%+v", i, colID, rID, got, expRow.lanes[i])
+					break
+				}
+			}
+		default:
+			rep.addViolation("unknown NSRollup subtag %q on key %x", k[9], k)
+		}
+	}
+	if iErr := it08.Error(); iErr != nil {
+		_ = it08.Close()
+		return nil, iErr
+	}
+	_ = it08.Close()
+	for pair, er := range expectedRollups {
+		seen := seenRollups[pair]
+		for rk, row := range er.rows {
+			if row.count > 0 {
+				if _, ok := seen[rk]; !ok {
+					rep.addViolation("missing NSRollup row colID=%d rollupID=%d expectedCount=%d", pair.colID, pair.idxID, row.count)
 				}
 			}
 		}

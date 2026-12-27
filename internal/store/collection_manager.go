@@ -100,8 +100,9 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	defer it.Close()
 
 	type orphanCleanup struct {
-		meta    CollectionMeta
-		orphans []IndexSpec
+		meta          CollectionMeta
+		orphans       []IndexSpec
+		orphanRollups []RollupSpec
 	}
 	var pendingCleanups []orphanCleanup
 	loadedMetas := make([]CollectionMeta, 0, 16)
@@ -130,7 +131,23 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 			}
 			if len(orphans) > 0 {
 				meta.Indexes = kept
-				pendingCleanups = append(pendingCleanups, orphanCleanup{meta: meta, orphans: orphans})
+			}
+			var orphanRollups []RollupSpec
+			if len(meta.Rollups) > 0 {
+				keptRollups := make([]RollupSpec, 0, len(meta.Rollups))
+				for _, r := range meta.Rollups {
+					if r.State == RollupStateBuilding {
+						orphanRollups = append(orphanRollups, r)
+					} else {
+						keptRollups = append(keptRollups, r)
+					}
+				}
+				if len(orphanRollups) > 0 {
+					meta.Rollups = keptRollups
+				}
+			}
+			if len(orphans) > 0 || len(orphanRollups) > 0 {
+				pendingCleanups = append(pendingCleanups, orphanCleanup{meta: meta, orphans: orphans, orphanRollups: orphanRollups})
 			}
 		}
 		loadedMetas = append(loadedMetas, meta)
@@ -175,6 +192,14 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 					return err
 				}
 				slog.Warn("Purged orphaned BUILDING index during catalog recovery", "collection", cl.meta.Name, "index", orphan.Name, "idx_id", orphan.ID)
+			}
+			for _, orpR := range cl.orphanRollups {
+				rStart, rEnd := storage.IndexRange(storage.NSRollup, cl.meta.ID, orpR.ID)
+				if err := tbClean.DeleteRange(rStart, rEnd); err != nil {
+					_ = tbClean.Close()
+					return err
+				}
+				slog.Warn("Purged orphaned BUILDING rollup during catalog recovery", "collection", cl.meta.Name, "rollup", orpR.Name, "rollup_id", orpR.ID)
 			}
 			rawMeta, mErr := bson.Marshal(cl.meta)
 			if mErr != nil {
@@ -455,6 +480,10 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 	}
 	vecStart, vecEnd := storage.CollectionIndexRange(storage.NSVector, colID)
 	if err := tb.DeleteRange(vecStart, vecEnd); err != nil {
+		return err
+	}
+	rollupStart, rollupEnd := storage.CollectionIndexRange(storage.NSRollup, colID)
+	if err := tb.DeleteRange(rollupStart, rollupEnd); err != nil {
 		return err
 	}
 	// Delete stats keys for colID

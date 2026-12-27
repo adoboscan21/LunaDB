@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +52,8 @@ var (
 )
 
 // bufferedConn preserves any already-buffered pipelined bytes when upgrading a connection to Watch or ReplStream.
+// detachBufferedConn copies buffered bytes out of the pooled bufio.Reader so upgrade goroutines never race
+// with bufio.Reader pool reuse after HandleConnection returns.
 type bufferedConn struct {
 	net.Conn
 	r io.Reader
@@ -58,6 +61,22 @@ type bufferedConn struct {
 
 func (bc *bufferedConn) Read(p []byte) (int, error) {
 	return bc.r.Read(p)
+}
+
+func (h *ConnectionHandler) detachBufferedConn(conn net.Conn) net.Conn {
+	if h.br == nil {
+		return conn
+	}
+	n := h.br.Buffered()
+	if n <= 0 {
+		return conn
+	}
+	pending := make([]byte, n)
+	readN, _ := io.ReadFull(h.br, pending)
+	if readN <= 0 {
+		return conn
+	}
+	return &bufferedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(pending[:readN]), conn)}
 }
 
 // wireReader wraps the pooled bufio.Reader while enforcing a single per-command absolute ReadDeadline on conn
@@ -513,23 +532,23 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 		case protocol.CmdCompact:
 			h.HandleCompact(wr, conn)
 		case protocol.CmdReplStream:
-			streamConn := conn
-			if br.Buffered() > 0 {
-				streamConn = &bufferedConn{Conn: conn, r: br}
-			}
-			if h.handleReplStream(wr, streamConn) {
+			if h.handleReplStream(wr, conn) {
 				return
 			}
 		case protocol.CmdCollectionItemMutate:
 			h.HandleCollectionItemMutate(wr, conn)
 		case protocol.CmdWatch:
-			watchConn := conn
-			if br.Buffered() > 0 {
-				watchConn = &bufferedConn{Conn: conn, r: br}
-			}
-			if h.HandleWatch(wr, watchConn) {
+			if h.HandleWatch(wr, conn) {
 				return
 			}
+		case protocol.CmdRollupCreate:
+			h.HandleRollupCreate(wr, conn)
+		case protocol.CmdRollupList:
+			h.handleRollupList(wr, conn)
+		case protocol.CmdRollupDelete:
+			h.HandleRollupDelete(wr, conn)
+		case protocol.CmdRollupQuery:
+			h.handleRollupQuery(wr, conn)
 		default:
 			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled command type %d", cmdType), nil)

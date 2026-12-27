@@ -44,12 +44,14 @@ type PebbleStore struct {
 	// vecMu serializes HNSW graph edge mutations on this collection (acquired AFTER LockKeys, BEFORE metaMu).
 	vecMu sync.Mutex
 
-	metaMu     sync.RWMutex
-	nextIdxID  uint32
-	createdAt  time.Time
-	indexes    []IndexSpec
-	schema     *CollectionSchema
-	statsByIdx map[uint32]*IndexStats
+	metaMu       sync.RWMutex
+	nextIdxID    uint32
+	nextRollupID uint32
+	createdAt    time.Time
+	indexes      []IndexSpec
+	rollups      []RollupSpec
+	schema       *CollectionSchema
+	statsByIdx   map[uint32]*IndexStats
 
 	// Lock-free cached TTL rules (nil when collection has no READY TTL indexes -> zero overhead on point reads).
 	ttlRules atomic.Pointer[[]ttlRule]
@@ -118,14 +120,25 @@ func (s *PebbleStore) IsPayloadExpiredTTL(raw []byte, now time.Time) bool {
 
 func newPebbleStoreFromMeta(engine *Engine, meta CollectionMeta) *PebbleStore {
 	ps := &PebbleStore{
-		engine:     engine,
-		colID:      meta.ID,
-		colName:    meta.Name,
-		nextIdxID:  meta.NextIdxID,
-		createdAt:  meta.CreatedAt,
-		indexes:    append([]IndexSpec(nil), meta.Indexes...),
-		schema:     meta.Schema,
-		statsByIdx: make(map[uint32]*IndexStats),
+		engine:       engine,
+		colID:        meta.ID,
+		colName:      meta.Name,
+		nextIdxID:    meta.NextIdxID,
+		nextRollupID: meta.NextRollupID,
+		createdAt:    meta.CreatedAt,
+		indexes:      append([]IndexSpec(nil), meta.Indexes...),
+		rollups:      append([]RollupSpec(nil), meta.Rollups...),
+		schema:       meta.Schema,
+		statsByIdx:   make(map[uint32]*IndexStats),
+	}
+	if ps.nextRollupID < 1 {
+		var maxRID uint32
+		for _, r := range ps.rollups {
+			if r.ID > maxRID {
+				maxRID = r.ID
+			}
+		}
+		ps.nextRollupID = maxRID + 1
 	}
 	if ps.nextIdxID < 2 {
 		var maxID uint32 = 1
@@ -180,13 +193,20 @@ func (s *PebbleStore) computePlanForDoc(
 	newRaw []byte, hasNew bool,
 	specs []IndexSpec,
 ) (indexMutationPlan, error) {
-	return computeIndexPlanWithBuildCheck(
+	plan, err := computeIndexPlanWithBuildCheck(
 		s.colID, docID, oldRaw, hadOld, newRaw, hasNew, specs,
 		func(bKey []byte) (bool, error) {
-			_, found, err := engStorage.Get(ctx, bKey)
-			return found, err
+			_, found, gErr := engStorage.Get(ctx, bKey)
+			return found, gErr
 		},
 	)
+	if err != nil {
+		return plan, err
+	}
+	if err := s.appendRollupPlanForDoc(ctx, engStorage, docID, oldRaw, hadOld, newRaw, hasNew, &plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
 }
 
 func (s *PebbleStore) applyVectorPlanLocked(
@@ -215,12 +235,14 @@ func (s *PebbleStore) applyVectorPlanLocked(
 
 func (s *PebbleStore) persistCatalogMetaLocked(tb *TrackedBatch, indexes []IndexSpec, schema *CollectionSchema) error {
 	meta := CollectionMeta{
-		ID:        s.colID,
-		Name:      s.colName,
-		CreatedAt: s.createdAt,
-		NextIdxID: s.nextIdxID,
-		Indexes:   indexes,
-		Schema:    schema,
+		ID:           s.colID,
+		Name:         s.colName,
+		CreatedAt:    s.createdAt,
+		NextIdxID:    s.nextIdxID,
+		NextRollupID: s.nextRollupID,
+		Indexes:      indexes,
+		Rollups:      s.rollups,
+		Schema:       schema,
 	}
 	raw, err := bson.Marshal(meta)
 	if err != nil {
@@ -2444,6 +2466,10 @@ func equalIndexShape(a, b IndexSpec) bool {
 }
 
 func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
+	return s.deleteIndexInternal(fieldOrName, false)
+}
+
+func (s *PebbleStore) deleteIndexInternal(fieldOrName string, allowRollupSupport bool) error {
 	if strings.TrimSpace(fieldOrName) == "" {
 		return ErrInvalidIndexField
 	}
@@ -2473,6 +2499,11 @@ func (s *PebbleStore) DeleteIndex(fieldOrName string) error {
 		return nil // Idempotent delete
 	}
 	spec := s.indexes[targetIdx]
+	if !allowRollupSupport {
+		if rName, inUse := s.hasSupportIndexRefLocked(spec.ID); inUse {
+			return fmt.Errorf("%w: cannot drop index '%s' because it supports active rollup '%s'", ErrInvalidIndexField, spec.Name, rName)
+		}
+	}
 	candidateIndexes := make([]IndexSpec, 0, len(s.indexes)-1)
 	candidateIndexes = append(candidateIndexes, s.indexes[:targetIdx]...)
 	candidateIndexes = append(candidateIndexes, s.indexes[targetIdx+1:]...)

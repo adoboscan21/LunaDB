@@ -628,10 +628,17 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 	cardCache := make(map[uintptr]int)
 	const maxInt = int(^uint(0) >> 1)
 
-	// 2. UNIFIED ZERO-COPY STREAMING AGGREGATION & COVERING GROUP BY (O(1) RAM when prefix-ordered!)
+	// 2. UNIFIED ZERO-COPY STREAMING AGGREGATION, ROLLUP REWRITE & COVERING GROUP BY (O(1) RAM when prefix-ordered!)
 	isGroupOrAgg := (len(query.Aggregations) > 0 || len(query.GroupBy) > 0) &&
 		len(query.Lookups) == 0 && len(query.Projection) == 0 && query.Distinct == "" && !query.Count
 	if isGroupOrAgg {
+		if rSpec, aliasMap, resFilter, okR := h.matchReadyRollupForQuery(colStore, query); okR {
+			rows, err := h.executeRollupRewrite(budget, colStore, query, rSpec, aliasMap, resFilter)
+			if err != nil {
+				return nil, "", err
+			}
+			return rows, "", nil
+		}
 		if eng := store.GetEngine(); eng != nil {
 			releaseAnalytical, semErr := eng.AcquireAnalyticalScan(budget.ctx)
 			if semErr != nil {
@@ -2755,11 +2762,17 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 		indexUsed = query.Distinct
 	}
 
-	// 2. Unified Streaming Aggregation & Covering Group-By Scan (O(1) RAM when prefix-ordered)
+	// 2. Unified Streaming Aggregation, Rollup Auto-Rewrite & Covering Group-By Scan
 	isGroupOrAgg := (len(query.Aggregations) > 0 || len(query.GroupBy) > 0) &&
 		len(query.Lookups) == 0 && len(query.Projection) == 0 && query.Distinct == "" && !query.Count
+	rollupUsed := ""
 	if !indexOnlyScan && isGroupOrAgg {
-		if aggPlan := planCompositeAggIndexScan(h, colStore, query); aggPlan != nil {
+		if rSpec, _, _, okR := h.matchReadyRollupForQuery(colStore, query); okR {
+			rollupUsed = rSpec.Name
+			coveringIndex = true
+			indexOnlyScan = true
+			scanType = "Materialized Rollup Scan"
+		} else if aggPlan := planCompositeAggIndexScan(h, colStore, query); aggPlan != nil {
 			indexUsed = aggPlan.Spec.Name
 			coveringIndex = true
 			indexOnlyScan = true
@@ -2894,6 +2907,9 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	}
 	if len(query.Lookups) > 0 {
 		explainResult["join_plans"] = h.buildJoinExplainPlans(query.Lookups, 1)
+	}
+	if rollupUsed != "" {
+		explainResult["rollup_used"] = rollupUsed
 	}
 
 	return []bson.M{explainResult}, nil

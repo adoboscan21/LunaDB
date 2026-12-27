@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"lunadb/internal/store"
 )
 
 func main() {
@@ -52,6 +54,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runQueryOrExplainCommand(ctx, true, args[1:], stdout, stderr)
 	case "mget":
 		return runMGetCommand(ctx, args[1:], stdout, stderr)
+	case "rollup":
+		return runRollupCommand(ctx, args[1:], stdout, stderr)
 	case "db":
 		if len(args) >= 2 && args[1] == "mget" {
 			return runMGetCommand(ctx, args[2:], stdout, stderr)
@@ -87,6 +91,7 @@ Data & Schema Commands (L4 TLS --uri or HTTP/2 Edge --edge-url):
   schema   pull|diff|apply           Declarative schema & B-Tree/BM25/HNSW index migrations (lunadb.schema.json)
   query                              Execute JSON/Hybrid BM25+Vector query
   mget                               Batch-fetch multiple documents by _id over a single snapshot
+  rollup   create|list|delete|query  Manage native incremental materialized rollups
   explain                            Inspect cost-based & hybrid query execution plan
   watch                              Stream real-time Change Streams CDC events as NDJSON
   shell                              Interactive LunaDB REPL session
@@ -129,6 +134,93 @@ func runMGetCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(map[string]any{"results": docs, "missing": missing})
 	return 0
+}
+
+func runRollupCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "usage: lunadb rollup <create|list|delete|query> [flags] ...\n")
+		return 1
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("rollup "+sub, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbOpts dbConnectOptions
+	bindDBFlags(fs, &dbOpts)
+	if err := fs.Parse(args[1:]); err != nil {
+		return 1
+	}
+	pos := fs.Args()
+	db, err := openDBClient(ctx, dbOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "rollup connect failed: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	switch sub {
+	case "list":
+		if len(pos) < 1 {
+			fmt.Fprintf(stderr, "usage: lunadb rollup list [flags] <collection>\n")
+			return 1
+		}
+		rollups, err := db.RollupList(ctx, pos[0])
+		if err != nil {
+			fmt.Fprintf(stderr, "rollup list failed: %v\n", err)
+			return 1
+		}
+		writePrettyJSON(stdout, map[string]any{"rollups": rollups})
+		return 0
+	case "create":
+		if len(pos) < 2 {
+			fmt.Fprintf(stderr, "usage: lunadb rollup create [flags] <collection> <spec-json>\n")
+			return 1
+		}
+		var spec store.RollupSpec
+		if err := json.Unmarshal([]byte(pos[1]), &spec); err != nil {
+			fmt.Fprintf(stderr, "invalid rollup spec JSON: %v\n", err)
+			return 1
+		}
+		created, err := db.RollupCreate(ctx, pos[0], spec)
+		if err != nil {
+			fmt.Fprintf(stderr, "rollup create failed: %v\n", err)
+			return 1
+		}
+		writePrettyJSON(stdout, map[string]any{"rollup": created})
+		return 0
+	case "delete":
+		if len(pos) < 2 {
+			fmt.Fprintf(stderr, "usage: lunadb rollup delete [flags] <collection> <name>\n")
+			return 1
+		}
+		if err := db.RollupDelete(ctx, pos[0], pos[1]); err != nil {
+			fmt.Fprintf(stderr, "rollup delete failed: %v\n", err)
+			return 1
+		}
+		writePrettyJSON(stdout, map[string]any{"ok": true})
+		return 0
+	case "query":
+		if len(pos) < 2 {
+			fmt.Fprintf(stderr, "usage: lunadb rollup query [flags] <collection> <name> [query-json]\n")
+			return 1
+		}
+		qMap := map[string]any{}
+		if len(pos) >= 3 && strings.TrimSpace(pos[2]) != "" {
+			if err := json.Unmarshal([]byte(pos[2]), &qMap); err != nil {
+				fmt.Fprintf(stderr, "invalid query JSON: %v\n", err)
+				return 1
+			}
+		}
+		rows, err := db.RollupQuery(ctx, pos[0], pos[1], qMap)
+		if err != nil {
+			fmt.Fprintf(stderr, "rollup query failed: %v\n", err)
+			return 1
+		}
+		writePrettyJSON(stdout, map[string]any{"results": rows})
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown rollup subcommand %q (expected create|list|delete|query)\n", sub)
+		return 1
+	}
 }
 
 func runShellCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {

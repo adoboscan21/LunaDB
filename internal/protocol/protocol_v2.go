@@ -24,6 +24,10 @@ const (
 	CmdCollectionItemMutate  CommandType = 38 // ITEM_MUTATE collectionName, key, mutateReqBSON
 	CmdWatch                 CommandType = 39 // WATCH watchOptsBSON (upgrades socket to server->client CDC sub-frames)
 	CmdCollectionItemGetMany CommandType = 40 // MGET collectionName, keyCount(u32 LE), keys...
+	CmdRollupCreate          CommandType = 41 // ROLLUP_CREATE collectionName, rollupSpecBSON
+	CmdRollupList            CommandType = 42 // ROLLUP_LIST collectionName
+	CmdRollupDelete          CommandType = 43 // ROLLUP_DELETE collectionName, rollupName
+	CmdRollupQuery           CommandType = 44 // ROLLUP_QUERY collectionName, rollupName, queryBSON
 )
 
 const (
@@ -89,6 +93,7 @@ var ServerCapabilitiesV3 = []string{
 	"hybrid_search",
 	"causal_reads",
 	"mget",
+	"rollups",
 }
 
 // ClientHello is the BSON payload sent by v2 clients in CmdHello.
@@ -476,6 +481,18 @@ func DiscardCommandPayload(r io.Reader, cmdType CommandType) error {
 	case CmdCollectionItemGetMany:
 		_, _, err := ReadCollectionItemGetManyCommand(r)
 		return err
+	case CmdRollupCreate:
+		_, _, err := ReadRollupCreateCommand(r)
+		return err
+	case CmdRollupList:
+		_, err := ReadRollupListCommand(r)
+		return err
+	case CmdRollupDelete:
+		_, _, err := ReadRollupDeleteCommand(r)
+		return err
+	case CmdRollupQuery:
+		_, _, _, err := ReadRollupQueryCommand(r)
+		return err
 	default:
 		_, err := ReadCommandPayload(r, cmdType)
 		return err
@@ -557,6 +574,106 @@ func ReadCollectionItemGetManyCommand(r io.Reader) (string, []string, error) {
 		keys = append(keys, k)
 	}
 	return col, keys, nil
+}
+
+// --- CmdRollupCreate (41) ---
+
+func WriteRollupCreateCommand(w io.Writer, collectionName string, specBSON []byte) error {
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdRollupCreate))
+	if err := writeStringToBuf(&buf, collectionName); err != nil {
+		return err
+	}
+	if err := writeBytesToBuf(&buf, specBSON); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadRollupCreateCommand(r io.Reader) (string, []byte, error) {
+	col, err := ReadString(r)
+	if err != nil {
+		return "", nil, err
+	}
+	specBytes, err := ReadBytes(r)
+	if err != nil {
+		return "", nil, err
+	}
+	return col, specBytes, nil
+}
+
+// --- CmdRollupList (42) ---
+
+func WriteRollupListCommand(w io.Writer, collectionName string) error {
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdRollupList))
+	if err := writeStringToBuf(&buf, collectionName); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadRollupListCommand(r io.Reader) (string, error) {
+	return ReadString(r)
+}
+
+// --- CmdRollupDelete (43) ---
+
+func WriteRollupDeleteCommand(w io.Writer, collectionName, rollupName string) error {
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdRollupDelete))
+	if err := writeStringToBuf(&buf, collectionName); err != nil {
+		return err
+	}
+	if err := writeStringToBuf(&buf, rollupName); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadRollupDeleteCommand(r io.Reader) (string, string, error) {
+	col, err := ReadString(r)
+	if err != nil {
+		return "", "", err
+	}
+	name, err := ReadString(r)
+	if err != nil {
+		return "", "", err
+	}
+	return col, name, nil
+}
+
+// --- CmdRollupQuery (44) ---
+
+func WriteRollupQueryCommand(w io.Writer, collectionName, rollupName string, queryBSON []byte) error {
+	var buf bytes.Buffer
+	buf.WriteByte(byte(CmdRollupQuery))
+	if err := writeStringToBuf(&buf, collectionName); err != nil {
+		return err
+	}
+	if err := writeStringToBuf(&buf, rollupName); err != nil {
+		return err
+	}
+	if err := writeBytesToBuf(&buf, queryBSON); err != nil {
+		return err
+	}
+	return flushCommandBuf(w, &buf)
+}
+
+func ReadRollupQueryCommand(r io.Reader) (string, string, []byte, error) {
+	col, err := ReadString(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	name, err := ReadString(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	qBytes, err := ReadBytes(r)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return col, name, qBytes, nil
 }
 
 // ReadResponse decodes a server response frame [status 1B][msgLen 4B LE][msg][dataLen 4B LE][data].

@@ -909,6 +909,8 @@ func (h *ConnectionHandler) HandleCompact(r io.Reader, conn net.Conn) {
 	_ = st.CompactRange(ctx, iStart, iEnd)
 	ciStart, ciEnd := storage.CollectionIndexRange(storage.NSIndexCI, colID)
 	_ = st.CompactRange(ctx, ciStart, ciEnd)
+	rStart, rEnd := storage.CollectionIndexRange(storage.NSRollup, colID)
+	_ = st.CompactRange(ctx, rStart, rEnd)
 	if eng != nil {
 		eng.RefreshDiskBytes()
 	}
@@ -940,7 +942,8 @@ func (h *ConnectionHandler) handleReplStream(r io.Reader, conn net.Conn) bool {
 	}
 
 	h.writeResponse(conn, protocol.StatusOk, "OK: Replication stream started.", nil)
-	if sErr := h.ReplStreamer(conn, fromLSN, replicaID); sErr != nil {
+	streamConn := h.detachBufferedConn(conn)
+	if sErr := h.ReplStreamer(streamConn, fromLSN, replicaID); sErr != nil {
 		slog.Warn("Replication stream ended with error", "replica_id", replicaID, "error", sErr)
 	}
 	return true

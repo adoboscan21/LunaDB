@@ -15,6 +15,7 @@ const (
 	NSRepl     byte = 0x05 // [0x05][LSN 8B BE] -> ReplRecord (atomic replication/PITR staging)
 	NSFullText byte = 0x06 // [0x06][colID 4B BE][idxID 4B BE]['p'|'s']... -> BM25 postings & Merge stats
 	NSVector   byte = 0x07 // [0x07][colID 4B BE][idxID 4B BE]['m'|'d'|'i'|'q'|'r'|'g']... -> Pebble-paged HNSW graph
+	NSRollup   byte = 0x08 // [0x08][colID 4B BE][rollupID 4B BE]['r'][encodedGroupTuple] | ['b'][docID] -> Merge lanes / backfill markers
 )
 
 // Metadata sub-tags under NSMeta (0x04).

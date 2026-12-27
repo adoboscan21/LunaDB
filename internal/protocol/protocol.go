@@ -58,7 +58,7 @@ func IsValidCommandType(cmd CommandType) bool {
 	if cmd == 4 || cmd == 14 || cmd == 25 {
 		return false
 	}
-	return cmd >= CmdCollectionCreate && cmd <= CmdCollectionItemGetMany
+	return cmd >= CmdCollectionCreate && cmd <= CmdRollupQuery
 }
 
 // ResponseStatus defines the status of a server response.

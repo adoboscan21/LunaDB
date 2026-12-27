@@ -50,6 +50,10 @@ type dbClient interface {
 	InsertBatch(ctx context.Context, col string, items map[string][]byte, onDuplicate string) (inserted, updated, skipped int, err error)
 	QueryPage(ctx context.Context, col string, query map[string]any) (docs []bson.M, nextCursor string, explain bson.M, err error)
 	GetMany(ctx context.Context, col string, keys []string) (docs []bson.M, missing []string, err error)
+	RollupCreate(ctx context.Context, col string, spec store.RollupSpec) (store.RollupSpec, error)
+	RollupList(ctx context.Context, col string) ([]store.RollupSpec, error)
+	RollupDelete(ctx context.Context, col, name string) error
+	RollupQuery(ctx context.Context, col, name string, query map[string]any) ([]bson.M, error)
 	Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error
 }
 
@@ -581,6 +585,97 @@ func (c *l4DBClient) GetMany(ctx context.Context, col string, keys []string) ([]
 	return docs, env.Missing, nil
 }
 
+func (c *l4DBClient) RollupCreate(ctx context.Context, col string, spec store.RollupSpec) (store.RollupSpec, error) {
+	specBytes, err := bson.Marshal(spec)
+	if err != nil {
+		return store.RollupSpec{}, err
+	}
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteRollupCreateCommand(w, col, specBytes)
+	})
+	if err != nil {
+		return store.RollupSpec{}, err
+	}
+	if st != protocol.StatusOk {
+		return store.RollupSpec{}, formatWireErr(st, msg, data)
+	}
+	var out store.RollupSpec
+	if len(data) > 0 {
+		if err := bson.Unmarshal(data, &out); err != nil {
+			return store.RollupSpec{}, err
+		}
+	}
+	return out, nil
+}
+
+func (c *l4DBClient) RollupList(ctx context.Context, col string) ([]store.RollupSpec, error) {
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteRollupListCommand(w, col)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if st != protocol.StatusOk {
+		return nil, formatWireErr(st, msg, data)
+	}
+	var env struct {
+		Rollups []store.RollupSpec `bson:"rollups"`
+	}
+	if len(data) > 0 {
+		if err := bson.Unmarshal(data, &env); err != nil {
+			return nil, err
+		}
+	}
+	if env.Rollups == nil {
+		env.Rollups = []store.RollupSpec{}
+	}
+	return env.Rollups, nil
+}
+
+func (c *l4DBClient) RollupDelete(ctx context.Context, col, name string) error {
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteRollupDeleteCommand(w, col, name)
+	})
+	if err != nil {
+		return err
+	}
+	if st != protocol.StatusOk {
+		return formatWireErr(st, msg, data)
+	}
+	return nil
+}
+
+func (c *l4DBClient) RollupQuery(ctx context.Context, col, name string, query map[string]any) ([]bson.M, error) {
+	if query == nil {
+		query = map[string]any{}
+	}
+	qBytes, err := bson.Marshal(query)
+	if err != nil {
+		return nil, err
+	}
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteRollupQueryCommand(w, col, name, qBytes)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if st != protocol.StatusOk {
+		return nil, formatWireErr(st, msg, data)
+	}
+	var env struct {
+		Results []bson.M `bson:"results"`
+	}
+	if len(data) > 0 {
+		if err := bson.Unmarshal(data, &env); err != nil {
+			return nil, err
+		}
+	}
+	if env.Results == nil {
+		env.Results = []bson.M{}
+	}
+	return env.Results, nil
+}
+
 func (c *l4DBClient) Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error {
 	lc, err := c.dialOne(ctx)
 	if err != nil {
@@ -1032,6 +1127,115 @@ func (e *edgeDBClient) GetMany(ctx context.Context, col string, keys []string) (
 		env.Missing = []string{}
 	}
 	return docs, env.Missing, nil
+}
+
+func (e *edgeDBClient) RollupCreate(ctx context.Context, col string, spec store.RollupSpec) (store.RollupSpec, error) {
+	bodyBytes, err := json.Marshal(spec)
+	if err != nil {
+		return store.RollupSpec{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return store.RollupSpec{}, err
+	}
+	req.Header.Set("Authorization", e.authHeader)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.httpCli.Do(req)
+	if err != nil {
+		return store.RollupSpec{}, err
+	}
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return store.RollupSpec{}, fmt.Errorf("edge rollup create HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	var env struct {
+		Rollup store.RollupSpec `json:"rollup"`
+	}
+	if err := json.Unmarshal(rb, &env); err != nil {
+		return store.RollupSpec{}, err
+	}
+	return env.Rollup, nil
+}
+
+func (e *edgeDBClient) RollupList(ctx context.Context, col string) ([]store.RollupSpec, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", e.authHeader)
+	resp, err := e.httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("edge rollup list HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	var env struct {
+		Rollups []store.RollupSpec `json:"rollups"`
+	}
+	if err := json.Unmarshal(rb, &env); err != nil {
+		return nil, err
+	}
+	if env.Rollups == nil {
+		env.Rollups = []store.RollupSpec{}
+	}
+	return env.Rollups, nil
+}
+
+func (e *edgeDBClient) RollupDelete(ctx context.Context, col, name string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", e.authHeader)
+	resp, err := e.httpCli.Do(req)
+	if err != nil {
+		return err
+	}
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("edge rollup delete HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	return nil
+}
+
+func (e *edgeDBClient) RollupQuery(ctx context.Context, col, name string, query map[string]any) ([]bson.M, error) {
+	if query == nil {
+		query = map[string]any{}
+	}
+	bodyBytes, err := json.Marshal(query)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name)+"/query", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", e.authHeader)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("edge rollup query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	var env struct {
+		Results []bson.M `json:"results"`
+	}
+	if err := json.Unmarshal(rb, &env); err != nil {
+		return nil, err
+	}
+	if env.Results == nil {
+		env.Results = []bson.M{}
+	}
+	return env.Results, nil
 }
 
 func (e *edgeDBClient) Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error {

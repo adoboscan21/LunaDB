@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
+
 	"lunadb/internal/storage"
 )
 
@@ -21,6 +23,33 @@ const (
 	IndexStateBuilding = "building"
 	IndexStateReady    = "ready"
 )
+
+// Rollup lifecycle states and bounds (NSRollup = 0x08).
+const (
+	RollupStateBuilding = "building"
+	RollupStateReady    = "ready"
+	MaxRollupMetrics    = 32
+)
+
+// RollupMetricSpec defines one aggregated metric inside a native incremental rollup.
+type RollupMetricSpec struct {
+	Alias string `bson:"alias" json:"alias"`
+	Func  string `bson:"func" json:"func"`   // "count" | "sum" | "avg" | "min" | "max"
+	Field string `bson:"field" json:"field"` // "*" (for count) or dot-delimited field path
+}
+
+// RollupSpec defines a synchronous ACID materialized rollup stored in NSRollup (0x08).
+type RollupSpec struct {
+	ID                  uint32             `bson:"id" json:"id"`
+	Name                string             `bson:"name" json:"name"`
+	GroupBy             []string           `bson:"group_by,omitempty" json:"group_by,omitempty"`
+	Metrics             []RollupMetricSpec `bson:"metrics" json:"metrics"`
+	PartialFilter       map[string]any     `bson:"partial_filter,omitempty" json:"partial_filter,omitempty"`
+	SupportIndexIDs     map[string]uint32  `bson:"support_index_ids,omitempty" json:"support_index_ids,omitempty"`
+	OwnedSupportIndexes []string           `bson:"owned_support_indexes,omitempty" json:"owned_support_indexes,omitempty"`
+	State               string             `bson:"state" json:"state"` // "building" | "ready"
+	CreatedAt           time.Time          `bson:"created_at" json:"created_at"`
+}
 
 // Physical index architecture types supported by LunaDB v2.2+.
 const (
@@ -145,12 +174,14 @@ type CollectionSchema struct {
 
 // CollectionMeta is persisted in NSMeta/MetaCatalog ([0x04]['c'][colName]).
 type CollectionMeta struct {
-	ID        uint32            `bson:"id"`
-	Name      string            `bson:"name"`
-	CreatedAt time.Time         `bson:"created_at"`
-	NextIdxID uint32            `bson:"next_idx_id"`
-	Indexes   []IndexSpec       `bson:"indexes"`
-	Schema    *CollectionSchema `bson:"schema,omitempty"`
+	ID           uint32            `bson:"id"`
+	Name         string            `bson:"name"`
+	CreatedAt    time.Time         `bson:"created_at"`
+	NextIdxID    uint32            `bson:"next_idx_id"`
+	NextRollupID uint32            `bson:"next_rollup_id,omitempty"`
+	Indexes      []IndexSpec       `bson:"indexes"`
+	Rollups      []RollupSpec      `bson:"rollups,omitempty"`
+	Schema       *CollectionSchema `bson:"schema,omitempty"`
 }
 
 // IndexStats holds persisted optimizer statistics computed by ANALYZE.
@@ -301,6 +332,13 @@ type DataStore interface {
 	EstimateFullTextPostings(ctx context.Context, spec IndexSpec, query string) ([]string, uint64, error)
 	SearchFullText(ctx context.Context, opts TextSearchOptions) ([]TextSearchHit, TextSearchStats, error)
 	SearchVector(ctx context.Context, opts VectorSearchOptions) ([]VectorSearchHit, VectorSearchStats, error)
+
+	// Native Incremental Rollups (NSRollup = 0x08)
+	CreateRollup(ctx context.Context, spec RollupSpec) (RollupSpec, error)
+	DeleteRollup(name string) error
+	ListRollups() []RollupSpec
+	GetRollupByName(name string) (RollupSpec, bool)
+	QueryRollup(ctx context.Context, name string) ([]bson.M, RollupSpec, error)
 }
 
 // Re-export helpers so internal/handler does not need to import storage directly for basic queries.

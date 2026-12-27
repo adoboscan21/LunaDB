@@ -112,8 +112,9 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 		return true
 	}
 
+	watchConn := h.detachBufferedConn(conn)
 	// Clear read deadline and monitor client EOF/disconnect asynchronously so closed sockets exit immediately.
-	_ = conn.SetReadDeadline(time.Time{})
+	_ = watchConn.SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -121,7 +122,7 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 	go func() {
 		defer close(clientDone)
 		var b [1]byte
-		_, _ = conn.Read(b[:])
+		_, _ = watchConn.Read(b[:])
 		cancel()
 	}()
 

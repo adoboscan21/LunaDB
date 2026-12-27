@@ -274,7 +274,7 @@ func (g *Gateway) withCORS(next http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Add("Vary", "Origin")
 			}
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Last-Event-ID, Cache-Control, X-LunaDB-Endpoint, X-LunaDB-Read-Preference, X-LunaDB-Min-LSN")
 			w.Header().Set("Access-Control-Expose-Headers", "X-LunaDB-LSN, X-LunaDB-Resume-Token, X-LunaDB-Read-Source")
 			w.Header().Set("Access-Control-Max-Age", "600")
@@ -1881,11 +1881,15 @@ func (g *Gateway) handleCollectionMGet(w http.ResponseWriter, r *http.Request, c
 }
 
 // handleCollectionsREST handles:
-//   - POST  /v1/collections/{collection}/mget
-//   - PATCH /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true)
+//   - POST   /v1/collections/{collection}/mget
+//   - POST   /v1/collections/{collection}/rollups
+//   - GET    /v1/collections/{collection}/rollups
+//   - DELETE /v1/collections/{collection}/rollups/{name}
+//   - POST   /v1/collections/{collection}/rollups/{name}/query
+//   - PATCH  /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true)
 func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/v1/collections/")
-	parts := strings.SplitN(rel, "/", 3)
+	parts := strings.SplitN(rel, "/", 4)
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "mget" {
 		colName, cErr := url.PathUnescape(parts[0])
 		if cErr != nil || colName == "" {
@@ -1893,6 +1897,15 @@ func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		g.handleCollectionMGet(w, r, colName)
+		return
+	}
+	if len(parts) >= 2 && parts[0] != "" && parts[1] == "rollups" {
+		colName, cErr := url.PathUnescape(parts[0])
+		if cErr != nil || colName == "" {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid collection name in URL path", false)
+			return
+		}
+		g.handleCollectionRollupsREST(w, r, colName, parts[2:])
 		return
 	}
 	if r.Method != http.MethodPatch {
@@ -1961,4 +1974,195 @@ func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	g.executeMutateOverUpstream(w, r, pool, creds, colName, docKey, updateMap, condMap, upsert, returnDoc)
+}
+
+func (g *Gateway) handleCollectionRollupsREST(w http.ResponseWriter, r *http.Request, colName string, tail []string) {
+	if g.isClientAuthRateLimited(r) {
+		w.Header().Set("Retry-After", "5")
+		writeErrorJSON(w, http.StatusTooManyRequests, protocol.ErrCodeRateLimited, "too many failed authentication attempts from client IP", true)
+		return
+	}
+	creds, err := parseAuthHeader(r)
+	if err != nil {
+		if errors.Is(err, errRootForbiddenHTTP) {
+			writeErrorJSON(w, http.StatusForbidden, "ERR_UNAUTHORIZED", err.Error(), false)
+			return
+		}
+		writeErrorJSON(w, http.StatusUnauthorized, protocol.ErrCodeAuthInvalid, err.Error(), false)
+		return
+	}
+
+	// POST /v1/collections/{col}/rollups | GET /v1/collections/{col}/rollups
+	if len(tail) == 0 || (len(tail) == 1 && tail[0] == "") {
+		pool, ok := g.acquireUpstreamPool(w, r)
+		if !ok {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			resp, execErr := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+				return protocol.WriteRollupListCommand(wr, colName)
+			})
+			if execErr != nil {
+				writeTransportErrHTTP(w, execErr)
+				return
+			}
+			if resp.Status != protocol.StatusOk {
+				writeUpstreamStatusHTTP(w, resp)
+				return
+			}
+			var wire struct {
+				Rollups []bson.M `bson:"rollups"`
+			}
+			if len(resp.Data) > 0 {
+				_ = bson.Unmarshal(resp.Data, &wire)
+			}
+			if wire.Rollups == nil {
+				wire.Rollups = []bson.M{}
+			}
+			writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "rollups": wire.Rollups})
+		case http.MethodPost:
+			var specMap map[string]any
+			if dErr := g.decodeBody(r, &specMap); dErr != nil {
+				writeDecodeError(w, dErr, "invalid rollup spec payload")
+				return
+			}
+			specBytes, mErr := bson.Marshal(normalizeMap(specMap))
+			if mErr != nil {
+				writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", mErr.Error(), false)
+				return
+			}
+			resp, execErr := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+				return protocol.WriteRollupCreateCommand(wr, colName, specBytes)
+			})
+			if execErr != nil {
+				writeTransportErrHTTP(w, execErr)
+				return
+			}
+			if resp.Status != protocol.StatusOk {
+				writeUpstreamStatusHTTP(w, resp)
+				return
+			}
+			var created bson.M
+			if len(resp.Data) > 0 {
+				_ = bson.Unmarshal(resp.Data, &created)
+			}
+			writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "rollup": created})
+		default:
+			writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "GET or POST required", false)
+		}
+		return
+	}
+
+	rollupName, nErr := url.PathUnescape(tail[0])
+	if nErr != nil || rollupName == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid rollup name in URL path", false)
+		return
+	}
+
+	// DELETE /v1/collections/{col}/rollups/{name}
+	if len(tail) == 1 {
+		if r.Method != http.MethodDelete {
+			writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "DELETE required", false)
+			return
+		}
+		pool, ok := g.acquireUpstreamPool(w, r)
+		if !ok {
+			return
+		}
+		resp, execErr := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+			return protocol.WriteRollupDeleteCommand(wr, colName, rollupName)
+		})
+		if execErr != nil {
+			writeTransportErrHTTP(w, execErr)
+			return
+		}
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
+	// POST /v1/collections/{col}/rollups/{name}/query
+	if len(tail) == 2 && tail[1] == "query" {
+		if r.Method != http.MethodPost {
+			writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
+			return
+		}
+		var qMap map[string]any
+		if r.Body != nil && r.ContentLength != 0 {
+			if dErr := g.decodeBody(r, &qMap); dErr != nil {
+				writeDecodeError(w, dErr, "invalid rollup query payload")
+				return
+			}
+		}
+		qMap = normalizeMap(qMap)
+		if qMap == nil {
+			qMap = map[string]any{}
+		}
+		rpStr, _ := qMap["read_preference"].(string)
+		preferRep, minLSN := extractCausalReadOptions(r, nil, rpStr, parseUint64Any(qMap["min_lsn"]))
+		if minLSN > 0 {
+			qMap["min_lsn"] = minLSN
+		}
+		qBytes, mErr := bson.Marshal(qMap)
+		if mErr != nil {
+			writeErrorJSON(w, http.StatusBadRequest, "ERR_BAD_REQUEST", mErr.Error(), false)
+			return
+		}
+		repPool, _, primPool, primEpID, ok := g.acquireReadPools(w, r, preferRep, minLSN)
+		if !ok {
+			return
+		}
+		targetPool := primPool
+		readSource := "primary"
+		if preferRep && repPool != nil {
+			targetPool = repPool
+			readSource = "replica"
+		}
+		resp, execErr := targetPool.Exec(r.Context(), creds, func(wr io.Writer) error {
+			return protocol.WriteRollupQueryCommand(wr, colName, rollupName, qBytes)
+		})
+		if targetPool == repPool && shouldFallbackReplicaReadToPrimary(resp, execErr) && primPool != nil {
+			if primEpID != "" {
+				setMeteredEndpointID(w, primEpID)
+			}
+			readSource = "primary"
+			resp, execErr = primPool.Exec(r.Context(), creds, func(wr io.Writer) error {
+				return protocol.WriteRollupQueryCommand(wr, colName, rollupName, qBytes)
+			})
+		}
+		if execErr != nil {
+			if errors.Is(execErr, ErrUpstreamAuthFailed) {
+				g.recordClientAuthOutcome(r, true)
+			}
+			writeTransportErrHTTP(w, execErr)
+			return
+		}
+		g.recordClientAuthOutcome(r, false)
+		if resp.Status != protocol.StatusOk {
+			writeUpstreamStatusHTTP(w, resp)
+			return
+		}
+		if preferRep {
+			w.Header().Set("X-LunaDB-Read-Source", readSource)
+		}
+		var env bson.M
+		if len(resp.Data) > 0 {
+			if uErr := bson.Unmarshal(resp.Data, &env); uErr != nil {
+				writeErrorJSON(w, http.StatusBadGateway, "ERR_UPSTREAM_DECODE", "failed to decode rollup query response", false)
+				return
+			}
+		}
+		results := env["results"]
+		if results == nil {
+			results = []any{}
+		}
+		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "results": results})
+		return
+	}
+
+	writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "unknown rollup route", false)
 }

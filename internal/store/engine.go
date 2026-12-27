@@ -1376,8 +1376,9 @@ type TrackedBatch struct {
 	skipFencing   bool
 	replOps       []ReplOp
 	assignedLSN   uint64
-	pendingMerges map[string][]int64
-	vecWrites     map[string][]byte // nil slice means deleted/evicted
+	pendingMerges       map[string][]int64
+	pendingRollupMerges map[string]*rollupMergeState
+	vecWrites           map[string][]byte // nil slice means deleted/evicted
 	vecClearAll   bool
 	docKeys       []string
 	docClearCols  []uint32
@@ -1468,6 +1469,11 @@ func (tb *TrackedBatch) Set(key, val []byte) error {
 	return nil
 }
 
+type rollupMergeState struct {
+	count int64
+	lanes []rollupMetricLane
+}
+
 func (tb *TrackedBatch) Merge(key, val []byte) error {
 	// Coalesce associative int64 BM25 statistics merges ([0x06][colID][idxID]['s']...) per batch
 	// so bulk SetMany / CreateIndexEx commits write 1 Merge per unique stats key instead of N!
@@ -1489,6 +1495,33 @@ func (tb *TrackedBatch) Merge(key, val []byte) error {
 		tb.pendingMerges[kStr] = acc
 		return nil
 	}
+	// Coalesce associative int128 micro-unit rollup merges ([0x08][colID][rollupID]['r']...) per batch!
+	if len(key) >= 10 && key[0] == storage.NSRollup && key[9] == 'r' && len(val) >= 8 && (len(val)-8)%24 == 0 && len(val) <= 8+MaxRollupMetrics*24 {
+		if tb.pendingRollupMerges == nil {
+			tb.pendingRollupMerges = make(map[string]*rollupMergeState, 16)
+		}
+		kStr := string(key)
+		st := tb.pendingRollupMerges[kStr]
+		if st == nil {
+			st = &rollupMergeState{}
+			tb.pendingRollupMerges[kStr] = st
+		}
+		st.count += int64(binary.LittleEndian.Uint64(val[0:8]))
+		n := (len(val) - 8) / 24
+		if len(st.lanes) < n {
+			grown := make([]rollupMetricLane, n)
+			copy(grown, st.lanes)
+			st.lanes = grown
+		}
+		for i := 0; i < n; i++ {
+			off := 8 + i*24
+			st.lanes[i].nonNull += int64(binary.LittleEndian.Uint64(val[off : off+8]))
+			opLo := binary.LittleEndian.Uint64(val[off+8 : off+16])
+			opHi := int64(binary.LittleEndian.Uint64(val[off+16 : off+24]))
+			st.lanes[i].sumLo, st.lanes[i].sumHi = addInt128(st.lanes[i].sumLo, st.lanes[i].sumHi, opLo, opHi)
+		}
+		return nil
+	}
 	if err := tb.batch.Merge(key, val); err != nil {
 		return err
 	}
@@ -1501,39 +1534,60 @@ func (tb *TrackedBatch) Merge(key, val []byte) error {
 }
 
 func (tb *TrackedBatch) flushPendingMerges() error {
-	if len(tb.pendingMerges) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(tb.pendingMerges))
-	for k := range tb.pendingMerges {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, kStr := range keys {
-		acc := tb.pendingMerges[kStr]
-		nonZero := false
-		for _, v := range acc {
-			if v != 0 {
-				nonZero = true
-				break
+	if len(tb.pendingMerges) > 0 {
+		keys := make([]string, 0, len(tb.pendingMerges))
+		for k := range tb.pendingMerges {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, kStr := range keys {
+			acc := tb.pendingMerges[kStr]
+			nonZero := false
+			for _, v := range acc {
+				if v != 0 {
+					nonZero = true
+					break
+				}
+			}
+			if !nonZero {
+				continue
+			}
+			valBytes := make([]byte, len(acc)*8)
+			for i, v := range acc {
+				binary.LittleEndian.PutUint64(valBytes[i*8:(i+1)*8], uint64(v))
+			}
+			kBytes := []byte(kStr)
+			if err := tb.batch.Merge(kBytes, valBytes); err != nil {
+				return err
+			}
+			if tb.track {
+				tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpMerge, Key: kBytes, Value: valBytes})
 			}
 		}
-		if !nonZero {
-			continue
-		}
-		valBytes := make([]byte, len(acc)*8)
-		for i, v := range acc {
-			binary.LittleEndian.PutUint64(valBytes[i*8:(i+1)*8], uint64(v))
-		}
-		kBytes := []byte(kStr)
-		if err := tb.batch.Merge(kBytes, valBytes); err != nil {
-			return err
-		}
-		if tb.track {
-			tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpMerge, Key: kBytes, Value: valBytes})
-		}
+		clear(tb.pendingMerges)
 	}
-	clear(tb.pendingMerges)
+	if len(tb.pendingRollupMerges) > 0 {
+		keys := make([]string, 0, len(tb.pendingRollupMerges))
+		for k := range tb.pendingRollupMerges {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, kStr := range keys {
+			st := tb.pendingRollupMerges[kStr]
+			if st == nil || isZeroRollupDelta(st.count, st.lanes) {
+				continue
+			}
+			valBytes := encodeRollupDelta(st.count, st.lanes)
+			kBytes := []byte(kStr)
+			if err := tb.batch.Merge(kBytes, valBytes); err != nil {
+				return err
+			}
+			if tb.track {
+				tb.replOps = append(tb.replOps, ReplOp{Kind: ReplOpMerge, Key: kBytes, Value: valBytes})
+			}
+		}
+		clear(tb.pendingRollupMerges)
+	}
 	return nil
 }
 
@@ -1566,6 +1620,9 @@ func (tb *TrackedBatch) Delete(key []byte) error {
 	if len(tb.pendingMerges) > 0 {
 		delete(tb.pendingMerges, string(key))
 	}
+	if len(tb.pendingRollupMerges) > 0 {
+		delete(tb.pendingRollupMerges, string(key))
+	}
 	if err := tb.batch.Delete(key); err != nil {
 		return err
 	}
@@ -1584,6 +1641,14 @@ func (tb *TrackedBatch) DeleteRange(start, end []byte) error {
 			kb := []byte(k)
 			if bytes.Compare(kb, start) >= 0 && (len(end) == 0 || bytes.Compare(kb, end) < 0) {
 				delete(tb.pendingMerges, k)
+			}
+		}
+	}
+	if len(tb.pendingRollupMerges) > 0 {
+		for k := range tb.pendingRollupMerges {
+			kb := []byte(k)
+			if bytes.Compare(kb, start) >= 0 && (len(end) == 0 || bytes.Compare(kb, end) < 0) {
+				delete(tb.pendingRollupMerges, k)
 			}
 		}
 	}

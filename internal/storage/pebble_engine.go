@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -929,8 +930,64 @@ func (m *int64LaneValueMerger) Finish(includesBase bool) ([]byte, io.Closer, err
 	return out, nil, nil
 }
 
+// --- Associative signed 128-bit micro-unit lane ValueMerger for NSRollup (0x08 / 'r') ---
+
+type rollupLaneDelta struct {
+	nonNull int64
+	sumLo   uint64
+	sumHi   int64
+}
+
+type rollupLaneValueMerger struct {
+	count int64
+	lanes []rollupLaneDelta
+}
+
+func (m *rollupLaneValueMerger) apply(operand []byte) error {
+	if len(operand) == 0 {
+		return nil
+	}
+	if len(operand) < 8 || (len(operand)-8)%24 != 0 || len(operand) > 8+32*24 {
+		return fmt.Errorf("lunadb.v2 merger: invalid rollup int128 lane operand length %d", len(operand))
+	}
+	m.count += int64(binary.LittleEndian.Uint64(operand[0:8]))
+	n := (len(operand) - 8) / 24
+	if len(m.lanes) < n {
+		grown := make([]rollupLaneDelta, n)
+		copy(grown, m.lanes)
+		m.lanes = grown
+	}
+	for i := 0; i < n; i++ {
+		off := 8 + i*24
+		nn := int64(binary.LittleEndian.Uint64(operand[off : off+8]))
+		opLo := binary.LittleEndian.Uint64(operand[off+8 : off+16])
+		opHi := int64(binary.LittleEndian.Uint64(operand[off+16 : off+24]))
+		m.lanes[i].nonNull += nn
+		lo, carry := bits.Add64(m.lanes[i].sumLo, opLo, 0)
+		m.lanes[i].sumLo = lo
+		m.lanes[i].sumHi += opHi + int64(carry)
+	}
+	return nil
+}
+
+func (m *rollupLaneValueMerger) MergeNewer(value []byte) error { return m.apply(value) }
+func (m *rollupLaneValueMerger) MergeOlder(value []byte) error { return m.apply(value) }
+
+func (m *rollupLaneValueMerger) Finish(includesBase bool) ([]byte, io.Closer, error) {
+	_ = includesBase
+	out := make([]byte, 8+len(m.lanes)*24)
+	binary.LittleEndian.PutUint64(out[0:8], uint64(m.count))
+	for i, l := range m.lanes {
+		off := 8 + i*24
+		binary.LittleEndian.PutUint64(out[off:off+8], uint64(l.nonNull))
+		binary.LittleEndian.PutUint64(out[off+8:off+16], l.sumLo)
+		binary.LittleEndian.PutUint64(out[off+16:off+24], uint64(l.sumHi))
+	}
+	return out, nil, nil
+}
+
 // NewLunaDBMerger constructs the associative Pebble Merger preserving DefaultMerger SSTable compatibility
-// while atomically summing NSFullText (0x06/'s') int64 statistics lanes without cross-doc lock contention.
+// while atomically summing NSFullText (0x06/'s') int64 stats and NSRollup (0x08/'r') int128 micro-unit lanes.
 func NewLunaDBMerger() *pebble.Merger {
 	def := pebble.DefaultMerger
 	return &pebble.Merger{
@@ -938,6 +995,13 @@ func NewLunaDBMerger() *pebble.Merger {
 		Merge: func(key, value []byte) (pebble.ValueMerger, error) {
 			if len(key) >= 10 && key[0] == NSFullText && key[9] == 's' {
 				vm := &int64LaneValueMerger{}
+				if err := vm.apply(value); err != nil {
+					return nil, err
+				}
+				return vm, nil
+			}
+			if len(key) >= 10 && key[0] == NSRollup && key[9] == 'r' {
+				vm := &rollupLaneValueMerger{}
 				if err := vm.apply(value); err != nil {
 					return nil, err
 				}
