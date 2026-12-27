@@ -363,10 +363,20 @@ func leafListContainsExact(leaves []map[string]any, field, op string, val any) b
 	return false
 }
 
-// isProjectionCoveredByIndex checks if all projected fields exist in {_id} U spec.Fields U spec.Include.
-// Requires len(spec.Include) > 0 so CoveringBSON preserves exact BSON types for all fields!
-func isProjectionCoveredByIndex(spec store.IndexSpec, projection []string) bool {
-	if len(projection) == 0 || len(spec.Include) == 0 {
+func (h *ConnectionHandler) hasDirtyTxCollection(collectionName string) bool {
+	if h == nil || h.CurrentTransactionID == "" || h.TransactionManager == nil {
+		return false
+	}
+	for _, col := range h.TransactionManager.WriteSetCollections(h.CurrentTransactionID) {
+		if col == collectionName {
+			return true
+		}
+	}
+	return false
+}
+
+func areFieldsCoveredByIndex(spec store.IndexSpec, fields []string, requireCoveringBSON bool) bool {
+	if requireCoveringBSON && len(spec.Include) == 0 {
 		return false
 	}
 	avail := make(map[string]struct{}, 1+len(spec.Fields)+len(spec.Include))
@@ -377,12 +387,137 @@ func isProjectionCoveredByIndex(spec store.IndexSpec, projection []string) bool 
 	for _, inc := range spec.Include {
 		avail[inc] = struct{}{}
 	}
-	for _, p := range projection {
+	for _, p := range fields {
 		if _, ok := avail[p]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// isProjectionCoveredByIndex checks if all projected fields exist in {_id} U spec.Fields U spec.Include.
+// Requires len(spec.Include) > 0 so CoveringBSON preserves exact BSON types for all fields!
+func isProjectionCoveredByIndex(spec store.IndexSpec, projection []string) bool {
+	if len(projection) == 0 {
+		return false
+	}
+	return areFieldsCoveredByIndex(spec, projection, true)
+}
+
+func matchIndexFilterPrefix(
+	spec store.IndexSpec,
+	leaves []map[string]any,
+	canFlatten bool,
+	fullFilter map[string]any,
+) (eqPrefix []any, eqFields map[string]struct{}, rangeBounds orderRangeBounds, residual map[string]any, contradiction bool) {
+	consumed := make([]bool, len(leaves))
+	eqFields = make(map[string]struct{}, len(spec.Fields))
+
+	if canFlatten && len(leaves) > 0 {
+		// Step 1: match leftmost equality prefix
+		for _, fSpec := range spec.Fields {
+			foundEq := false
+			var eqVal any
+			for idx, leaf := range leaves {
+				if consumed[idx] {
+					continue
+				}
+				lf, _ := leaf["field"].(string)
+				lo, _ := leaf["op"].(string)
+				if lf != fSpec.Field {
+					continue
+				}
+				if lo == globalconst.OpEqual {
+					v := leaf["value"]
+					if v == nil {
+						v = store.IndexNull()
+					}
+					if len(storage.EncodeScalar(v, false)) == 0 {
+						continue
+					}
+					if !foundEq {
+						foundEq = true
+						eqVal = v
+					} else {
+						c, same := compareValuesSameCategory(eqVal, v)
+						if !same || c != 0 {
+							contradiction = true
+						}
+					}
+					consumed[idx] = true
+				} else if lo == globalconst.OpIsNull {
+					if !foundEq {
+						foundEq = true
+						eqVal = store.IndexNull()
+					} else if !storage.IsIndexNull(eqVal) {
+						contradiction = true
+					}
+					consumed[idx] = true
+				}
+			}
+			if !foundEq {
+				break
+			}
+			eqPrefix = append(eqPrefix, eqVal)
+			eqFields[fSpec.Field] = struct{}{}
+		}
+	}
+
+	// Step 2: optional range bounds on the next column spec.Fields[len(eqPrefix)]
+	rangeColIdx := len(eqPrefix)
+	if !contradiction && canFlatten && rangeColIdx < len(spec.Fields) {
+		rangeField := spec.Fields[rangeColIdx].Field
+		for idx, leaf := range leaves {
+			if consumed[idx] {
+				continue
+			}
+			if absorbLeafOrderBound(leaf, rangeField, &rangeBounds) {
+				consumed[idx] = true
+			}
+		}
+	}
+	if rangeBounds.empty {
+		contradiction = true
+	}
+
+	// Build residual filter from unconsumed clauses.
+	if !canFlatten {
+		residual = fullFilter
+	} else {
+		var rem []map[string]any
+		for idx, leaf := range leaves {
+			if !consumed[idx] {
+				rem = append(rem, leaf)
+			}
+		}
+		residual = rebuildResidualFilter(rem)
+	}
+	return eqPrefix, eqFields, rangeBounds, residual, contradiction
+}
+
+func rawValueToProjectedAny(rv bson.RawValue) any {
+	switch rv.Type {
+	case bsontype.Null, bsontype.Undefined:
+		return nil
+	case bsontype.String:
+		return rv.StringValue()
+	case bsontype.Int32:
+		return rv.Int32()
+	case bsontype.Int64:
+		return rv.Int64()
+	case bsontype.Double:
+		return rv.Double()
+	case bsontype.Boolean:
+		return rv.Boolean()
+	case bsontype.DateTime:
+		return rv.Time().UTC()
+	default:
+		var v any
+		if err := rv.Unmarshal(&v); err == nil {
+			return v
+		}
+		return nil
+	}
 }
 
 // planCompositeIndexScan evaluates all ready indexes on colStore and returns the optimal composite/covering/order plan.
@@ -399,6 +534,8 @@ func planCompositeIndexScan(
 		return nil, nil
 	}
 
+	dirtyTx := h != nil && h.hasDirtyTxCollection(colStore.CollectionName())
+	ttlFields := colStore.TTLFields()
 	leaves, canFlatten := flattenAndLeaves(query.Filter)
 	var best *compositeIndexPlan
 
@@ -413,93 +550,8 @@ func planCompositeIndexScan(
 			continue
 		}
 
-		// Track which leaf clauses are consumed by this index.
-		consumed := make([]bool, len(leaves))
-		var eqPrefix []any
-		eqFields := make(map[string]struct{}, len(spec.Fields))
-		contradiction := false
-
-		if canFlatten && len(leaves) > 0 {
-			// Step 1: match leftmost equality prefix
-			for _, fSpec := range spec.Fields {
-				foundEq := false
-				var eqVal any
-				for idx, leaf := range leaves {
-					if consumed[idx] {
-						continue
-					}
-					lf, _ := leaf["field"].(string)
-					lo, _ := leaf["op"].(string)
-					if lf != fSpec.Field {
-						continue
-					}
-					if lo == globalconst.OpEqual {
-						v := leaf["value"]
-						if v == nil {
-							v = store.IndexNull()
-						}
-						if len(storage.EncodeScalar(v, false)) == 0 {
-							continue
-						}
-						if !foundEq {
-							foundEq = true
-							eqVal = v
-						} else {
-							c, same := compareValuesSameCategory(eqVal, v)
-							if !same || c != 0 {
-								contradiction = true
-							}
-						}
-						consumed[idx] = true
-					} else if lo == globalconst.OpIsNull {
-						if !foundEq {
-							foundEq = true
-							eqVal = store.IndexNull()
-						} else if !storage.IsIndexNull(eqVal) {
-							contradiction = true
-						}
-						consumed[idx] = true
-					}
-				}
-				if !foundEq {
-					break
-				}
-				eqPrefix = append(eqPrefix, eqVal)
-				eqFields[fSpec.Field] = struct{}{}
-			}
-		}
-
-		// Step 2: optional range bounds on the next column spec.Fields[len(eqPrefix)]
-		var rangeBounds orderRangeBounds
+		eqPrefix, eqFields, rangeBounds, residual, contradiction := matchIndexFilterPrefix(spec, leaves, canFlatten, query.Filter)
 		rangeColIdx := len(eqPrefix)
-		if !contradiction && canFlatten && rangeColIdx < len(spec.Fields) {
-			rangeField := spec.Fields[rangeColIdx].Field
-			for idx, leaf := range leaves {
-				if consumed[idx] {
-					continue
-				}
-				if absorbLeafOrderBound(leaf, rangeField, &rangeBounds) {
-					consumed[idx] = true
-				}
-			}
-		}
-		if rangeBounds.empty {
-			contradiction = true
-		}
-
-		// Build residual filter from unconsumed clauses.
-		var residual map[string]any
-		if !canFlatten {
-			residual = query.Filter
-		} else {
-			var rem []map[string]any
-			for idx, leaf := range leaves {
-				if !consumed[idx] {
-					rem = append(rem, leaf)
-				}
-			}
-			residual = rebuildResidualFilter(rem)
-		}
 
 		// Step 3: verify whether index order satisfies query.OrderBy (forward or reverse scan!)
 		orderSatisfied := false
@@ -573,7 +625,11 @@ func planCompositeIndexScan(
 			}
 		}
 
-		isCovering := len(residual) == 0 && len(query.Lookups) == 0 && isProjectionCoveredByIndex(spec, query.Projection)
+		isCovering := !dirtyTx &&
+			len(residual) == 0 &&
+			len(query.Lookups) == 0 &&
+			isProjectionCoveredByIndex(spec, query.Projection) &&
+			(len(ttlFields) == 0 || areFieldsCoveredByIndex(spec, ttlFields, true))
 
 		// Score candidate plans:
 		//  +1000 per equality prefix column
@@ -677,6 +733,13 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		hasMore := false
 		var memErr error
 
+		parsedProj := make([][]string, len(query.Projection))
+		for i, fieldPath := range query.Projection {
+			parsedProj[i] = strings.Split(fieldPath, ".")
+		}
+		hasTTL := len(colStore.TTLFields()) > 0
+		scanNow := time.Now().UTC()
+
 		scanErr := colStore.StreamByIndexEx(
 			budget.ctx,
 			plan.Spec,
@@ -698,6 +761,9 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 					}
 					seenKeys[row.DocID] = struct{}{}
 				}
+				if hasTTL && len(row.CoveringBSON) > 0 && colStore.IsPayloadExpiredTTL(row.CoveringBSON, scanNow) {
+					return true
+				}
 				matchCount++
 				if matchCount <= offset {
 					return true
@@ -706,17 +772,24 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 					hasMore = true
 					return false
 				}
-				var fullCov bson.M
-				if len(row.CoveringBSON) > 0 {
-					_ = bson.Unmarshal(row.CoveringBSON, &fullCov)
-				}
-				if fullCov == nil {
-					fullCov = bson.M{globalconst.ID: row.DocID}
-				}
 				projDoc := make(bson.M, len(query.Projection))
-				for _, fieldPath := range query.Projection {
-					if val, ok := getNestedValue(fullCov, fieldPath); ok {
-						setNestedValue(projDoc, fieldPath, val)
+				if len(row.CoveringBSON) > 0 {
+					rawCov := bson.Raw(row.CoveringBSON)
+					for i, fieldPath := range query.Projection {
+						rv, lErr := rawCov.LookupErr(parsedProj[i]...)
+						if lErr != nil {
+							if fieldPath == globalconst.ID {
+								projDoc[globalconst.ID] = row.DocID
+							}
+							continue
+						}
+						setNestedValue(projDoc, fieldPath, rawValueToProjectedAny(rv))
+					}
+				} else {
+					for _, fieldPath := range query.Projection {
+						if fieldPath == globalconst.ID {
+							projDoc[globalconst.ID] = row.DocID
+						}
 					}
 				}
 				projectedDocs = append(projectedDocs, projDoc)
@@ -1391,164 +1464,6 @@ func (s *externalSorter) Finalize(offset int, limit *int) ([]bson.Raw, error) {
 		out = []bson.Raw{}
 	}
 	return out, nil
-}
-
-// =========================================================================
-// LOCK-FREE PARALLEL GROUP BY (ZERO MUTEXES DURING PEBBLE SCAN!)
-// =========================================================================
-
-func mergeAggAccumulator(dst, src *aggAccumulator, numOps int) {
-	for i := 0; i < numOps; i++ {
-		dst.NonNullCount[i] += src.NonNullCount[i]
-		if src.NumericCount[i] > 0 {
-			if dst.NumericCount[i] == 0 {
-				dst.Mins[i] = src.Mins[i]
-				dst.Maxs[i] = src.Maxs[i]
-			} else {
-				if src.Mins[i] < dst.Mins[i] {
-					dst.Mins[i] = src.Mins[i]
-				}
-				if src.Maxs[i] > dst.Maxs[i] {
-					dst.Maxs[i] = src.Maxs[i]
-				}
-			}
-			dst.NumericCount[i] += src.NumericCount[i]
-			dst.Sums[i] += src.Sums[i]
-		}
-	}
-}
-
-func (h *ConnectionHandler) streamAggregationsLockFree(budget *queryBudget, colStore store.DataStore, query *Query) ([]bson.M, error) {
-	ops, parsedGroupPaths, err := buildAggOps(query)
-	if err != nil {
-		return nil, err
-	}
-
-	memProfile := "default"
-	if eng := store.GetEngine(); eng != nil {
-		memProfile = eng.MemoryProfile()
-	}
-	maxWorkers := storage.ComputeParallelScanWorkers(memProfile, runtime.GOMAXPROCS(0))
-	// Pre-allocate independent per-worker maps & reusable scratch buffers -> ZERO lock contention and ZERO workerID collision!
-	workerMaps := make([]map[string]*aggAccumulator, maxWorkers)
-	workerBufs := make([][]byte, maxWorkers)
-	workerRawVals := make([][]bson.RawValue, maxWorkers)
-	workerRawFound := make([][]bool, maxWorkers)
-	for i := 0; i < maxWorkers; i++ {
-		workerMaps[i] = make(map[string]*aggAccumulator, 64)
-		workerBufs[i] = make([]byte, 0, 128)
-		if len(parsedGroupPaths) > 0 {
-			workerRawVals[i] = make([]bson.RawValue, len(parsedGroupPaths))
-			workerRawFound[i] = make([]bool, len(parsedGroupPaths))
-		}
-	}
-
-	var budgetErr atomic.Value
-	ctx, cancel := context.WithCancel(budget.ctx)
-	defer cancel()
-
-	scanErr := colStore.StreamAllValuesParallelContext(ctx, maxWorkers, func(workerID int, vBytes []byte) bool {
-		item := bson.Raw(vBytes)
-		keyBuf := workerBufs[workerID][:0]
-
-		if len(parsedGroupPaths) == 0 {
-			keyBuf = append(keyBuf, "_no_group_"...)
-		} else {
-			rawVals := workerRawVals[workerID]
-			rawFound := workerRawFound[workerID]
-			for i := range parsedGroupPaths {
-				gv, lookErr := item.LookupErr(parsedGroupPaths[i]...)
-				if lookErr != nil {
-					keyBuf = append(keyBuf, byte(catNil))
-					rawFound[i] = false
-				} else {
-					keyBuf = appendCanonicalGroupKeyOnly(keyBuf, gv)
-					rawVals[i] = gv
-					rawFound[i] = true
-				}
-			}
-		}
-		workerBufs[workerID] = keyBuf
-
-		groups := workerMaps[workerID]
-		// Zero-allocation Go compiler map lookup optimization via string(keyBuf)
-		acc, exists := groups[string(keyBuf)]
-		if !exists {
-			if err := budget.AddMem(int64(len(keyBuf) + 128 + len(ops)*40)); err != nil {
-				budgetErr.CompareAndSwap(nil, err)
-				cancel()
-				return false
-			}
-			var groupVals []any
-			if len(parsedGroupPaths) > 0 {
-				groupVals = make([]any, len(parsedGroupPaths))
-				rawVals := workerRawVals[workerID]
-				rawFound := workerRawFound[workerID]
-				for i := range parsedGroupPaths {
-					if rawFound[i] {
-						groupVals[i] = extractGroupDisplayValue(rawVals[i])
-					} else {
-						groupVals[i] = nil
-					}
-				}
-			}
-			groupKeyOwned := string(keyBuf)
-			acc = &aggAccumulator{
-				GroupValues:  groupVals,
-				NonNullCount: make([]int, len(ops)),
-				NumericCount: make([]int, len(ops)),
-				Sums:         make([]float64, len(ops)),
-				Mins:         make([]float64, len(ops)),
-				Maxs:         make([]float64, len(ops)),
-			}
-			groups[groupKeyOwned] = acc
-		}
-		accumulateDocIntoGroup(acc, item, ops)
-		return true
-	})
-
-	if v := budgetErr.Load(); v != nil {
-		return nil, v.(error)
-	}
-	if scanErr != nil {
-		if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
-			return nil, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
-		}
-		return nil, scanErr
-	}
-
-	// Single-threaded O(workers * groups) final merge (zero contention!)
-	merged := workerMaps[0]
-	for w := 1; w < maxWorkers; w++ {
-		for k, srcAcc := range workerMaps[w] {
-			if dstAcc, ok := merged[k]; ok {
-				mergeAggAccumulator(dstAcc, srcAcc, len(ops))
-			} else {
-				merged[k] = srcAcc
-			}
-		}
-	}
-
-	var havingEvaluator func(bson.Raw) bool
-	if len(query.Having) > 0 {
-		havingEvaluator = h.compileFilter(query.Having)
-	}
-
-	aggregatedResults := make([]bson.M, 0, len(merged))
-	for _, acc := range merged {
-		resultRow := finalizeAccumulatorRow(acc, query.GroupBy, ops)
-		if havingEvaluator != nil {
-			rowBytes, mErr := bson.Marshal(resultRow)
-			if mErr != nil {
-				return nil, mErr
-			}
-			if !havingEvaluator(bson.Raw(rowBytes)) {
-				continue
-			}
-		}
-		aggregatedResults = append(aggregatedResults, resultRow)
-	}
-	return aggregatedResults, nil
 }
 
 // logSlowQuery logs queries exceeding LUNADB_SLOW_QUERY_THRESHOLD without exposing sensitive payloads.

@@ -285,10 +285,12 @@ type DataStore interface {
 	StreamByIndexRange(field string, low, high any, lowInclusive, highInclusive bool, descending bool, callback func(key string) bool) bool
 	StreamByIndexRangeContext(ctx context.Context, field string, low, high any, lowInclusive, highInclusive bool, descending bool, callback func(key string) bool) (bool, error)
 	StreamByIndexEx(ctx context.Context, spec IndexSpec, eqPrefix []any, low, high any, lowInc, highInc bool, descending bool, afterKey []byte, callback func(row IndexScanRow) bool) error
+	StreamByIndexExWithSnapshot(ctx context.Context, snap storage.Snapshot, spec IndexSpec, eqPrefix []any, low, high any, lowInc, highInc bool, descending bool, afterKey []byte, callback func(row IndexScanRow) bool) error
+	TTLFields() []string
+	IsPayloadExpiredTTL(raw []byte, now time.Time) bool
 
 	// Index-Only Aggregations & Optimizer Cardinality Estimates
 	GetDistinctValues(field string) ([]any, bool)
-	GetGroupedCount(field string) (map[any]int, bool)
 	IndexCount(field string, value any) int
 	IndexRangeCount(field string, low, high any, lowInclusive, highInclusive bool) int
 	IndexPrefixCICount(field string, prefix string) int

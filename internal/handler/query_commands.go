@@ -632,34 +632,14 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 		}
 	}
 
-	// 2. INDEX-ONLY SCAN: GROUP BY simple con solo COUNT(*)
-	if len(query.GroupBy) == 1 && !strings.Contains(query.GroupBy[0], ".") && len(query.Filter) == 0 && len(query.Having) == 0 {
-		isOnlyCountStar := len(query.Aggregations) > 0
-		for _, agg := range query.Aggregations {
-			if agg.Func != globalconst.AggCount || agg.Field != "*" {
-				isOnlyCountStar = false
-				break
-			}
-		}
-		if isOnlyCountStar {
-			if groupedCounts, ok := colStore.GetGroupedCount(query.GroupBy[0]); ok {
-				results := make([]bson.M, 0, len(groupedCounts))
-				for val, count := range groupedCounts {
-					row := bson.M{query.GroupBy[0]: val}
-					for aggName := range query.Aggregations {
-						row[aggName] = count
-					}
-					results = append(results, row)
-				}
-				return applyAggregatedPostProcessing(results, query), "", nil
-			}
-		}
-	}
+	// Memoizador de cardinalidad por consulta usando la identidad real del mapa (uintptr) para evitar escaneos redundantes (P2-03).
+	cardCache := make(map[uintptr]int)
+	const maxInt = int(^uint(0) >> 1)
 
-	// 3. LOCK-FREE PARALLEL STREAMING AGGREGATION (zero mutexes during Pebble scan!)
-	isPureAggregation := len(query.Filter) == 0 && len(query.Lookups) == 0 && len(query.Projection) == 0 &&
-		(len(query.Aggregations) > 0 || len(query.GroupBy) > 0) && query.Distinct == "" && !query.Count
-	if isPureAggregation {
+	// 2. UNIFIED ZERO-COPY STREAMING AGGREGATION & COVERING GROUP BY (O(1) RAM when prefix-ordered!)
+	isGroupOrAgg := (len(query.Aggregations) > 0 || len(query.GroupBy) > 0) &&
+		len(query.Lookups) == 0 && len(query.Projection) == 0 && query.Distinct == "" && !query.Count
+	if isGroupOrAgg {
 		if eng := store.GetEngine(); eng != nil {
 			releaseAnalytical, semErr := eng.AcquireAnalyticalScan(budget.ctx)
 			if semErr != nil {
@@ -667,16 +647,44 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 			}
 			defer releaseAnalytical()
 		}
-		rows, err := h.streamAggregationsLockFree(budget, colStore, query)
+		if aggPlan := planCompositeAggIndexScan(h, colStore, query); aggPlan != nil {
+			rows, err := h.executeCompositeAggIndexPlan(budget, colStore, query, aggPlan)
+			if err != nil {
+				return nil, "", err
+			}
+			return rows, "", nil
+		}
+		if len(query.Filter) == 0 {
+			rows, err := h.streamAggregationsParallel(budget, colStore, query, nil)
+			if err != nil {
+				return nil, "", err
+			}
+			return rows, "", nil
+		}
+		candidateKeys, usedIndex, remainingFilter, candErr := h.findCandidateKeysFromFilterContext(budget.ctx, colStore, query.Filter, cardCache)
+		if candErr != nil {
+			if errors.Is(candErr, context.DeadlineExceeded) || errors.Is(candErr, context.Canceled) {
+				return nil, "", fmt.Errorf("%w: %v", store.ErrTimeout, candErr)
+			}
+			return nil, "", candErr
+		}
+		var evalFn func(bson.Raw) bool
+		if len(remainingFilter) > 0 {
+			evalFn = h.compileFilter(remainingFilter)
+		}
+		if usedIndex {
+			rows, err := h.streamAggregationsIndexed(budget, colStore, query, candidateKeys, evalFn)
+			if err != nil {
+				return nil, "", err
+			}
+			return rows, "", nil
+		}
+		rows, err := h.streamAggregationsParallel(budget, colStore, query, evalFn)
 		if err != nil {
 			return nil, "", err
 		}
-		return applyAggregatedPostProcessing(rows, query), "", nil
+		return rows, "", nil
 	}
-
-	// Memoizador de cardinalidad por consulta usando la identidad real del mapa (uintptr) para evitar escaneos redundantes (P2-03).
-	cardCache := make(map[uintptr]int)
-	const maxInt = int(^uint(0) >> 1)
 
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
 	if isAggregationOrCount {
@@ -1014,7 +1022,8 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 					if err != nil || rv.Type == bsontype.Null || rv.Type == bsontype.Undefined {
 						continue
 					}
-					keyBuf, val := appendCanonicalGroupValue(keyBuf[:0], rv)
+					keyBuf = appendCanonicalGroupKeyOnly(keyBuf[:0], rv)
+					val := extractGroupDisplayValue(rv)
 					if val == nil {
 						continue
 					}
@@ -1030,15 +1039,6 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 			// COUNT(*)
 			if query.Count && len(query.Aggregations) == 0 && len(query.GroupBy) == 0 {
 				return bson.M{globalconst.AggCount: len(finalRawResults)}, "", nil
-			}
-
-			// Agregaciones / GROUP BY filtrados
-			if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
-				rows, err := h.performRawAggregations(budget, finalRawResults, query)
-				if err != nil {
-					return nil, "", err
-				}
-				return applyAggregatedPostProcessing(rows, query), "", nil
 			}
 
 			// Ordenamiento (en RAM o External K-Way Merge Sort si allow_disk_use=true) y paginación
@@ -2506,22 +2506,6 @@ func sortRawResults(results []SortItem, orderBy []OrderByClause) {
 // AGGREGATIONS & CANONICAL COLLISION-FREE GROUPING (P1-04, P2-11)
 // =========================================================
 
-type aggOp struct {
-	Alias      string
-	Func       string
-	Field      string
-	ParsedPath []string
-}
-
-type aggAccumulator struct {
-	GroupValues  []any
-	NonNullCount []int
-	NumericCount []int
-	Sums         []float64
-	Mins         []float64
-	Maxs         []float64
-}
-
 // appendCanonicalGroupKeyOnly appends the exact canonical group key bytes for val into buf
 // with ZERO heap allocations (no string conversion or boxing), enabling zero-alloc map lookups.
 func appendCanonicalGroupKeyOnly(buf []byte, val bson.RawValue) []byte {
@@ -2618,12 +2602,6 @@ func extractGroupDisplayValue(val bson.RawValue) any {
 	}
 }
 
-// appendCanonicalGroupValue serializes a bson.RawValue with length prefix and exact numeric normalization
-// so int32(5), int64(5), and float64(5.0) land in the same group without '|' delimiter collisions.
-func appendCanonicalGroupValue(buf []byte, val bson.RawValue) ([]byte, any) {
-	return appendCanonicalGroupKeyOnly(buf, val), extractGroupDisplayValue(val)
-}
-
 func appendCanonicalInt64Group(buf []byte, i int64) []byte {
 	f := normalizeZero(float64(i))
 	var delta int64
@@ -2643,200 +2621,6 @@ func appendCanonicalInt64Group(buf []byte, i int64) []byte {
 	binary.BigEndian.PutUint64(numBytes[8:16], uint64(delta)^0x8000000000000000)
 	buf = append(buf, byte(catNumber))
 	return append(buf, numBytes[:]...)
-}
-
-func accumulateDocIntoGroup(acc *aggAccumulator, item bson.Raw, ops []aggOp) {
-	for i, op := range ops {
-		if op.Field == "*" {
-			if op.Func == globalconst.AggCount {
-				acc.NonNullCount[i]++
-			}
-			continue
-		}
-
-		val, err := item.LookupErr(op.ParsedPath...)
-		if err != nil || val.Type == bsontype.Null || val.Type == bsontype.Undefined {
-			continue
-		}
-
-		acc.NonNullCount[i]++
-		if op.Func == globalconst.AggCount {
-			continue
-		}
-
-		var num float64
-		switch val.Type {
-		case bsontype.Double:
-			num = val.Double()
-		case bsontype.Int32:
-			num = float64(val.Int32())
-		case bsontype.Int64:
-			num = float64(val.Int64())
-		default:
-			continue
-		}
-		if math.IsNaN(num) {
-			continue
-		}
-
-		prevNumeric := acc.NumericCount[i]
-		acc.NumericCount[i]++
-
-		switch op.Func {
-		case globalconst.AggSum, globalconst.AggAvg:
-			acc.Sums[i] += num
-		case globalconst.AggMin:
-			if prevNumeric == 0 || num < acc.Mins[i] {
-				acc.Mins[i] = num
-			}
-		case globalconst.AggMax:
-			if prevNumeric == 0 || num > acc.Maxs[i] {
-				acc.Maxs[i] = num
-			}
-		}
-	}
-}
-
-func finalizeAccumulatorRow(acc *aggAccumulator, groupFields []string, ops []aggOp) bson.M {
-	resultRow := make(bson.M)
-	for i, field := range groupFields {
-		setNestedValue(resultRow, field, acc.GroupValues[i])
-	}
-
-	for i, op := range ops {
-		var finalVal any
-		switch op.Func {
-		case globalconst.AggCount:
-			finalVal = acc.NonNullCount[i]
-		case globalconst.AggSum:
-			if acc.NumericCount[i] > 0 {
-				finalVal = acc.Sums[i]
-			} else {
-				finalVal = nil
-			}
-		case globalconst.AggAvg:
-			if acc.NumericCount[i] > 0 {
-				finalVal = acc.Sums[i] / float64(acc.NumericCount[i])
-			} else {
-				finalVal = nil
-			}
-		case globalconst.AggMin:
-			if acc.NumericCount[i] > 0 {
-				finalVal = acc.Mins[i]
-			} else {
-				finalVal = nil
-			}
-		case globalconst.AggMax:
-			if acc.NumericCount[i] > 0 {
-				finalVal = acc.Maxs[i]
-			} else {
-				finalVal = nil
-			}
-		}
-		resultRow[op.Alias] = finalVal
-	}
-	return resultRow
-}
-
-func buildAggOps(query *Query) ([]aggOp, [][]string, error) {
-	ops := make([]aggOp, 0, len(query.Aggregations))
-	for alias, agg := range query.Aggregations {
-		switch agg.Func {
-		case globalconst.AggCount, globalconst.AggSum, globalconst.AggAvg, globalconst.AggMin, globalconst.AggMax:
-		default:
-			return nil, nil, fmt.Errorf("%w: unsupported aggregation function '%s'", errQueryBadRequest, agg.Func)
-		}
-		var parsed []string
-		if agg.Field != "*" {
-			parsed = strings.Split(agg.Field, ".")
-		}
-		ops = append(ops, aggOp{Alias: alias, Func: agg.Func, Field: agg.Field, ParsedPath: parsed})
-	}
-	sort.Slice(ops, func(i, j int) bool { return ops[i].Alias < ops[j].Alias })
-
-	parsedGroupPaths := make([][]string, len(query.GroupBy))
-	for i, field := range query.GroupBy {
-		parsedGroupPaths[i] = strings.Split(field, ".")
-	}
-	return ops, parsedGroupPaths, nil
-}
-
-func (h *ConnectionHandler) performRawAggregations(budget *queryBudget, items []bson.Raw, query *Query) ([]bson.M, error) {
-	ops, parsedGroupPaths, err := buildAggOps(query)
-	if err != nil {
-		return nil, err
-	}
-
-	groups := make(map[string]*aggAccumulator)
-	keyBuffer := make([]byte, 0, 128)
-	tempVals := make([]any, len(query.GroupBy))
-
-	for i, item := range items {
-		if i&255 == 0 {
-			if err := budget.CheckCtx(); err != nil {
-				return nil, err
-			}
-			if i > 0 {
-				runtime.Gosched()
-			}
-		}
-		keyBuffer = keyBuffer[:0]
-
-		if len(query.GroupBy) == 0 {
-			keyBuffer = append(keyBuffer, "_no_group_"...)
-		} else {
-			for i := range parsedGroupPaths {
-				val, lookErr := item.LookupErr(parsedGroupPaths[i]...)
-				if lookErr != nil {
-					keyBuffer = append(keyBuffer, byte(catNil))
-					tempVals[i] = nil
-				} else {
-					var extracted any
-					keyBuffer, extracted = appendCanonicalGroupValue(keyBuffer, val)
-					tempVals[i] = extracted
-				}
-			}
-		}
-
-		acc, exists := groups[string(keyBuffer)]
-		if !exists {
-			groupVals := make([]any, len(query.GroupBy))
-			copy(groupVals, tempVals)
-			acc = &aggAccumulator{
-				GroupValues:  groupVals,
-				NonNullCount: make([]int, len(ops)),
-				NumericCount: make([]int, len(ops)),
-				Sums:         make([]float64, len(ops)),
-				Mins:         make([]float64, len(ops)),
-				Maxs:         make([]float64, len(ops)),
-			}
-			groups[string(keyBuffer)] = acc
-		}
-
-		accumulateDocIntoGroup(acc, item, ops)
-	}
-
-	var havingEvaluator func(bson.Raw) bool
-	if len(query.Having) > 0 {
-		havingEvaluator = h.compileFilter(query.Having)
-	}
-
-	aggregatedResults := make([]bson.M, 0, len(groups))
-	for _, acc := range groups {
-		resultRow := finalizeAccumulatorRow(acc, query.GroupBy, ops)
-		if havingEvaluator != nil {
-			rowBytes, mErr := bson.Marshal(resultRow)
-			if mErr != nil {
-				return nil, mErr
-			}
-			if !havingEvaluator(bson.Raw(rowBytes)) {
-				continue
-			}
-		}
-		aggregatedResults = append(aggregatedResults, resultRow)
-	}
-
-	return aggregatedResults, nil
 }
 
 // =========================================================
@@ -3234,46 +3018,61 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	indexUsed := ""
 	filterCost := maxInt
 	usedIndexMerge := false
+	indexOnlyOffsetSkip := false
+	caseInsensitiveIndex := false
+	coveringIndex := false
+	streamingGroupBy := false
+	statsAvailable := false
+	cardCache := make(map[uintptr]int)
 
 	// 1. Index-Only Distinct Scan
-	if query.Distinct != "" && len(query.Filter) == 0 && colStore.HasIndex(query.Distinct) {
+	if query.Distinct != "" && len(query.Filter) == 0 && len(colStore.TTLFields()) == 0 && colStore.HasIndex(query.Distinct) {
 		indexOnlyScan = true
 		scanType = "Index-Only Distinct Scan"
 		indexUsed = query.Distinct
 	}
 
-	// 2. Index-Only Group-By Scan
-	if !indexOnlyScan && len(query.GroupBy) == 1 && !strings.Contains(query.GroupBy[0], ".") && len(query.Filter) == 0 && len(query.Having) == 0 {
-		isOnlyCountStar := len(query.Aggregations) > 0
-		for _, agg := range query.Aggregations {
-			if agg.Func != globalconst.AggCount || agg.Field != "*" {
-				isOnlyCountStar = false
-				break
+	// 2. Unified Streaming Aggregation & Covering Group-By Scan (O(1) RAM when prefix-ordered)
+	isGroupOrAgg := (len(query.Aggregations) > 0 || len(query.GroupBy) > 0) &&
+		len(query.Lookups) == 0 && len(query.Projection) == 0 && query.Distinct == "" && !query.Count
+	if !indexOnlyScan && isGroupOrAgg {
+		if aggPlan := planCompositeAggIndexScan(h, colStore, query); aggPlan != nil {
+			indexUsed = aggPlan.Spec.Name
+			coveringIndex = true
+			indexOnlyScan = true
+			streamingGroupBy = aggPlan.IsStreaming
+			indexOnlyOffsetSkip = aggPlan.IsStreaming && aggPlan.OrderSatisfied
+			if aggPlan.IsStreaming {
+				scanType = "Covering Streaming Group By"
+			} else {
+				scanType = "Covering Hash Group By"
+			}
+			if _, okSt := colStore.GetStats(aggPlan.Spec.ID); okSt {
+				statsAvailable = true
+			}
+		} else if len(query.Filter) == 0 {
+			scanType = "Streaming Aggregation Scan (Lock-Free Parallel)"
+		} else {
+			estCost := h.estimateFilterCardinalityCached(colStore, query.Filter, cardCache)
+			selectedIdx, usedCIPrefix := h.determineSelectedFilterIndexWithMode(colStore, query.Filter, cardCache)
+			if estCost != maxInt {
+				filterCost = estCost
+				indexUsed = selectedIdx
+				caseInsensitiveIndex = usedCIPrefix
+				if _, hasOr := query.Filter[globalconst.OpOr]; hasOr && len(asSlice(query.Filter[globalconst.OpOr])) > 0 {
+					usedIndexMerge = true
+				}
+				scanType = "Streaming Aggregation Scan (Indexed)"
+			} else {
+				scanType = "Streaming Aggregation Scan (Filtered Parallel)"
 			}
 		}
-		if isOnlyCountStar && colStore.HasIndex(query.GroupBy[0]) {
-			indexOnlyScan = true
-			scanType = "Index-Only Group-By Scan"
-			indexUsed = query.GroupBy[0]
-		}
-	}
-
-	// 3. Streaming Aggregation Scan (Lock-Free Parallel)
-	isPureAggregation := len(query.Filter) == 0 && len(query.Lookups) == 0 && len(query.Projection) == 0 &&
-		(len(query.Aggregations) > 0 || len(query.GroupBy) > 0) && query.Distinct == "" && !query.Count
-	if !indexOnlyScan && isPureAggregation {
-		scanType = "Streaming Aggregation Scan (Lock-Free Parallel)"
 	}
 
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
-	cardCache := make(map[uintptr]int)
 
 	// 3.5. Composite / Covering / Keyset Cursor Index Plan
-	indexOnlyOffsetSkip := false
-	caseInsensitiveIndex := false
-	coveringIndex := false
-	statsAvailable := false
-	if !indexOnlyScan && !isPureAggregation && !isAggregationOrCount {
+	if !indexOnlyScan && !isGroupOrAgg && !isAggregationOrCount {
 		var cursorIdx string
 		if query.AfterCursor != "" {
 			idx, _, cErr := decodeKeysetCursor(query.AfterCursor)
@@ -3309,7 +3108,7 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	}
 
 	// 4. B-Tree Order Scan Fast Path (acotado y con Index-Only Offset Skipping)
-	if !indexOnlyScan && !isPureAggregation && scanType == "Full Table Scan (Sequential)" && len(query.OrderBy) == 1 && !isAggregationOrCount {
+	if !indexOnlyScan && !isGroupOrAgg && scanType == "Full Table Scan (Sequential)" && len(query.OrderBy) == 1 && !isAggregationOrCount {
 		orderField := query.OrderBy[0].Field
 		if colStore.HasIndex(orderField) {
 			_, residualFilter := extractOrderFieldBounds(query.Filter, orderField)
@@ -3328,7 +3127,7 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 	}
 
 	// 5. Index Lookup Scan / Case-Insensitive Index Prefix Scan / Index Merge / Filtered Full Scan
-	if !indexOnlyScan && scanType == "Full Table Scan (Sequential)" {
+	if !indexOnlyScan && !isGroupOrAgg && scanType == "Full Table Scan (Sequential)" {
 		_, hasOr := query.Filter[globalconst.OpOr]
 		canShortCircuit := query.Limit != nil && !isAggregationOrCount && len(query.OrderBy) == 0
 
@@ -3359,6 +3158,7 @@ func (h *ConnectionHandler) explainQuery(collectionName string, colStore store.D
 		"collection":             collectionName,
 		"index_only_scan":        indexOnlyScan,
 		"covering_index":         coveringIndex,
+		"streaming_group_by":     streamingGroupBy,
 		"index_only_offset_skip": indexOnlyOffsetSkip,
 		"case_insensitive_index": caseInsensitiveIndex,
 		"scan_type":              scanType,

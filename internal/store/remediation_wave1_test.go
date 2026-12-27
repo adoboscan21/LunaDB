@@ -301,9 +301,6 @@ func TestWave1_P202_OrphanBuildingIndexPurgedOnReloadAndMultikeyGroupBy(t *testi
 	}); err != nil {
 		t.Fatalf("CreateIndexEx multikey: %v", err)
 	}
-	if _, used := col.GetGroupedCount("tags"); used {
-		t.Fatalf("expected GetGroupedCount to return used=false on Multikey index")
-	}
 
 	// Simulate an orphaned BUILDING index left in MetaCatalog by an abrupt crash.
 	ps, _ := cm.GetPebbleStore("articles")

@@ -509,7 +509,8 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			if err != nil || rv.Type == bsontype.Null || rv.Type == bsontype.Undefined {
 				continue
 			}
-			keyBuf, val := appendCanonicalGroupValue(keyBuf[:0], rv)
+			keyBuf = appendCanonicalGroupKeyOnly(keyBuf[:0], rv)
+			val := extractGroupDisplayValue(rv)
 			if val == nil {
 				continue
 			}
@@ -527,7 +528,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 	}
 
 	if len(query.Aggregations) > 0 || len(query.GroupBy) > 0 {
-		rows, err := h.performRawAggregations(budget, finalRawResults, query)
+		rows, err := h.aggregateRawSlice(budget, finalRawResults, query)
 		if err != nil {
 			return nil, "", err
 		}

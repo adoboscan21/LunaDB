@@ -93,6 +93,29 @@ func isPayloadExpiredTTL(payload []byte, rules []ttlRule, now time.Time) bool {
 	return false
 }
 
+// TTLFields returns the dot-delimited field names covered by READY TTL indexes on this collection.
+func (s *PebbleStore) TTLFields() []string {
+	rulesPtr := s.ttlRules.Load()
+	if rulesPtr == nil || len(*rulesPtr) == 0 {
+		return nil
+	}
+	rules := *rulesPtr
+	fields := make([]string, len(rules))
+	for i := range rules {
+		fields[i] = strings.Join(rules[i].path, ".")
+	}
+	return fields
+}
+
+// IsPayloadExpiredTTL reports whether raw expires under any active TTL rule at now.
+func (s *PebbleStore) IsPayloadExpiredTTL(raw []byte, now time.Time) bool {
+	rulesPtr := s.ttlRules.Load()
+	if rulesPtr == nil {
+		return false
+	}
+	return isPayloadExpiredTTL(raw, *rulesPtr, now)
+}
+
 func newPebbleStoreFromMeta(engine *Engine, meta CollectionMeta) *PebbleStore {
 	ps := &PebbleStore{
 		engine:     engine,
@@ -1513,6 +1536,13 @@ func (s *PebbleStore) StreamAllContext(ctx context.Context, callback func(key st
 	defer it.Close()
 
 	rowCount := 0
+	rulesPtr := s.ttlRules.Load()
+	var ttlRules []ttlRule
+	var scanNow time.Time
+	if rulesPtr != nil {
+		ttlRules = *rulesPtr
+		scanNow = time.Now().UTC()
+	}
 	for it.First(); it.Valid(); it.Next() {
 		rowCount++
 		if rowCount&255 == 0 {
@@ -1527,6 +1557,9 @@ func (s *PebbleStore) StreamAllContext(ctx context.Context, callback func(key st
 		}
 		payload, _, _, decErr := storage.DecodeRecordEnvelope(it.Value())
 		if decErr != nil {
+			continue
+		}
+		if len(ttlRules) > 0 && isPayloadExpiredTTL(payload, ttlRules, scanNow) {
 			continue
 		}
 		if !callback(docID, payload) {
@@ -1715,6 +1748,14 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 		numWorkers = len(intervals)
 	}
 
+	rulesPtr := s.ttlRules.Load()
+	var ttlRules []ttlRule
+	var scanNow time.Time
+	if rulesPtr != nil {
+		ttlRules = *rulesPtr
+		scanNow = time.Now().UTC()
+	}
+
 	// Fast single-worker execution path (1 doc or maxWorkers == 1): zero goroutine spawn overhead.
 	if numWorkers == 1 {
 		for _, iv := range intervals {
@@ -1741,6 +1782,9 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 				}
 				payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(it.Value())
 				if decErr != nil {
+					continue
+				}
+				if len(ttlRules) > 0 && isPayloadExpiredTTL(payloadView, ttlRules, scanNow) {
 					continue
 				}
 				if !callback(0, payloadView) {
@@ -1814,6 +1858,9 @@ func (s *PebbleStore) StreamAllValuesParallelContext(ctx context.Context, maxWor
 					}
 					payloadView, _, _, decErr := storage.DecodeRecordEnvelopeView(it.Value())
 					if decErr != nil {
+						continue
+					}
+					if len(ttlRules) > 0 && isPayloadExpiredTTL(payloadView, ttlRules, scanNow) {
 						continue
 					}
 					if !callback(workerID, payloadView) {
@@ -2657,10 +2704,16 @@ func (s *PebbleStore) LookupCappedContext(ctx context.Context, field string, val
 	if err != nil {
 		return nil, false, false, err
 	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer snap.Close()
+
 	prefix := append(storage.EncodeIndexPrefixHeader(storage.NSIndex, s.colID, spec.ID), encVal...)
 	upper := storage.PrefixUpperBound(prefix)
 
-	it, err := engStorage.NewIter(ctx, storage.IterOptions{
+	it, err := snap.NewIter(ctx, storage.IterOptions{
 		LowerBound:      prefix,
 		UpperBound:      upper,
 		UsePrefixFilter: true,
@@ -2681,6 +2734,7 @@ func (s *PebbleStore) LookupCappedContext(ctx context.Context, field string, val
 			if err := ctx.Err(); err != nil {
 				return nil, false, false, err
 			}
+			runtime.Gosched()
 		}
 		k := it.Key()
 		if !bytes.HasPrefix(k, prefix) {
@@ -2754,11 +2808,17 @@ func (s *PebbleStore) LookupPrefixCICappedContext(ctx context.Context, field str
 	if err != nil {
 		return nil, false, false, err
 	}
+	snap, err := engStorage.NewSnapshot(ctx)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer snap.Close()
+
 	foldedRaw := storage.EncodeStringPrefixRaw(storage.CanonicalCaseFold(prefix))
 	fullPrefix := append(storage.EncodeIndexPrefixHeader(storage.NSIndexCI, s.colID, spec.ID), foldedRaw...)
 	upper := storage.PrefixUpperBound(fullPrefix)
 
-	it, err := engStorage.NewIter(ctx, storage.IterOptions{
+	it, err := snap.NewIter(ctx, storage.IterOptions{
 		LowerBound: fullPrefix,
 		UpperBound: upper,
 	})
@@ -2776,6 +2836,7 @@ func (s *PebbleStore) LookupPrefixCICappedContext(ctx context.Context, field str
 			if err := ctx.Err(); err != nil {
 				return nil, false, false, err
 			}
+			runtime.Gosched()
 		}
 		k := it.Key()
 		if !bytes.HasPrefix(k, fullPrefix) {
@@ -2865,15 +2926,39 @@ func (s *PebbleStore) StreamByIndexEx(
 	afterKey []byte,
 	callback func(row IndexScanRow) bool,
 ) error {
+	return s.StreamByIndexExWithSnapshot(ctx, nil, spec, eqPrefix, low, high, lowInc, highInc, descending, afterKey, callback)
+}
+
+// StreamByIndexExWithSnapshot executes a bounded single-iterator scan on any index using either a caller-supplied
+// MVCC snapshot or a consistent snapshot acquired for the duration of the scan.
+func (s *PebbleStore) StreamByIndexExWithSnapshot(
+	ctx context.Context,
+	snap storage.Snapshot,
+	spec IndexSpec,
+	eqPrefix []any,
+	low, high any,
+	lowInc, highInc bool,
+	descending bool,
+	afterKey []byte,
+	callback func(row IndexScanRow) bool,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	engStorage, err := s.engine.Storage()
-	if err != nil {
-		return err
-	}
 	if len(eqPrefix) > len(spec.Fields) {
 		return ErrInvalidIndexField
+	}
+	if snap == nil {
+		engStorage, err := s.engine.Storage()
+		if err != nil {
+			return err
+		}
+		localSnap, err := engStorage.NewSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		defer localSnap.Close()
+		snap = localSnap
 	}
 
 	// Build fixed equality prefix: [0x02][colID][idxID][enc(eq0)]...[enc(eq_{m-1})]
@@ -2992,7 +3077,7 @@ func (s *PebbleStore) StreamByIndexEx(
 	}
 
 	usePrefix := len(eqPrefix) > 0 && low == nil && high == nil && !walkReverse && len(afterKey) == 0
-	it, err := engStorage.NewIter(ctx, storage.IterOptions{
+	it, err := snap.NewIter(ctx, storage.IterOptions{
 		LowerBound:      lowerBound,
 		UpperBound:      upperBound,
 		UsePrefixFilter: usePrefix,
@@ -3015,8 +3100,11 @@ func (s *PebbleStore) StreamByIndexEx(
 	rows := 0
 	for valid && it.Valid() {
 		rows++
-		if rows&255 == 0 && ctx.Err() != nil {
-			return ctx.Err()
+		if rows&255 == 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			runtime.Gosched()
 		}
 		k := it.Key()
 		docID, covBSON, dErr := storage.DecodeIndexDocID(k, it.Value(), numFields, spec.Unique)
@@ -3043,6 +3131,9 @@ func (s *PebbleStore) StreamByIndexEx(
 // =========================================================================
 
 func (s *PebbleStore) GetDistinctValues(field string) ([]any, bool) {
+	if s.ttlRules.Load() != nil {
+		return nil, false
+	}
 	spec, ok := s.GetIndexByField(field)
 	if !ok {
 		return nil, false
@@ -3051,8 +3142,14 @@ func (s *PebbleStore) GetDistinctValues(field string) ([]any, bool) {
 	if err != nil {
 		return nil, false
 	}
+	snap, err := engStorage.NewSnapshot(context.Background())
+	if err != nil {
+		return nil, false
+	}
+	defer snap.Close()
+
 	iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
-	it, err := engStorage.NewIter(context.Background(), storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
+	it, err := snap.NewIter(context.Background(), storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
 	if err != nil {
 		return nil, false
 	}
@@ -3060,7 +3157,12 @@ func (s *PebbleStore) GetDistinctValues(field string) ([]any, bool) {
 
 	var results []any
 	var lastCol0 []byte
+	rows := 0
 	for it.First(); it.Valid(); it.Next() {
+		rows++
+		if rows&255 == 0 {
+			runtime.Gosched()
+		}
 		k := it.Key()
 		if len(k) <= 9 {
 			continue
@@ -3082,57 +3184,6 @@ func (s *PebbleStore) GetDistinctValues(field string) ([]any, bool) {
 		}
 	}
 	return results, true
-}
-
-func (s *PebbleStore) GetGroupedCount(field string) (map[any]int, bool) {
-	spec, ok := s.GetIndexByField(field)
-	if !ok || spec.Multikey {
-		return nil, false
-	}
-	engStorage, err := s.engine.Storage()
-	if err != nil {
-		return nil, false
-	}
-	iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
-	it, err := engStorage.NewIter(context.Background(), storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
-	if err != nil {
-		return nil, false
-	}
-	defer it.Close()
-
-	grouped := make(map[any]int)
-	var lastCol0 []byte
-	var currentVal any
-	var currentValid bool
-	var currentCount int
-
-	for it.First(); it.Valid(); it.Next() {
-		k := it.Key()
-		if len(k) <= 9 {
-			continue
-		}
-		n, okLen := storage.ScalarEncodedLen(k[9:])
-		if !okLen {
-			continue
-		}
-		col0 := k[9 : 9+n]
-		if lastCol0 == nil || !bytes.Equal(col0, lastCol0) {
-			if lastCol0 != nil && currentValid {
-				grouped[currentVal] += currentCount
-			}
-			lastCol0 = append(lastCol0[:0], col0...)
-			val, _, okDec := storage.DecodeScalar(col0)
-			currentVal = val
-			currentValid = okDec
-			currentCount = 1
-		} else {
-			currentCount++
-		}
-	}
-	if lastCol0 != nil && currentValid {
-		grouped[currentVal] += currentCount
-	}
-	return grouped, true
 }
 
 // IndexCount estimates equality cardinality using persisted _stats MCV/NDV in O(1),
