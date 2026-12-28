@@ -210,6 +210,23 @@ func (tm *TransactionManager) ActiveCount() int {
 	return len(tm.transactions)
 }
 
+// WithTxSnapshot executes fn under tx.mu.RLock() with the active transaction's pinned MVCC snapshot
+// and StartSeq, preventing GC/rollback from closing tx.Snap mid-read.
+func (tm *TransactionManager) WithTxSnapshot(txID string, fn func(snap storage.Snapshot, startSeq uint64) error) error {
+	tm.mu.RLock()
+	tx, ok := tm.transactions[txID]
+	tm.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("transaction %s not found", txID)
+	}
+	tx.mu.RLock()
+	defer tx.mu.RUnlock()
+	if tx.State != StateActive || tx.Snap == nil {
+		return fmt.Errorf("transaction %s is not active", txID)
+	}
+	return fn(tx.Snap, tx.StartSeq)
+}
+
 // Begin starts a standard read-write Snapshot Isolation transaction.
 func (tm *TransactionManager) Begin() (string, error) {
 	return tm.BeginEx(TxOptions{})

@@ -2548,7 +2548,7 @@ func (s *PebbleStore) deleteIndexInternal(fieldOrName string, allowRollupSupport
 		return err
 	}
 	if spec.EffectiveType() == IndexTypeVector && s.engine.vecCache != nil {
-		s.engine.vecCache.Clear()
+		s.engine.vecCache.InvalidateIndex(s.colID, spec.ID)
 	}
 	s.indexes = candidateIndexes
 	s.refreshTTLRulesLocked()

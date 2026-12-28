@@ -72,7 +72,7 @@ func TestPreReleaseV3_P001_StaleSnapshotNeverPoisonsVecPageCacheAndDeleteIndexSe
 	if !ok {
 		t.Fatalf("expected vector index idx_emb")
 	}
-	staleView := ps.newVecSnapView(staleSnap, staleSeq)
+	staleView := ps.newVecSnapView(staleSnap, staleSeq, false)
 	metaKey := encodeVecMetaKey(ps.colID, spec.ID)
 	var staleActiveCount uint64
 	found, err := staleView.View(ctx, metaKey, func(val []byte) error {

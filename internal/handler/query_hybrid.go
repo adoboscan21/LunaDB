@@ -12,8 +12,33 @@ import (
 	"go.mongodb.org/mongo-driver/bson/bsontype"
 
 	"lunadb/internal/globalconst"
+	"lunadb/internal/storage"
 	"lunadb/internal/store"
 )
+
+func (h *ConnectionHandler) execSearchVector(
+	ctx context.Context,
+	colStore store.DataStore,
+	opts store.VectorSearchOptions,
+) ([]store.VectorSearchHit, store.VectorSearchStats, error) {
+	if h != nil && h.CurrentTransactionID != "" && h.TransactionManager != nil {
+		var hits []store.VectorSearchHit
+		var st store.VectorSearchStats
+		var sErr error
+		txErr := h.TransactionManager.WithTxSnapshot(h.CurrentTransactionID, func(snap storage.Snapshot, startSeq uint64) error {
+			opts.Snapshot = snap
+			opts.ReadSeq = startSeq
+			opts.BypassCache = true
+			hits, st, sErr = colStore.SearchVector(ctx, opts)
+			return sErr
+		})
+		if txErr != nil {
+			return nil, st, txErr
+		}
+		return hits, st, nil
+	}
+	return colStore.SearchVector(ctx, opts)
+}
 
 func validateHybridSearchClauses(query *Query) error {
 	if query.Search == nil && query.VectorSearch == nil {
@@ -337,7 +362,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			}
 		}
 
-		hits, _, vErr := colStore.SearchVector(budget.ctx, store.VectorSearchOptions{
+		hits, _, vErr := h.execSearchVector(budget.ctx, colStore, store.VectorSearchOptions{
 			Field:        vs.Field,
 			IndexName:    planInfo.spec.Name,
 			Vector:       convertFloat64VecToFloat32(vs.Vector),
@@ -397,7 +422,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 				filterAlreadyVerified = true
 			}
 		}
-		vecHits, _, vErr := colStore.SearchVector(budget.ctx, store.VectorSearchOptions{
+		vecHits, _, vErr := h.execSearchVector(budget.ctx, colStore, store.VectorSearchOptions{
 			Field:        vs.Field,
 			IndexName:    planInfo.spec.Name,
 			Vector:       convertFloat64VecToFloat32(vs.Vector),

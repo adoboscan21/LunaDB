@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -64,6 +65,18 @@ func encodeVecDocMapKey(colID, idxID uint32, docID string) []byte {
 	k[9] = 'd'
 	copy(k[10:], docID)
 	return k
+}
+
+func encodeVecDocMapKeyInto(buf *[272]byte, colID, idxID uint32, docID string) []byte {
+	if 10+len(docID) > len(buf) {
+		return encodeVecDocMapKey(colID, idxID, docID)
+	}
+	buf[0] = storage.NSVector
+	binary.BigEndian.PutUint32(buf[1:5], colID)
+	binary.BigEndian.PutUint32(buf[5:9], idxID)
+	buf[9] = 'd'
+	copy(buf[10:], docID)
+	return buf[:10+len(docID)]
 }
 
 func encodeVecDocMapVal(nodeID uint64, maxLayer uint8) []byte {
@@ -238,13 +251,20 @@ func (o *vecBatchOverlay) View(ctx context.Context, key []byte, fn func(val []by
 		return true, fn(val)
 	}
 	cacheable := len(key) <= 24
-	engCacheable := engCache != nil && isCacheableVecTag(key)
+	engCacheable := false
+	var genBefore uint64
+	if engCache != nil && isCacheableVecTag(key) && key[9] != 'r' && engCache.InFlightWrites() == 0 {
+		engCacheable = true
+		genBefore = engCache.ShardGen(key)
+	}
 	var cachedCopy []byte
 	var fnErr error
 	found, err := o.base.View(ctx, key, func(val []byte) error {
 		maxLen := maxVecOverlayReadValueLen
-		if engCacheable && maxVecCacheValBytes > maxLen {
-			maxLen = maxVecCacheValBytes
+		if engCacheable {
+			if tagMax := maxVecValBytesForTag(key[9]); tagMax > maxLen {
+				maxLen = tagMax
+			}
 		}
 		if (cacheable || engCacheable) && len(val) <= maxLen {
 			cachedCopy = make([]byte, len(val))
@@ -259,8 +279,8 @@ func (o *vecBatchOverlay) View(ctx context.Context, key []byte, fn func(val []by
 	if err != nil {
 		return false, err
 	}
-	if found && engCacheable && cachedCopy != nil {
-		engCache.PutOwnedString(string(key), cachedCopy, o.tb.engine.nextSeq.Load())
+	if found && engCacheable && cachedCopy != nil && engCache.InFlightWrites() == 0 {
+		engCache.PutIfGen(string(key), cachedCopy, o.tb.engine.nextSeq.Load(), genBefore)
 	} else if cacheable && len(cachedCopy) <= maxVecOverlayReadValueLen {
 		if len(o.reads) >= maxVecOverlayReadCache {
 			clear(o.reads)
@@ -1187,9 +1207,34 @@ func (s *PebbleStore) hasVectorIndex() bool {
 	return false
 }
 
+type preFilterCand struct {
+	nodeID uint64
+	docID  string
+	dist   float32
+}
+
+type preFilterCandMaxHeap []preFilterCand
+
+func (h preFilterCandMaxHeap) Len() int { return len(h) }
+func (h preFilterCandMaxHeap) Less(i, j int) bool {
+	if h[i].dist != h[j].dist {
+		return h[i].dist > h[j].dist
+	}
+	return h[i].docID > h[j].docID
+}
+func (h preFilterCandMaxHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *preFilterCandMaxHeap) Push(x any)   { *h = append(*h, x.(preFilterCand)) }
+func (h *preFilterCandMaxHeap) Pop() any {
+	old := *h
+	n := len(old)
+	v := old[n-1]
+	*h = old[:n-1]
+	return v
+}
+
 func evalExactNodeDistOnSnap(
 	ctx context.Context,
-	snap storage.Snapshot,
+	src vecViewSource,
 	colID, idxID uint32,
 	nodeID uint64,
 	pq preparedQueryVec,
@@ -1198,7 +1243,7 @@ func evalExactNodeDistOnSnap(
 	var rKey [18]byte
 	if quant != VectorQuantFloat32 {
 		var d float32
-		found, err := snap.View(ctx, encodeVecNodeKeyInto(&rKey, colID, idxID, 'r', nodeID), func(val []byte) error {
+		found, err := src.View(ctx, encodeVecNodeKeyInto(&rKey, colID, idxID, 'r', nodeID), func(val []byte) error {
 			d = evalTraversalDist(pq, val, metric, VectorQuantFloat32)
 			return nil
 		})
@@ -1209,7 +1254,7 @@ func evalExactNodeDistOnSnap(
 			return d, true, nil
 		}
 	}
-	return evalNodeDistView(ctx, snap, colID, idxID, nodeID, pq, metric, quant)
+	return evalNodeDistView(ctx, src, colID, idxID, nodeID, pq, metric, quant)
 }
 
 func resolveNodeDocIDOnSnap(ctx context.Context, src vecViewSource, colID, idxID uint32, nodeID uint64) (string, bool, error) {
@@ -1278,34 +1323,115 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 		Strategy:     strategy,
 	}
 
-	snap, readSeq, err := s.engine.CaptureSnapshotAndStartSeq(ctx)
-	if err != nil {
-		return nil, stats, err
+	var snap storage.Snapshot
+	var readSeq uint64
+	bypassCache := opts.BypassCache
+	if opts.Snapshot != nil {
+		// Caller-owned MVCC transaction snapshot strictly bypasses vecPageCache.
+		snap = opts.Snapshot
+		readSeq = opts.ReadSeq
+		bypassCache = true
+	} else {
+		var err error
+		snap, readSeq, err = s.engine.CaptureSnapshotAndStartSeq(ctx)
+		if err != nil {
+			return nil, stats, err
+		}
+		defer snap.Close()
 	}
-	defer snap.Close()
-	viewSrc := s.newVecSnapView(snap, readSeq)
+	viewSrc := s.newVecSnapView(snap, readSeq, bypassCache)
 
-	// Strategy 1: Exact Pre-Filtered Scan (high selectivity S <= max(512, 0.05*N)) -> 100% recall!
+	// Strategy 1: Exact/Two-Stage Cached Pre-Filtered Scan (high selectivity S <= max(512, 0.05*N))
 	if strategy == "pre_filter" || (opts.CandidateIDs != nil && strategy != "beam_filter") {
 		stats.Strategy = "pre_filter"
 		if len(opts.CandidateIDs) == 0 {
 			return nil, stats, nil
 		}
 		if opts.OnMemAlloc != nil {
-			if err := opts.OnMemAlloc(int64(len(opts.CandidateIDs)) * 32); err != nil {
+			if err := opts.OnMemAlloc(int64(len(opts.CandidateIDs)) * 48); err != nil {
 				return nil, stats, err
 			}
 		}
-		hits := make([]VectorSearchHit, 0, min(len(opts.CandidateIDs), k*2))
-		idx := 0
+		// Sort candidate docIDs for ascending LSM block locality on cache misses and deterministic ordering.
+		sortedIDs := make([]string, 0, len(opts.CandidateIDs))
 		for docID := range opts.CandidateIDs {
-			idx++
-			if idx&127 == 0 && ctx.Err() != nil {
-				return nil, stats, ctx.Err()
+			sortedIDs = append(sortedIDs, docID)
+		}
+		sort.Strings(sortedIDs)
+
+		var dKeyBuf [272]byte
+		rerankCap := min(max(k*4, 64), 256)
+		if vOpts.Quantization != VectorQuantFloat32 && len(sortedIDs) > rerankCap {
+			// Stage 1: Score compact cached 'q' vectors via 'd' lookup and retain top rerankCap candidates.
+			candHeap := make(preFilterCandMaxHeap, 0, rerankCap+1)
+			for idx, docID := range sortedIDs {
+				if idx > 0 && idx&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, stats, err
+					}
+					runtime.Gosched()
+				}
+				var nodeID uint64
+				var okMap bool
+				found, vErr := viewSrc.View(ctx, encodeVecDocMapKeyInto(&dKeyBuf, s.colID, spec.ID, docID), func(val []byte) error {
+					nodeID, _, okMap = decodeVecDocMapVal(val)
+					return nil
+				})
+				if vErr != nil {
+					return nil, stats, vErr
+				}
+				if !found || !okMap {
+					continue
+				}
+				stats.VisitedNodes++
+				qDist, okD, dErr := evalNodeDistView(ctx, viewSrc, s.colID, spec.ID, nodeID, pq, vOpts.Metric, vOpts.Quantization)
+				if dErr != nil {
+					return nil, stats, dErr
+				}
+				if !okD {
+					continue
+				}
+				if len(candHeap) < rerankCap {
+					heap.Push(&candHeap, preFilterCand{nodeID: nodeID, docID: docID, dist: qDist})
+				} else if qDist < candHeap[0].dist || (qDist == candHeap[0].dist && docID < candHeap[0].docID) {
+					candHeap[0] = preFilterCand{nodeID: nodeID, docID: docID, dist: qDist}
+					heap.Fix(&candHeap, 0)
+				}
+			}
+			// Stage 2: Exact float32 rerank over the top rerankCap candidates (cached 'r' on warm queries).
+			hits := make([]VectorSearchHit, 0, len(candHeap))
+			for _, cand := range candHeap {
+				travDist, okD, dErr := evalExactNodeDistOnSnap(ctx, viewSrc, s.colID, spec.ID, cand.nodeID, pq, vOpts.Metric, vOpts.Quantization)
+				if dErr != nil {
+					return nil, stats, dErr
+				}
+				if !okD {
+					continue
+				}
+				dist, score := finalizeDistanceAndScore(travDist, vOpts.Metric)
+				if opts.MaxDistance != nil && dist > *opts.MaxDistance {
+					continue
+				}
+				hits = append(hits, VectorSearchHit{DocID: cand.docID, Distance: dist, Score: score})
+			}
+			sortVectorHits(hits)
+			if len(hits) > k {
+				hits = hits[:k]
+			}
+			return hits, stats, nil
+		}
+
+		hits := make([]VectorSearchHit, 0, min(len(sortedIDs), k*2))
+		for idx, docID := range sortedIDs {
+			if idx > 0 && idx&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, stats, err
+				}
+				runtime.Gosched()
 			}
 			var nodeID uint64
 			var okMap bool
-			found, vErr := snap.View(ctx, encodeVecDocMapKey(s.colID, spec.ID, docID), func(val []byte) error {
+			found, vErr := viewSrc.View(ctx, encodeVecDocMapKeyInto(&dKeyBuf, s.colID, spec.ID, docID), func(val []byte) error {
 				nodeID, _, okMap = decodeVecDocMapVal(val)
 				return nil
 			})
@@ -1316,7 +1442,7 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 				continue
 			}
 			stats.VisitedNodes++
-			travDist, okD, dErr := evalExactNodeDistOnSnap(ctx, snap, s.colID, spec.ID, nodeID, pq, vOpts.Metric, vOpts.Quantization)
+			travDist, okD, dErr := evalExactNodeDistOnSnap(ctx, viewSrc, s.colID, spec.ID, nodeID, pq, vOpts.Metric, vOpts.Quantization)
 			if dErr != nil {
 				return nil, stats, dErr
 			}
@@ -1438,7 +1564,7 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 		}
 		seenDocs[docID] = struct{}{}
 
-		exactTrav, okExact, eErr := evalExactNodeDistOnSnap(ctx, snap, s.colID, spec.ID, cand.nodeID, pq, vOpts.Metric, vOpts.Quantization)
+		exactTrav, okExact, eErr := evalExactNodeDistOnSnap(ctx, viewSrc, s.colID, spec.ID, cand.nodeID, pq, vOpts.Metric, vOpts.Quantization)
 		if eErr != nil {
 			return nil, stats, eErr
 		}
@@ -1455,13 +1581,22 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 	// Safety net for beam_filter with indexed CandidateIDs: if beam returned < K matches and CandidateIDs is bounded,
 	// evaluate remaining matching CandidateIDs directly so disconnected clusters never lose recall!
 	if strategy == "beam_filter" && len(hits) < k && opts.CandidateIDs != nil && len(opts.CandidateIDs) <= 4096 {
+		var dKeyBuf [272]byte
+		idx := 0
 		for docID := range opts.CandidateIDs {
 			if _, already := seenDocs[docID]; already {
 				continue
 			}
+			idx++
+			if idx&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, stats, err
+				}
+				runtime.Gosched()
+			}
 			var nodeID uint64
 			var okMap bool
-			found, vErr := snap.View(ctx, encodeVecDocMapKey(s.colID, spec.ID, docID), func(val []byte) error {
+			found, vErr := viewSrc.View(ctx, encodeVecDocMapKeyInto(&dKeyBuf, s.colID, spec.ID, docID), func(val []byte) error {
 				nodeID, _, okMap = decodeVecDocMapVal(val)
 				return nil
 			})
@@ -1472,7 +1607,7 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 				continue
 			}
 			stats.VisitedNodes++
-			exactTrav, okD, dErr := evalExactNodeDistOnSnap(ctx, snap, s.colID, spec.ID, nodeID, pq, vOpts.Metric, vOpts.Quantization)
+			exactTrav, okD, dErr := evalExactNodeDistOnSnap(ctx, viewSrc, s.colID, spec.ID, nodeID, pq, vOpts.Metric, vOpts.Quantization)
 			if dErr != nil {
 				return nil, stats, dErr
 			}

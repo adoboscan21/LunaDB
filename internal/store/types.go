@@ -239,6 +239,9 @@ type VectorSearchOptions struct {
 	CandidateIDs map[string]struct{}              // exact candidate set for pre_filter or indexed beam_filter
 	FilterFn     func(docID string) (bool, error) // fallback predicate for non-indexed beam_filter
 	OnMemAlloc   func(bytes int64) error
+	Snapshot     storage.Snapshot                 // optional caller-owned MVCC snapshot (forces vecPageCache bypass)
+	ReadSeq      uint64                           // MVCC readSeq matching Snapshot
+	BypassCache  bool                             // forces direct Pebble snapshot reads bypassing vecPageCache
 }
 
 // VectorSearchHit holds one KNN match with exact/reranked distance and normalized similarity score.

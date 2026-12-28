@@ -480,9 +480,9 @@ func closeEngineLocked() error {
 		err = e.storage.Close()
 		e.storage = nil
 	}
-	// Close and clear caches strictly AFTER closing Pebble storage so concurrent GetMany readers
-	// cannot re-insert stale entries into an orphaned docHotCache during shutdown fsync.
-	e.vecCache.Clear()
+	// Close and clear caches strictly AFTER closing Pebble storage so concurrent readers
+	// cannot re-insert stale entries into an orphaned cache during shutdown fsync.
+	e.vecCache.Close()
 	e.docCache.Close()
 	return err
 }
@@ -561,7 +561,12 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	if err := b.DeleteRange(storage.EncodeReplKey(baseLSN+1), storage.PrefixUpperBound([]byte{storage.NSRepl})); err != nil {
 		return err
 	}
-	if err := b.Commit(context.Background(), storage.SyncDurable); err != nil {
+	e.vecCache.BeginWrite()
+	e.vecCache.Clear()
+	err = b.Commit(context.Background(), storage.SyncDurable)
+	e.vecCache.Clear()
+	e.vecCache.EndWrite()
+	if err != nil {
 		return err
 	}
 	e.replMu.Lock()
@@ -573,7 +578,6 @@ func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	if baseLSN >= e.nextSeq.Load() {
 		e.nextSeq.Store(baseLSN + 1)
 	}
-	e.vecCache.Clear()
 	e.docCache.Clear()
 	return nil
 }
@@ -921,6 +925,14 @@ func (e *Engine) DocCache() *docHotCache {
 		return nil
 	}
 	return e.docCache
+}
+
+// VecCache returns the engine's bounded MVCC-aware vector page cache (or nil if unavailable).
+func (e *Engine) VecCache() *vecPageCache {
+	if e == nil {
+		return nil
+	}
+	return e.vecCache
 }
 
 // MemoryProfile returns the normalized memory profile configured on the engine.
@@ -1385,10 +1397,12 @@ type TrackedBatch struct {
 	pendingMerges       map[string][]int64
 	pendingRollupMerges map[string]*rollupMergeState
 	vecWrites           map[string][]byte // nil slice means deleted/evicted
-	vecClearAll   bool
-	docKeys       []string
-	docClearCols  []uint32
-	docClearAll   bool
+	vecClearCols        []uint32
+	vecClearIndexes     [][2]uint32
+	vecClearAll         bool
+	docKeys             []string
+	docClearCols        []uint32
+	docClearAll         bool
 }
 
 // SetSkipFencing exempts internal local recovery/system batches from primary lease fencing checks.
@@ -1419,7 +1433,15 @@ func (tb *TrackedBatch) recordVecSet(key, val []byte) {
 	if tb.vecWrites == nil {
 		tb.vecWrites = make(map[string][]byte, 32)
 	}
-	if len(val) <= maxVecCacheValBytes {
+	tag := key[9]
+	// Eagerly cache compact core/doc-map entries on commit; tag 'r' (exact float32) is invalidate-only
+	// so bulk ingestion never floods the 'r' sub-budget and hot reads populate it lazily.
+	if tag == 'r' {
+		tb.vecWrites[string(key)] = nil
+		return
+	}
+	maxVal := maxVecValBytesForTag(tag)
+	if maxVal > 0 && len(val) <= maxVal {
 		cp := make([]byte, len(val))
 		copy(cp, val)
 		tb.vecWrites[string(key)] = cp
@@ -1605,13 +1627,26 @@ func (tb *TrackedBatch) invalidatePreCommitVecCache() {
 		tb.engine.vecCache.Clear()
 		return
 	}
+	for _, colID := range tb.vecClearCols {
+		tb.engine.vecCache.InvalidateCollection(colID)
+	}
+	for _, pair := range tb.vecClearIndexes {
+		tb.engine.vecCache.InvalidateIndex(pair[0], pair[1])
+	}
 	for k := range tb.vecWrites {
 		tb.engine.vecCache.DeleteKeyString(k)
 	}
 }
 
 func (tb *TrackedBatch) applyPostCommitVecCache() {
-	if tb.engine == nil || tb.engine.vecCache == nil || tb.vecClearAll || len(tb.vecWrites) == 0 {
+	if tb.engine == nil || tb.engine.vecCache == nil {
+		return
+	}
+	if tb.vecClearAll || len(tb.vecClearCols) > 0 || len(tb.vecClearIndexes) > 0 {
+		tb.invalidatePreCommitVecCache()
+		return
+	}
+	if len(tb.vecWrites) == 0 {
 		return
 	}
 	cacheSeq := tb.engine.nextSeq.Add(1)
@@ -1658,8 +1693,14 @@ func (tb *TrackedBatch) DeleteRange(start, end []byte) error {
 			}
 		}
 	}
-	if (len(start) == 0 || start[0] <= storage.NSVector) && (len(end) == 0 || end[0] >= storage.NSVector) {
-		tb.vecClearAll = true
+	if tb.engine != nil && tb.engine.vecCache != nil && !tb.vecClearAll && (len(start) == 0 || start[0] <= storage.NSVector) && (len(end) == 0 || end[0] >= storage.NSVector) {
+		if colID, idxID, ok := parseExactVectorIndexRange(start, end); ok {
+			tb.vecClearIndexes = append(tb.vecClearIndexes, [2]uint32{colID, idxID})
+		} else if colID, ok := parseExactVectorCollectionRange(start, end); ok {
+			tb.vecClearCols = append(tb.vecClearCols, colID)
+		} else {
+			tb.vecClearAll = true
+		}
 	}
 	if tb.engine != nil && tb.engine.docCache != nil && !tb.docClearAll && (len(start) == 0 || start[0] <= storage.NSData) && (len(end) == 0 || end[0] >= storage.NSData) {
 		if colID, ok := parseExactCollectionDataRange(start, end); ok {
@@ -1734,18 +1775,23 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 			obs.Global.FencedRejections.Add(1)
 			return ErrFencedPrimary
 		}
+		tb.engine.vecCache.BeginWrite()
 		tb.invalidatePreCommitVecCache()
 		tb.engine.docCache.BeginWrite()
 		tb.invalidateDocCache()
 		err := tb.batch.Commit(ctx, storage.SyncDurable)
 		tb.invalidateDocCache()
 		tb.engine.docCache.EndWrite()
-		curLSN := tb.engine.lastLSN.Load()
-		tb.engine.ckptMu.RUnlock()
 		if err != nil {
+			tb.invalidatePreCommitVecCache()
+			tb.engine.vecCache.EndWrite()
+			tb.engine.ckptMu.RUnlock()
 			return err
 		}
 		tb.applyPostCommitVecCache()
+		tb.engine.vecCache.EndWrite()
+		curLSN := tb.engine.lastLSN.Load()
+		tb.engine.ckptMu.RUnlock()
 		tb.assignedLSN = curLSN
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
@@ -1785,17 +1831,21 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		return err
 	}
 
+	tb.engine.vecCache.BeginWrite()
 	tb.invalidatePreCommitVecCache()
 	tb.engine.docCache.BeginWrite()
 	tb.invalidateDocCache()
 	if err := tb.batch.CommitNoSyncWait(ctx); err != nil {
 		tb.invalidateDocCache()
 		tb.engine.docCache.EndWrite()
+		tb.invalidatePreCommitVecCache()
+		tb.engine.vecCache.EndWrite()
 		tb.engine.replCommitMu.Unlock()
 		tb.engine.ckptMu.RUnlock()
 		return err
 	}
 	tb.applyPostCommitVecCache()
+	tb.engine.vecCache.EndWrite()
 	tb.invalidateDocCache()
 	tb.engine.docCache.EndWrite()
 
@@ -1943,6 +1993,8 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 		defer b.Close()
 
 		var touchedVecKeys [][]byte
+		var clearVecCols []uint32
+		var clearVecIndexes [][2]uint32
 		clearVecAll := false
 		var touchedDocKeys [][]byte
 		var clearDocCols []uint32
@@ -1973,8 +2025,14 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 						return err
 					}
 				case ReplOpDeleteRange:
-					if (len(op.Key) == 0 || op.Key[0] <= storage.NSVector) && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
-						clearVecAll = true
+					if e.vecCache != nil && !clearVecAll && (len(op.Key) == 0 || op.Key[0] <= storage.NSVector) && (len(op.Value) == 0 || op.Value[0] >= storage.NSVector) {
+						if colID, idxID, ok := parseExactVectorIndexRange(op.Key, op.Value); ok {
+							clearVecIndexes = append(clearVecIndexes, [2]uint32{colID, idxID})
+						} else if colID, ok := parseExactVectorCollectionRange(op.Key, op.Value); ok {
+							clearVecCols = append(clearVecCols, colID)
+						} else {
+							clearVecAll = true
+						}
 					}
 					if e.docCache != nil && !clearDocAll && (len(op.Key) == 0 || op.Key[0] <= storage.NSData) && (len(op.Value) == 0 || op.Value[0] >= storage.NSData) {
 						if colID, ok := parseExactCollectionDataRange(op.Key, op.Value); ok {
@@ -1990,6 +2048,24 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 			}
 		}
 
+		invalidateReplVecCache := func() {
+			if e.vecCache == nil {
+				return
+			}
+			if clearVecAll {
+				e.vecCache.Clear()
+				return
+			}
+			for _, colID := range clearVecCols {
+				e.vecCache.InvalidateCollection(colID)
+			}
+			for _, pair := range clearVecIndexes {
+				e.vecCache.InvalidateIndex(pair[0], pair[1])
+			}
+			for _, vk := range touchedVecKeys {
+				e.vecCache.DeleteKey(vk)
+			}
+		}
 		invalidateReplDocCache := func() {
 			if e.docCache == nil {
 				return
@@ -2005,13 +2081,8 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 				e.docCache.InvalidateKey(dk)
 			}
 		}
-		if clearVecAll {
-			e.vecCache.Clear()
-		} else {
-			for _, vk := range touchedVecKeys {
-				e.vecCache.DeleteKey(vk)
-			}
-		}
+		e.vecCache.BeginWrite()
+		invalidateReplVecCache()
 		e.docCache.BeginWrite()
 		invalidateReplDocCache()
 		// Persist a bounded hot window of ReplRecords in NSRepl (0x05) on live replicas so that if this replica is
@@ -2022,6 +2093,8 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 				if err := b.Set(storage.EncodeReplKey(recs[i].LSN), rawRecords[i]); err != nil {
 					invalidateReplDocCache()
 					e.docCache.EndWrite()
+					invalidateReplVecCache()
+					e.vecCache.EndWrite()
 					return err
 				}
 			}
@@ -2031,6 +2104,8 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 				if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
 					invalidateReplDocCache()
 					e.docCache.EndWrite()
+					invalidateReplVecCache()
+					e.vecCache.EndWrite()
 					return err
 				}
 			}
@@ -2040,15 +2115,21 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 		if err := b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:]); err != nil {
 			invalidateReplDocCache()
 			e.docCache.EndWrite()
+			invalidateReplVecCache()
+			e.vecCache.EndWrite()
 			return err
 		}
 		if err := b.Commit(ctx, storage.SyncDurable); err != nil {
 			invalidateReplDocCache()
 			e.docCache.EndWrite()
+			invalidateReplVecCache()
+			e.vecCache.EndWrite()
 			return err
 		}
 		invalidateReplDocCache()
 		e.docCache.EndWrite()
+		invalidateReplVecCache()
+		e.vecCache.EndWrite()
 		e.replMu.Lock()
 		e.lastLSN.Store(lastRec.LSN)
 		e.assignedLSN = lastRec.LSN

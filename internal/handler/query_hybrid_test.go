@@ -165,3 +165,77 @@ func TestPhaseC_HybridQueryPlannerAndExplainModes(t *testing.T) {
 		t.Fatalf("unexpected RRF results: %+v", docsRRF)
 	}
 }
+
+func TestVectorPreFilter_HandlerMVCCIsolation(t *testing.T) {
+	dir := t.TempDir()
+	opts := store.EngineOptions{
+		DataDir:           dir,
+		CacheSizeBytes:    16 << 20,
+		MemTableSizeBytes: 8 << 20,
+		MaxOpenFiles:      128,
+		MinFreeDiskBytes:  0,
+		MemoryProfile:     "low",
+		Role:              store.RolePrimary,
+	}
+	if err := store.InitEngine(opts); err != nil {
+		t.Fatalf("InitEngine: %v", err)
+	}
+	defer func() { _ = store.CloseEngine() }()
+
+	cm := store.NewCollectionManager()
+	if err := cm.InitializeFromDisk(); err != nil {
+		t.Fatalf("InitializeFromDisk: %v", err)
+	}
+	tm := store.NewTransactionManager(cm)
+	col, err := cm.CreateCollection("mvcc_h")
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	ctx := context.Background()
+	_, _ = col.CreateIndexEx(ctx, store.IndexSpec{Name: "idx_t", Fields: []store.IndexFieldSpec{{Field: "tenant", Direction: "asc"}}})
+	_, _ = col.CreateIndexEx(ctx, store.IndexSpec{
+		Name:   "idx_v",
+		Type:   store.IndexTypeVector,
+		Fields: []store.IndexFieldSpec{{Field: "vec"}},
+		Vector: &store.VectorIndexOptions{Dimensions: 4, Metric: "cosine", Quantization: "int8"},
+	})
+	rawOld, _ := bson.Marshal(bson.M{"_id": "d1", "tenant": "t1", "vec": []float64{1, 0, 0, 0}})
+	rawNew, _ := bson.Marshal(bson.M{"_id": "d1", "tenant": "t1", "vec": []float64{0, 1, 0, 0}})
+	if err := col.Set("d1", rawOld); err != nil {
+		t.Fatalf("Set old: %v", err)
+	}
+
+	txID, err := tm.BeginEx(store.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginEx: %v", err)
+	}
+	defer func() { _ = tm.Rollback(txID) }()
+
+	// Update after tx start and warm vecPageCache via non-tx handler query
+	if err := col.Set("d1", rawNew); err != nil {
+		t.Fatalf("Set new: %v", err)
+	}
+	nonTxH := &ConnectionHandler{CollectionManager: cm, TransactionManager: tm, IsAuthenticated: true, IsRoot: true}
+	txH := &ConnectionHandler{CollectionManager: cm, TransactionManager: tm, CurrentTransactionID: txID, IsAuthenticated: true, IsRoot: true}
+	q := &Query{
+		Filter:       map[string]any{"field": "tenant", "op": "=", "value": "t1"},
+		VectorSearch: &VectorSearchClause{Field: "vec", Vector: []float64{0, 1, 0, 0}, K: 1},
+		Projection:   []string{"_id", "_distance"},
+	}
+	resNonTx, _, err := nonTxH.processCollectionQueryEx("mvcc_h", q)
+	if err != nil {
+		t.Fatalf("non-tx query: %v", err)
+	}
+	nonTxDist := resNonTx.([]bson.M)[0]["_distance"].(float64)
+	if nonTxDist > 0.01 {
+		t.Fatalf("expected non-tx query to match new vector (dist~0), got %v", nonTxDist)
+	}
+	resTx, _, err := txH.processCollectionQueryEx("mvcc_h", q)
+	if err != nil {
+		t.Fatalf("tx query: %v", err)
+	}
+	txDist := resTx.([]bson.M)[0]["_distance"].(float64)
+	if txDist < 0.9 {
+		t.Fatalf("expected MVCC tx query to see old vector (dist~1.0), got %v", txDist)
+	}
+}
