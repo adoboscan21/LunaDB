@@ -49,6 +49,7 @@ type dbClient interface {
 	DeleteIndex(ctx context.Context, col, name string) error
 	InsertBatch(ctx context.Context, col string, items map[string][]byte, onDuplicate string) (inserted, updated, skipped int, err error)
 	QueryPage(ctx context.Context, col string, query map[string]any) (docs []bson.M, nextCursor string, explain bson.M, err error)
+	Mutate(ctx context.Context, col, key string, req map[string]any) (map[string]any, error)
 	GetMany(ctx context.Context, col string, keys []string) (docs []bson.M, missing []string, err error)
 	RollupCreate(ctx context.Context, col string, spec store.RollupSpec) (store.RollupSpec, error)
 	RollupList(ctx context.Context, col string) ([]store.RollupSpec, error)
@@ -551,6 +552,33 @@ func (c *l4DBClient) QueryPage(ctx context.Context, col string, query map[string
 		return nil, "", bson.M{"plan": env.Results}, nil
 	}
 	return env.Results, env.NextCursor, nil, nil
+}
+
+func (c *l4DBClient) Mutate(ctx context.Context, col, key string, req map[string]any) (map[string]any, error) {
+	payload, err := bson.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+		return protocol.WriteCollectionItemMutateCommand(w, col, key, payload)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if st != protocol.StatusOk {
+		return nil, formatWireErr(st, msg, data)
+	}
+	out := map[string]any{"ok": true}
+	if len(data) > 0 {
+		var m bson.M
+		if err := bson.Unmarshal(data, &m); err != nil {
+			return nil, err
+		}
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out, nil
 }
 
 func (c *l4DBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
@@ -1084,6 +1112,49 @@ func (e *edgeDBClient) QueryPage(ctx context.Context, col string, query map[stri
 	return wrap.Results, wrap.NextCursor, nil, nil
 }
 
+func (e *edgeDBClient) Mutate(ctx context.Context, col, key string, req map[string]any) (map[string]any, error) {
+	rpcBody := map[string]any{
+		"op":         "mutate",
+		"collection": col,
+		"key":        key,
+		"update":     req["update"],
+		"upsert":     req["upsert"],
+	}
+	if c, ok := req["condition"]; ok {
+		rpcBody["condition"] = c
+	}
+	if rd, ok := req["return_document"]; ok {
+		rpcBody["return_document"] = rd
+	}
+	bodyBytes, err := json.Marshal(rpcBody)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/rpc", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", e.authHeader)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := e.httpCli.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	if rErr != nil {
+		return nil, rErr
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("edge mutate HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rb, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (e *edgeDBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
 	bodyBytes, err := json.Marshal(map[string]any{"keys": keys})
 	if err != nil {
@@ -1268,8 +1339,16 @@ func (e *edgeDBClient) Watch(ctx context.Context, opts map[string]any, onEvent f
 			var frame map[string]any
 			if jErr := json.Unmarshal(line, &frame); jErr == nil {
 				switch frame["type"] {
-				case "heartbeat":
+				case "ready", "heartbeat":
 					continue
+				case "end":
+					if code, _ := frame["code"].(string); code != "" {
+						return fmt.Errorf("%s: %v", code, frame["error"])
+					}
+					if errMsg, _ := frame["error"].(string); errMsg != "" {
+						return fmt.Errorf("%s", errMsg)
+					}
+					return nil
 				case "error":
 					return fmt.Errorf("%v: %v", frame["code"], frame["error"])
 				default:

@@ -45,8 +45,10 @@ type ReplicaClient struct {
 	cfg           ReplicaClientConfig
 	minTerm       uint64
 	cm            *store.CollectionManager
-	appliedLSN    atomic.Uint64
-	forceSnapshot atomic.Bool
+	appliedLSN      atomic.Uint64
+	primaryLSN      atomic.Uint64
+	lastHeartbeatAt atomic.Int64
+	forceSnapshot   atomic.Bool
 	quit          chan struct{}
 	wakeCh        chan struct{}
 	stopOnce      sync.Once
@@ -482,6 +484,8 @@ func (rc *ReplicaClient) runOnce() error {
 			if _, err := io.ReadFull(br, lsnBuf[:]); err != nil {
 				return err
 			}
+			rc.primaryLSN.Store(binary.LittleEndian.Uint64(lsnBuf[:]))
+			rc.lastHeartbeatAt.Store(time.Now().UTC().UnixNano())
 			if err := sendAck(rc.appliedLSN.Load()); err != nil {
 				return err
 			}
@@ -490,6 +494,26 @@ func (rc *ReplicaClient) runOnce() error {
 			return fmt.Errorf("unknown replication frame type 0x%02x", frameType)
 		}
 	}
+}
+
+// ReplicaSelfLag returns the replica's locally observed primary LSN, applied LSN, LSN delta, and heartbeat staleness in ms.
+func (rc *ReplicaClient) ReplicaSelfLag() (primaryLSN, appliedLSN, lagLSN uint64, lagMs float64) {
+	if rc == nil {
+		return 0, 0, 0, 0
+	}
+	appliedLSN = rc.appliedLSN.Load()
+	primaryLSN = rc.primaryLSN.Load()
+	if primaryLSN > appliedLSN {
+		lagLSN = primaryLSN - appliedLSN
+	}
+	lastHB := rc.lastHeartbeatAt.Load()
+	if lagLSN > 0 && lastHB > 0 {
+		diff := time.Now().UTC().UnixNano() - lastHB
+		if diff > 0 {
+			lagMs = float64(diff) / float64(time.Millisecond)
+		}
+	}
+	return primaryLSN, appliedLSN, lagLSN, lagMs
 }
 
 // Close terminates the replica stream cleanly.

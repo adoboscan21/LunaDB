@@ -508,6 +508,7 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			}
 		}
 
+		cmdStart := time.Now()
 		switch cmdType {
 		case protocol.CmdCommit:
 			h.HandleCommit(wr, conn)
@@ -593,6 +594,9 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 			slog.Warn("Received unhandled command type", "command_type", cmdType, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusBadCommand, fmt.Sprintf("BAD COMMAND: Unhandled command type %d", cmdType), nil)
 			return
+		}
+		if cmdType != protocol.CmdReplStream && cmdType != protocol.CmdWatch && cmdType != protocol.CmdHello {
+			obs.Global.OpLatency.Observe(time.Since(cmdStart))
 		}
 
 		// Si ocurrió cualquier error de lectura de payload / framing o escritura, cerramos la conexión para impedir desincronización TCP (P1-09).

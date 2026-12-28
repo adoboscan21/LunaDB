@@ -98,6 +98,28 @@ func runServerAdminUsage() int {
 	return 0
 }
 
+// runServerAdminGet sends a local UDS GET to /admin/* (e.g. /admin/repl, /admin/health).
+// Usage: lunadb-server admin-get </admin/path>
+func runServerAdminGet(args []string) int {
+	if len(args) < 1 || !strings.HasPrefix(args[0], "/admin/") {
+		fmt.Fprintln(os.Stderr, "usage: lunadb-server admin-get </admin/path>")
+		return 2
+	}
+	code, raw, err := callLocalAdminSocket(http.MethodGet, args[0], nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "admin-get %s failed: %v\n", args[0], err)
+		return 1
+	}
+	_, _ = os.Stdout.Write(raw)
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		_, _ = os.Stdout.Write([]byte("\n"))
+	}
+	if code < 200 || code >= 300 {
+		return 2
+	}
+	return 0
+}
+
 // runServerAdminPost sends an authenticated local UDS POST to /admin/* (e.g. /admin/lease, /admin/promote, /admin/repoint).
 // Usage: lunadb-server admin-post </admin/path> [jsonBody]
 func runServerAdminPost(args []string) int {

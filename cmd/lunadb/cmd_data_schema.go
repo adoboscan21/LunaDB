@@ -874,6 +874,8 @@ func runQueryOrExplainCommand(ctx context.Context, forceExplain bool, args []str
 	bindDBFlags(fs, &dbOpts)
 	collection := fs.String("collection", "", "Target collection name")
 	queryStr := fs.String("query", "{}", "JSON query specification (filter, search, vector_search, order_by, limit, ...)")
+	readPref := fs.String("read-preference", "", "Optional read preference: primary | secondaryPreferred")
+	minLSN := fs.Uint64("min-lsn", 0, "Optional causal minimum LSN watermark")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -889,6 +891,12 @@ func runQueryOrExplainCommand(ctx context.Context, forceExplain bool, args []str
 	}
 	if rawF, ok := qMap["filter"].(map[string]any); ok {
 		qMap["filter"] = normalizeCLIFilter(rawF)
+	}
+	if rp := strings.TrimSpace(*readPref); rp != "" {
+		qMap["read_preference"] = rp
+	}
+	if *minLSN > 0 {
+		qMap["min_lsn"] = int64(*minLSN)
 	}
 	if forceExplain {
 		qMap["explain"] = true
@@ -919,6 +927,68 @@ func runQueryOrExplainCommand(ctx context.Context, forceExplain bool, args []str
 		"results":     docs,
 		"next_cursor": nextCur,
 	})
+	return 0
+}
+
+func runMutateCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("lunadb mutate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbOpts dbConnectOptions
+	bindDBFlags(fs, &dbOpts)
+	collection := fs.String("collection", "", "Target collection name")
+	key := fs.String("key", "", "Document _id key")
+	updateStr := fs.String("update", "", "Atomic update JSON document (e.g. '{\"$inc\":{\"views\":1}}')")
+	condStr := fs.String("condition", "", "Optional CAS filter JSON condition")
+	upsert := fs.Bool("upsert", false, "Insert document if key does not exist")
+	returnDoc := fs.String("return-document", "after", "Return document mode: none | before | after")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	col := strings.TrimSpace(*collection)
+	if col == "" || strings.TrimSpace(*updateStr) == "" {
+		fmt.Fprintln(stderr, "usage: lunadb mutate [flags] --collection <name> [--key <id>] --update '<json>' [--condition '<json>'] [--upsert] [--return-document after|before|none]")
+		return 1
+	}
+	if strings.TrimSpace(*key) == "" && !*upsert {
+		fmt.Fprintln(stderr, "error: --key is required unless --upsert is set")
+		return 1
+	}
+	updateMap, _, err := extjson.ParseDocumentBytes([]byte(*updateStr), extjson.Options{})
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid --update JSON: %v\n", err)
+		return 1
+	}
+	var condMap map[string]any
+	if strings.TrimSpace(*condStr) != "" {
+		condMap, _, err = extjson.ParseDocumentBytes([]byte(*condStr), extjson.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "invalid --condition JSON: %v\n", err)
+			return 1
+		}
+		condMap = normalizeCLIFilter(condMap)
+	}
+	reqObj := map[string]any{
+		"update":          updateMap,
+		"upsert":          *upsert,
+		"return_document": strings.TrimSpace(*returnDoc),
+	}
+	if len(condMap) > 0 {
+		reqObj["condition"] = condMap
+	}
+
+	db, err := openDBClient(ctx, dbOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "connection error: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	res, err := db.Mutate(ctx, col, strings.TrimSpace(*key), reqObj)
+	if err != nil {
+		fmt.Fprintf(stderr, "mutate failed: %v\n", err)
+		return 1
+	}
+	writePrettyJSON(stdout, res)
 	return 0
 }
 

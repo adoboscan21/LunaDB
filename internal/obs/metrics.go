@@ -8,9 +8,132 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const latencyWindowDuration = 30 * time.Second
+
+// latencyBucketBoundsUs defines 24 logarithmic microsecond buckets (100us .. 10s+).
+var latencyBucketBoundsUs = [24]int64{
+	100, 200, 350, 500, 750,
+	1000, 1500, 2000, 3000, 5000,
+	7500, 10000, 15000, 25000, 40000,
+	60000, 100000, 150000, 250000, 500000,
+	1000000, 2500000, 5000000, 10000000,
+}
+
+type latencyWindow struct {
+	startUnixNano atomic.Int64
+	buckets       [len(latencyBucketBoundsUs) + 1]atomic.Uint64
+	total         atomic.Uint64
+}
+
+func (lw *latencyWindow) reset(nowNano int64) {
+	for i := range lw.buckets {
+		lw.buckets[i].Store(0)
+	}
+	lw.total.Store(0)
+	lw.startUnixNano.Store(nowNano)
+}
+
+// LatencyHistogram tracks recent operation latencies in two rotating 30s windows with lock-free observations.
+type LatencyHistogram struct {
+	rotMu   sync.Mutex
+	active  atomic.Int32
+	windows [2]latencyWindow
+}
+
+// Observe records one operation duration into the active rotating bucket window.
+func (h *LatencyHistogram) Observe(d time.Duration) {
+	if h == nil || d < 0 {
+		return
+	}
+	us := d.Microseconds()
+	idx := len(latencyBucketBoundsUs)
+	for i, bound := range latencyBucketBoundsUs {
+		if us <= bound {
+			idx = i
+			break
+		}
+	}
+	now := time.Now().UnixNano()
+	act := h.active.Load()
+	w := &h.windows[act]
+	start := w.startUnixNano.Load()
+	if start == 0 || now-start >= int64(latencyWindowDuration) {
+		if h.rotMu.TryLock() {
+			act = h.active.Load()
+			w = &h.windows[act]
+			start = w.startUnixNano.Load()
+			if start == 0 || now-start >= int64(latencyWindowDuration) {
+				next := 1 - act
+				h.windows[next].reset(now)
+				h.active.Store(next)
+				w = &h.windows[next]
+			}
+			h.rotMu.Unlock()
+		}
+	}
+	w.buckets[idx].Add(1)
+	w.total.Add(1)
+}
+
+// Percentiles returns recent (p50Ms, p95Ms, p99Ms) computed over active + previous window (<= 60s).
+func (h *LatencyHistogram) Percentiles() (p50Ms, p95Ms, p99Ms float64) {
+	if h == nil {
+		return 0, 0, 0
+	}
+	now := time.Now().UnixNano()
+	maxAge := int64(2 * latencyWindowDuration)
+	var counts [len(latencyBucketBoundsUs) + 1]uint64
+	var total uint64
+	for i := range h.windows {
+		st := h.windows[i].startUnixNano.Load()
+		if st == 0 || now-st > maxAge {
+			continue
+		}
+		for b := range counts {
+			c := h.windows[i].buckets[b].Load()
+			counts[b] += c
+			total += c
+		}
+	}
+	if total == 0 {
+		return 0, 0, 0
+	}
+	return quantileMs(&counts, total, 0.50), quantileMs(&counts, total, 0.95), quantileMs(&counts, total, 0.99)
+}
+
+func quantileMs(counts *[len(latencyBucketBoundsUs) + 1]uint64, total uint64, q float64) float64 {
+	target := uint64(q * float64(total))
+	if target == 0 {
+		target = 1
+	}
+	var cum uint64
+	for i, c := range counts {
+		cum += c
+		if cum >= target {
+			if i < len(latencyBucketBoundsUs) {
+				var lo int64
+				if i > 0 {
+					lo = latencyBucketBoundsUs[i-1]
+				}
+				hi := latencyBucketBoundsUs[i]
+				prev := cum - c
+				frac := 0.5
+				if c > 0 {
+					frac = float64(target-prev) / float64(c)
+				}
+				us := float64(lo) + frac*float64(hi-lo)
+				return us / 1000.0
+			}
+			return float64(latencyBucketBoundsUs[len(latencyBucketBoundsUs)-1]) / 1000.0
+		}
+	}
+	return float64(latencyBucketBoundsUs[len(latencyBucketBoundsUs)-1]) / 1000.0
+}
 
 // Metrics holds lock-free runtime counters exposed via Prometheus /metrics and /admin/usage.
 type Metrics struct {
@@ -42,6 +165,11 @@ type Metrics struct {
 	DocCacheMisses      atomic.Uint64
 	DocCacheEvictions   atomic.Uint64
 	DocCacheBytes       atomic.Int64
+	VecCacheHits        atomic.Uint64
+	VecCacheMisses      atomic.Uint64
+	VecCacheEvictions   atomic.Uint64
+	VecCacheBytes       atomic.Int64
+	OpLatency           LatencyHistogram
 	BytesIn             atomic.Uint64
 	BytesOut            atomic.Uint64
 	QuotaRejections     atomic.Uint64
@@ -103,8 +231,13 @@ type EngineMetricsSnapshot struct {
 	Suspended          bool   `json:"suspended"`
 	Fenced             bool   `json:"fenced"`
 	FreeDiskBytes      uint64 `json:"free_disk_bytes"`
-	ReplicaAppliedLSN  uint64 `json:"replica_applied_lsn"`
-	ConnectedReplicas  int    `json:"connected_replicas"`
+	ReplicaAppliedLSN  uint64  `json:"replica_applied_lsn"`
+	ConnectedReplicas  int     `json:"connected_replicas"`
+	ReplMaxLagLSN      uint64  `json:"repl_max_lag_lsn"`
+	ReplMaxLagMs       float64 `json:"repl_max_lag_ms"`
+	BlockCacheHits     int64   `json:"block_cache_hits"`
+	BlockCacheMisses   int64   `json:"block_cache_misses"`
+	BlockCacheSize     int64   `json:"block_cache_size"`
 }
 
 // AdminServer serves /metrics, /healthz, and /readyz on an optional administrative bind address.
@@ -297,6 +430,55 @@ func StartAdminServer(addr string, snapshotFn func() EngineMetricsSnapshot) (*Ad
 		fmt.Fprintf(w, "# HELP lunadb_doc_cache_bytes Current memory used by hot document cache.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_doc_cache_bytes gauge\n")
 		fmt.Fprintf(w, "lunadb_doc_cache_bytes %d\n", Global.DocCacheBytes.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_vec_cache_hits_total Total vector page cache hits.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_vec_cache_hits_total counter\n")
+		fmt.Fprintf(w, "lunadb_vec_cache_hits_total %d\n", Global.VecCacheHits.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_vec_cache_misses_total Total vector page cache misses.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_vec_cache_misses_total counter\n")
+		fmt.Fprintf(w, "lunadb_vec_cache_misses_total %d\n", Global.VecCacheMisses.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_vec_cache_evictions_total Total vector page cache evictions.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_vec_cache_evictions_total counter\n")
+		fmt.Fprintf(w, "lunadb_vec_cache_evictions_total %d\n", Global.VecCacheEvictions.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_vec_cache_bytes Current memory used by vector page cache.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_vec_cache_bytes gauge\n")
+		fmt.Fprintf(w, "lunadb_vec_cache_bytes %d\n", Global.VecCacheBytes.Load())
+
+		fmt.Fprintf(w, "# HELP lunadb_block_cache_hits_total Total storage block cache hits.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_block_cache_hits_total counter\n")
+		fmt.Fprintf(w, "lunadb_block_cache_hits_total %d\n", snap.BlockCacheHits)
+
+		fmt.Fprintf(w, "# HELP lunadb_block_cache_misses_total Total storage block cache misses.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_block_cache_misses_total counter\n")
+		fmt.Fprintf(w, "lunadb_block_cache_misses_total %d\n", snap.BlockCacheMisses)
+
+		fmt.Fprintf(w, "# HELP lunadb_block_cache_bytes Current memory used by storage block cache.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_block_cache_bytes gauge\n")
+		fmt.Fprintf(w, "lunadb_block_cache_bytes %d\n", snap.BlockCacheSize)
+
+		p50Ms, p95Ms, p99Ms := Global.OpLatency.Percentiles()
+		fmt.Fprintf(w, "# HELP lunadb_op_latency_p50_ms Recent operation latency p50 in milliseconds.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_op_latency_p50_ms gauge\n")
+		fmt.Fprintf(w, "lunadb_op_latency_p50_ms %.3f\n", p50Ms)
+
+		fmt.Fprintf(w, "# HELP lunadb_op_latency_p95_ms Recent operation latency p95 in milliseconds.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_op_latency_p95_ms gauge\n")
+		fmt.Fprintf(w, "lunadb_op_latency_p95_ms %.3f\n", p95Ms)
+
+		fmt.Fprintf(w, "# HELP lunadb_op_latency_p99_ms Recent operation latency p99 in milliseconds.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_op_latency_p99_ms gauge\n")
+		fmt.Fprintf(w, "lunadb_op_latency_p99_ms %.3f\n", p99Ms)
+
+		fmt.Fprintf(w, "# HELP lunadb_repl_max_lag_lsn Maximum LSN lag across connected replicas.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_repl_max_lag_lsn gauge\n")
+		fmt.Fprintf(w, "lunadb_repl_max_lag_lsn %d\n", snap.ReplMaxLagLSN)
+
+		fmt.Fprintf(w, "# HELP lunadb_repl_max_lag_ms Maximum estimated replication lag in milliseconds.\n")
+		fmt.Fprintf(w, "# TYPE lunadb_repl_max_lag_ms gauge\n")
+		fmt.Fprintf(w, "lunadb_repl_max_lag_ms %.3f\n", snap.ReplMaxLagMs)
 
 		fmt.Fprintf(w, "# HELP lunadb_network_bytes_in_total Total TCP bytes received from clients.\n")
 		fmt.Fprintf(w, "# TYPE lunadb_network_bytes_in_total counter\n")

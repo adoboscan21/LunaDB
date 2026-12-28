@@ -110,6 +110,7 @@ type EngineStats struct {
 	DiskBytes           int64
 	MemTableBytes       uint64
 	CacheSizeBytes      int64
+	CacheMaxBytes       int64
 	CacheHits           int64
 	CacheMisses         int64
 	CacheHitRatio       float64

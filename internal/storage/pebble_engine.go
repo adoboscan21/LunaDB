@@ -750,10 +750,15 @@ func (e *pebbleEngine) Stats() EngineStats {
 		hitRatio = float64(m.BlockCache.Hits) / float64(totalLookups)
 	}
 	freeBytes := e.refreshDiskSpace(false)
+	var cacheMax int64
+	if e.cache != nil {
+		cacheMax = e.cache.MaxSize()
+	}
 	return EngineStats{
 		DiskBytes:            int64(m.DiskSpaceUsage()),
 		MemTableBytes:        m.MemTable.Size,
 		CacheSizeBytes:       m.BlockCache.Size,
+		CacheMaxBytes:        cacheMax,
 		CacheHits:            m.BlockCache.Hits,
 		CacheMisses:          m.BlockCache.Misses,
 		CacheHitRatio:        hitRatio,

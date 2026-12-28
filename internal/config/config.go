@@ -61,6 +61,7 @@ type Config struct {
 	ReplUser               string
 	ReplPassword           string
 	ReplSyncMode           string
+	ReplMinSyncReplicas    int
 	ReplSyncTimeout        time.Duration
 	ReplCertPath           string
 	ReplServerName         string
@@ -112,7 +113,8 @@ func NewDefaultConfig() Config {
 
 		Role:              "primary",
 		ReplEnabled:       false,
-		ReplSyncMode:      "async",
+		ReplSyncMode:         "async",
+		ReplMinSyncReplicas:  1,
 		ReplSyncTimeout:      5 * time.Second,
 		ReplCertPath:         "certificates/server.crt",
 		ReplHotWindowRecords: 16384,
@@ -270,11 +272,16 @@ func applyEnvConfig(cfg *Config) {
 		cfg.ReplPassword = v
 	}
 	if modeEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LUNADB_REPL_SYNC_MODE"))); modeEnv != "" {
-		if modeEnv == "async" || modeEnv == "semi_sync" {
+		if modeEnv == "async" || modeEnv == "semi_sync" || modeEnv == "strict_sync" {
 			cfg.ReplSyncMode = modeEnv
 		} else {
 			slog.Warn("Invalid LUNADB_REPL_SYNC_MODE, keeping default", "value", modeEnv, "default", cfg.ReplSyncMode)
 		}
+	}
+	overridePositiveInt("LUNADB_REPL_MIN_SYNC_REPLICAS", &cfg.ReplMinSyncReplicas)
+	overridePositiveInt("LUNADB_REPL_SYNC_MIN_REPLICAS", &cfg.ReplMinSyncReplicas)
+	if cfg.ReplMinSyncReplicas < 1 {
+		cfg.ReplMinSyncReplicas = 1
 	}
 	if v := os.Getenv("LUNADB_REPL_CERT_PATH"); v != "" {
 		cfg.ReplCertPath = v

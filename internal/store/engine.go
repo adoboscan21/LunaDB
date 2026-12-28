@@ -42,6 +42,7 @@ type EngineOptions struct {
 	WALArchiveDir       string
 	ObjectStore         *objstore.Client
 	BackupEncryptionKey []byte
+	OnReplPreCommit     func() error
 	OnReplCommit        func(lsn uint64, recBytes []byte) error
 }
 
@@ -270,6 +271,7 @@ type Engine struct {
 	assignedLSN        uint64 // highest LSN published to Pebble memtable (protected by replMu)
 	lastEncodedReplCRC uint32
 	lastAppliedReplCRC uint32
+	onReplPreHook      func() error
 	onReplHook         func(lsn uint64, recBytes []byte) error
 
 	// S3/R2 object storage, encryption key, and latest verified backup LSN anchor for WAL retention pruning
@@ -379,6 +381,7 @@ func InitEngine(opts EngineOptions) error {
 		opts:          opts,
 		storage:       engStorage,
 		inFlight:      make(map[uint64]struct{}, 64),
+		onReplPreHook: opts.OnReplPreCommit,
 		onReplHook:    opts.OnReplCommit,
 		objStore:      opts.ObjectStore,
 		backupEncKey:  append([]byte(nil), opts.BackupEncryptionKey...),
@@ -733,6 +736,12 @@ func (e *Engine) LatestVerifiedBackupLSN() uint64 {
 
 func (e *Engine) SetReplicationEnabled(enabled bool) {
 	e.replEnabled.Store(enabled)
+}
+
+func (e *Engine) SetReplPreCommitHook(fn func() error) {
+	e.replMu.Lock()
+	e.onReplPreHook = fn
+	e.replMu.Unlock()
 }
 
 func (e *Engine) SetReplCommitHook(fn func(lsn uint64, recBytes []byte) error) {
@@ -1768,6 +1777,19 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	}
 	estBytes := int64(tb.batch.EstimatedBytes())
 
+	// Deadlock-free fail-closed synchronous replication quorum pre-check BEFORE acquiring ckptMu/replCommitMu
+	// or assigning any LSN / writing any bytes to Pebble.
+	if tb.track && len(tb.replOps) > 0 && !tb.skipFencing && !tb.engine.IsReplica() {
+		tb.engine.replMu.Lock()
+		preHook := tb.engine.onReplPreHook
+		tb.engine.replMu.Unlock()
+		if preHook != nil {
+			if err := preHook(); err != nil {
+				return err
+			}
+		}
+	}
+
 	tb.engine.ckptMu.RLock()
 	if !tb.track || len(tb.replOps) == 0 {
 		if !tb.skipFencing && !tb.engine.IsReplica() && tb.engine.IsFenced() {
@@ -1878,6 +1900,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 	if hook != nil {
 		if err := hook(lsn, recBytes); err != nil {
 			slog.Warn("Replication commit hook returned error (commit already durable locally)", "lsn", lsn, "error", err)
+			return err
 		}
 	}
 	return nil

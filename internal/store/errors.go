@@ -45,8 +45,9 @@ var (
 	ErrQuotaExceeded     = errors.New("quota exceeded")
 	ErrRateLimited       = errors.New("operation rate limit exceeded")
 	ErrTenantSuspended   = errors.New("database instance is suspended")
-	ErrFencedPrimary     = errors.New("primary lease expired or fenced")
-	ErrReplDivergence    = errors.New("replication timeline term or PrevCRC32C divergence detected")
+	ErrFencedPrimary         = errors.New("primary lease expired or fenced")
+	ErrReplDivergence        = errors.New("replication timeline term or PrevCRC32C divergence detected")
+	ErrSyncQuorumUnavailable = errors.New("synchronous replication quorum unavailable")
 
 	// Atomic update operator errors (v2.2+)
 	ErrInvalidUpdateOp   = errors.New("invalid atomic update operator or conflicting paths")

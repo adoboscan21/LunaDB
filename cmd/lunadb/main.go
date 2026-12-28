@@ -52,6 +52,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return runQueryOrExplainCommand(ctx, false, args[1:], stdout, stderr)
 	case "explain":
 		return runQueryOrExplainCommand(ctx, true, args[1:], stdout, stderr)
+	case "mutate":
+		return runMutateCommand(ctx, args[1:], stdout, stderr)
 	case "mget":
 		return runMGetCommand(ctx, args[1:], stdout, stderr)
 	case "rollup":
@@ -89,7 +91,8 @@ Data & Schema Commands (L4 TLS --uri or HTTP/2 Edge --edge-url):
   import                             Stream NDJSON / JSON-array / MongoDB Extended JSON v2 in O(1) RAM
   export                             Deterministic keyset-paginated NDJSON export
   schema   pull|diff|apply           Declarative schema & B-Tree/BM25/HNSW index migrations (lunadb.schema.json)
-  query                              Execute JSON/Hybrid BM25+Vector query
+  query                              Execute JSON/Hybrid BM25+Vector query (--read-preference, --min-lsn)
+  mutate                             Apply atomic in-place update operators with optional CAS condition/upsert
   mget                               Batch-fetch multiple documents by _id over a single snapshot
   rollup   create|list|delete|query  Manage native incremental materialized rollups
   explain                            Inspect cost-based & hybrid query execution plan
@@ -103,14 +106,7 @@ func runMGetCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("mget", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var dbOpts dbConnectOptions
-	fs.StringVar(&dbOpts.URI, "uri", "", "L4 TLS connection URI")
-	fs.StringVar(&dbOpts.EdgeURL, "edge-url", "", "HTTP/2 Edge gateway URL")
-	fs.StringVar(&dbOpts.Token, "token", "", "Bearer session token")
-	fs.StringVar(&dbOpts.Username, "username", "", "Database username")
-	fs.StringVar(&dbOpts.Password, "password", "", "Database password")
-	fs.StringVar(&dbOpts.CertPath, "ca", "", "Path to PEM CA certificate")
-	fs.StringVar(&dbOpts.ServerName, "servername", "", "TLS SNI override")
-	fs.BoolVar(&dbOpts.Insecure, "insecure", false, "Skip TLS verification")
+	bindDBFlags(fs, &dbOpts)
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}

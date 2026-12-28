@@ -64,7 +64,8 @@ const (
 	ErrCodeRateLimited     = "ERR_RATE_LIMITED"
 	ErrCodeTenantSuspended = "ERR_TENANT_SUSPENDED"
 	ErrCodeEndpointWaking  = "ERR_ENDPOINT_WAKING"
-	ErrCodeFencedPrimary   = "ERR_FENCED_PRIMARY"
+	ErrCodeFencedPrimary          = "ERR_FENCED_PRIMARY"
+	ErrCodeSyncQuorumUnavailable  = "ERR_SYNC_QUORUM_UNAVAILABLE"
 
 	// Protocol v2.2 / v3.0 Atomic Update Operator, Change Stream & Causal Read codes
 	ErrCodeInvalidUpdateOp    = "ERR_INVALID_UPDATE_OP"

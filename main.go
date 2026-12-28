@@ -543,6 +543,8 @@ func main() {
 			os.Exit(runServerAdminScrub())
 		case "admin-usage":
 			os.Exit(runServerAdminUsage())
+		case "admin-get":
+			os.Exit(runServerAdminGet(os.Args[2:]))
 		case "admin-post":
 			os.Exit(runServerAdminPost(os.Args[2:]))
 		case "verify-pitr":
@@ -629,6 +631,7 @@ func main() {
 	}
 
 	replMgr := repl.NewManager(cfg.ReplSyncMode, cfg.ReplSyncTimeout, cfg.WALArchiveDir)
+	_ = replMgr.SetReplPolicy(cfg.ReplSyncMode, cfg.ReplMinSyncReplicas, cfg.ReplSyncTimeout)
 	replMgr.SetHotWindowRecords(cfg.ReplHotWindowRecords)
 	replMgr.ConfigureObjectStore(s3Client, encKey, cfg.WALRetentionHours)
 	defer replMgr.Close()
@@ -646,6 +649,7 @@ func main() {
 		WALArchiveDir:       cfg.WALArchiveDir,
 		ObjectStore:         s3Client,
 		BackupEncryptionKey: encKey,
+		OnReplPreCommit:     replMgr.PreCommitCheck,
 		OnReplCommit:        replMgr.OnCommitHook,
 	}
 	if err := store.InitEngine(engOpts); err != nil {
@@ -696,6 +700,7 @@ func main() {
 				os.Exit(1)
 			}
 			if eng := store.GetEngine(); eng != nil {
+				eng.SetReplPreCommitHook(replMgr.PreCommitCheck)
 				eng.SetReplCommitHook(replMgr.OnCommitHook)
 			}
 			if wErr := storage.AtomicWriteFile(s3Marker, []byte(strings.TrimSpace(cfg.RestoreS3Key)), 0640); wErr != nil {
@@ -716,6 +721,7 @@ func main() {
 			os.Exit(1)
 		}
 		if eng := store.GetEngine(); eng != nil {
+			eng.SetReplPreCommitHook(replMgr.PreCommitCheck)
 			eng.SetReplCommitHook(replMgr.OnCommitHook)
 		}
 
@@ -772,11 +778,14 @@ func main() {
 		}
 	}
 
-	// Arm mandatory HA primary lease fencing (if enabled) right before accepting external TCP traffic.
+	// Arm mandatory HA primary lease fencing (if enabled) and strict_sync quorum enforcement right before accepting external TCP traffic.
 	if cfg.LeaseRequired {
 		if eng := store.GetEngine(); eng != nil {
 			eng.SetLeaseRequired(true)
 		}
+	}
+	if store.NodeRole(cfg.Role) == store.RolePrimary {
+		replMgr.ArmStrictSync(true)
 	}
 
 	// --- 4. Hot-Reloadable TLS Server ---
@@ -831,7 +840,50 @@ func main() {
 			if cfg.WALArchiveDir != "" || s3Client != nil {
 				replMgr.StartPITRArchiver(2 * time.Second)
 			}
+			replMgr.ArmStrictSync(true)
 			return nil
+		},
+		GetReplStatus: func() admin.ReplAdminStatus {
+			snap := replMgr.StatusSnapshot()
+			out := admin.ReplAdminStatus{
+				SyncMode:        snap.SyncMode,
+				MinSyncReplicas: snap.MinSyncReplicas,
+				SyncTimeoutMs:   snap.SyncTimeoutMs,
+				PrimaryLSN:      snap.PrimaryLSN,
+				Term:            snap.Term,
+				QuorumHealthy:   snap.QuorumHealthy,
+				InSyncCount:     snap.InSyncCount,
+				ConnectedCount:  snap.ConnectedCount,
+				MaxLagLSN:       snap.MaxLagLSN,
+				MaxLagMs:        snap.MaxLagMs,
+				Replicas:        make([]admin.ReplicaLagStatus, 0, len(snap.Replicas)),
+			}
+			for _, r := range snap.Replicas {
+				out.Replicas = append(out.Replicas, admin.ReplicaLagStatus{
+					ReplicaID:     r.ReplicaID,
+					RemoteAddr:    r.RemoteAddr,
+					AppliedLSN:    r.AppliedLSN,
+					LagLSN:        r.LagLSN,
+					LagMs:         r.LagMs,
+					InSync:        r.InSync,
+					Bootstrapping: r.Bootstrapping,
+					LastAckAt:     r.LastAckAt,
+				})
+			}
+			return out
+		},
+		SetReplPolicy: func(syncMode string, minSync int, timeoutMs int64) error {
+			return replMgr.SetReplPolicy(syncMode, minSync, time.Duration(timeoutMs)*time.Millisecond)
+		},
+		GetReplicaSelfLag: func() (uint64, float64) {
+			replicaMu.Lock()
+			rc := replicaClient
+			replicaMu.Unlock()
+			if rc == nil {
+				return 0, 0
+			}
+			_, _, lagLSN, lagMs := rc.ReplicaSelfLag()
+			return lagLSN, lagMs
 		},
 		OnRepoint: func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error {
 			replicaMu.Lock()
@@ -885,6 +937,7 @@ func main() {
 				repApplied = rc.AppliedLSN()
 			}
 			susp, _, _ := eng.IsSuspended()
+			replSnap := replMgr.StatusSnapshot()
 			return obs.EngineMetricsSnapshot{
 				Ready:              true,
 				Role:               string(eng.Role()),
@@ -900,7 +953,12 @@ func main() {
 				Fenced:             eng.IsFenced(),
 				FreeDiskBytes:      st.FreeDiskBytes,
 				ReplicaAppliedLSN:  repApplied,
-				ConnectedReplicas:  replMgr.ConnectedReplicaCount(),
+				ConnectedReplicas:  replSnap.ConnectedCount,
+				ReplMaxLagLSN:      replSnap.MaxLagLSN,
+				ReplMaxLagMs:       replSnap.MaxLagMs,
+				BlockCacheHits:     st.CacheHits,
+				BlockCacheMisses:   st.CacheMisses,
+				BlockCacheSize:     st.CacheSizeBytes,
 			}
 		})
 		if err != nil {

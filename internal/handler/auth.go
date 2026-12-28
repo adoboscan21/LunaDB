@@ -649,14 +649,20 @@ func (h *ConnectionHandler) HandleChangeUserPassword(r io.Reader, conn net.Conn)
 		return
 	}
 
-	if !h.IsRoot {
+	if !h.IsRoot && !h.hasPermission(globalconst.SystemCollectionName, globalconst.PermissionWrite) {
 		slog.Warn("Unauthorized password change attempt", "user", h.AuthenticatedUser, "target_user", targetUsername, "remote_addr", remoteAddr)
-		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can change passwords.", nil)
+		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Insufficient privileges to change passwords.", nil)
 		return
 	}
 
 	if err := ValidateUsername(targetUsername); err != nil || newPassword == "" {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Target username and new password must be valid and non-empty.", nil)
+		return
+	}
+
+	if !h.IsRoot && targetUsername == "root" {
+		slog.Warn("Non-root attempted to change root password", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
+		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can change root password.", nil)
 		return
 	}
 
@@ -677,10 +683,17 @@ func (h *ConnectionHandler) HandleChangeUserPassword(r io.Reader, conn net.Conn)
 		if err := bson.Unmarshal(existing, &storedUserInfo); err != nil {
 			return nil, fmt.Errorf("invalid stored user data: %w", err)
 		}
+		if !h.IsRoot && storedUserInfo.IsRoot {
+			return nil, errCannotModifyRoot
+		}
 		storedUserInfo.PasswordHash = newHashedPassword
 		return bson.Marshal(storedUserInfo)
 	})
 	if patchErr != nil {
+		if errors.Is(patchErr, errCannotModifyRoot) {
+			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can change root password.", nil)
+			return
+		}
 		if errors.Is(patchErr, store.ErrKeyNotFound) {
 			h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: User '%s' does not exist.", targetUsername), nil)
 			return

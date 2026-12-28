@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"lunadb/internal/obs"
 	"lunadb/internal/storage"
 )
 
@@ -208,13 +209,16 @@ func (c *vecPageCache) View(key []byte, maxCommitSeq uint64, fn func(val []byte)
 	sh.mu.RLock()
 	if sh.items == nil {
 		sh.mu.RUnlock()
+		obs.Global.VecCacheMisses.Add(1)
 		return false, nil
 	}
 	ent, ok := sh.items[string(key)]
 	sh.mu.RUnlock()
 	if !ok || ent.commitSeq > maxCommitSeq {
+		obs.Global.VecCacheMisses.Add(1)
 		return false, nil
 	}
+	obs.Global.VecCacheHits.Add(1)
 	return true, fn(ent.val)
 }
 
@@ -260,6 +264,7 @@ func (c *vecPageCache) subtractEntryLocked(sh *vecCacheShard, key string, e vecC
 		}
 	}
 	c.totalUsedBytes.Add(-cost)
+	obs.Global.VecCacheBytes.Add(-cost)
 }
 
 func (c *vecPageCache) evictByTagLocked(sh *vecCacheShard, tag byte, limitBytes *int64, targetBytes int64) {
@@ -269,6 +274,7 @@ func (c *vecPageCache) evictByTagLocked(sh *vecCacheShard, tag byte, limitBytes 
 		}
 		if e.tag == tag {
 			c.subtractEntryLocked(sh, k, e)
+			obs.Global.VecCacheEvictions.Add(1)
 		}
 	}
 }
@@ -351,6 +357,7 @@ func (c *vecPageCache) putOwnedStringInternal(keyStr string, ownedVal []byte, co
 		if sh.usedBytes+cost > sh.maxBytes {
 			for k, e := range sh.items {
 				c.subtractEntryLocked(sh, k, e)
+				obs.Global.VecCacheEvictions.Add(1)
 				if sh.usedBytes+cost <= target {
 					break
 				}
@@ -373,6 +380,7 @@ func (c *vecPageCache) putOwnedStringInternal(keyStr string, ownedVal []byte, co
 		sh.auxRBytes += cost
 	}
 	c.totalUsedBytes.Add(cost)
+	obs.Global.VecCacheBytes.Add(cost)
 	sh.mu.Unlock()
 }
 
@@ -451,6 +459,7 @@ func (c *vecPageCache) Clear() {
 		if sh.items != nil {
 			if sh.usedBytes > 0 {
 				c.totalUsedBytes.Add(-sh.usedBytes)
+				obs.Global.VecCacheBytes.Add(-sh.usedBytes)
 			}
 			sh.items = nil
 			sh.usedBytes = 0

@@ -23,6 +23,33 @@ import (
 
 const maxAdminBodyBytes = 1 << 20 // 1 MiB cap for local admin payloads
 
+// ReplicaLagStatus summarizes one streaming replica attached to this primary.
+type ReplicaLagStatus struct {
+	ReplicaID     string  `json:"replica_id"`
+	RemoteAddr    string  `json:"remote_addr,omitempty"`
+	AppliedLSN    uint64  `json:"applied_lsn"`
+	LagLSN        uint64  `json:"lag_lsn"`
+	LagMs         float64 `json:"lag_ms"`
+	InSync        bool    `json:"in_sync"`
+	Bootstrapping bool    `json:"bootstrapping"`
+	LastAckAt     string  `json:"last_ack_at,omitempty"`
+}
+
+// ReplAdminStatus describes the live replication policy, quorum health, and per-replica lag.
+type ReplAdminStatus struct {
+	SyncMode        string             `json:"sync_mode"`
+	MinSyncReplicas int                `json:"min_sync_replicas"`
+	SyncTimeoutMs   int64              `json:"sync_timeout_ms"`
+	PrimaryLSN      uint64             `json:"primary_lsn"`
+	Term            uint64             `json:"term"`
+	QuorumHealthy   bool               `json:"quorum_healthy"`
+	InSyncCount     int                `json:"in_sync_count"`
+	ConnectedCount  int                `json:"connected_count"`
+	MaxLagLSN       uint64             `json:"max_lag_lsn"`
+	MaxLagMs        float64            `json:"max_lag_ms"`
+	Replicas        []ReplicaLagStatus `json:"replicas"`
+}
+
 // ControlConfig wires the local Unix Domain Socket /admin/* server into engine, transaction, and server hooks.
 type ControlConfig struct {
 	SocketPath          string
@@ -34,6 +61,9 @@ type ControlConfig struct {
 	OnBeforePromote     func(newTerm uint64) error
 	OnAfterPromote      func(newTerm uint64) error
 	OnRepoint           func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
+	GetReplStatus       func() ReplAdminStatus
+	SetReplPolicy       func(syncMode string, minSync int, timeoutMs int64) error
+	GetReplicaSelfLag   func() (lagLSN uint64, lagMs float64)
 }
 
 // ControlServer serves the local 0600 Unix Domain Socket control plane (/admin/*).
@@ -68,6 +98,20 @@ type UsageResponse struct {
 	Fenced              bool               `json:"fenced"`
 	ReadOnly            bool               `json:"read_only"`
 	Quota               store.RuntimeQuota `json:"quota"`
+	LatencyP50Ms        float64            `json:"latency_p50_ms"`
+	LatencyP95Ms        float64            `json:"latency_p95_ms"`
+	LatencyP99Ms        float64            `json:"latency_p99_ms"`
+	DocCacheHitRatio    float64            `json:"doc_cache_hit_ratio"`
+	VecCacheHitRatio    float64            `json:"vec_cache_hit_ratio"`
+	BlockCacheHitRatio  float64            `json:"block_cache_hit_ratio"`
+	CacheHitRatio       float64            `json:"cache_hit_ratio"`
+	SyncMode            string             `json:"sync_mode"`
+	MinSyncReplicas     int                `json:"min_sync_replicas"`
+	SyncTimeoutMs       int64              `json:"sync_timeout_ms"`
+	QuorumHealthy       bool               `json:"quorum_healthy"`
+	MaxLagLSN           uint64             `json:"max_lag_lsn"`
+	MaxLagMs            float64            `json:"max_lag_ms"`
+	Replicas            []ReplicaLagStatus `json:"replicas,omitempty"`
 }
 
 // StartControlServer binds the local 0600 Unix Domain Socket and starts serving /admin/*.
@@ -100,6 +144,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 	mux.HandleFunc("/admin/repoint", cs.handleRepoint)
 	mux.HandleFunc("/admin/lease", cs.handleLease)
 	mux.HandleFunc("/admin/scrub", cs.handleScrub)
+	mux.HandleFunc("/admin/repl", cs.handleRepl)
 
 	cs.srv = &http.Server{
 		Handler:           mux,
@@ -220,6 +265,51 @@ func (cs *ControlServer) handleUsage(w http.ResponseWriter, r *http.Request) {
 		activeTxs = cs.cfg.ActiveTxCount()
 	}
 	readOnly := eng.IsReplica() || quota.ReadOnly || st.DiskSpaceConstrained
+	p50Ms, p95Ms, p99Ms := obs.Global.OpLatency.Percentiles()
+	docHits := obs.Global.DocCacheHits.Load()
+	docMiss := obs.Global.DocCacheMisses.Load()
+	vecHits := obs.Global.VecCacheHits.Load()
+	vecMiss := obs.Global.VecCacheMisses.Load()
+	var blkHits, blkMiss uint64
+	if st.CacheHits > 0 {
+		blkHits = uint64(st.CacheHits)
+	}
+	if st.CacheMisses > 0 {
+		blkMiss = uint64(st.CacheMisses)
+	}
+	ratioOf := func(h, m uint64) float64 {
+		if h+m == 0 {
+			return 0
+		}
+		return float64(h) / float64(h+m)
+	}
+	docRatio := ratioOf(docHits, docMiss)
+	vecRatio := ratioOf(vecHits, vecMiss)
+	blkRatio := ratioOf(blkHits, blkMiss)
+	aggRatio := ratioOf(docHits+vecHits+blkHits, docMiss+vecMiss+blkMiss)
+
+	replStatus := ReplAdminStatus{
+		SyncMode:        "async",
+		MinSyncReplicas: 1,
+		SyncTimeoutMs:   5000,
+		PrimaryLSN:      eng.LastLSN(),
+		Term:            eng.Term(),
+		QuorumHealthy:   true,
+	}
+	if cs.cfg.GetReplStatus != nil {
+		replStatus = cs.cfg.GetReplStatus()
+	}
+	maxLagLSN := replStatus.MaxLagLSN
+	maxLagMs := replStatus.MaxLagMs
+	if eng.IsReplica() && cs.cfg.GetReplicaSelfLag != nil {
+		selfLSN, selfMs := cs.cfg.GetReplicaSelfLag()
+		if selfLSN > maxLagLSN {
+			maxLagLSN = selfLSN
+		}
+		if selfMs > maxLagMs {
+			maxLagMs = selfMs
+		}
+	}
 
 	writeAdminJSON(w, http.StatusOK, UsageResponse{
 		ClusterID:           eng.ClusterID(),
@@ -244,6 +334,20 @@ func (cs *ControlServer) handleUsage(w http.ResponseWriter, r *http.Request) {
 		Fenced:              eng.IsFenced(),
 		ReadOnly:            readOnly,
 		Quota:               quota,
+		LatencyP50Ms:        p50Ms,
+		LatencyP95Ms:        p95Ms,
+		LatencyP99Ms:        p99Ms,
+		DocCacheHitRatio:    docRatio,
+		VecCacheHitRatio:    vecRatio,
+		BlockCacheHitRatio:  blkRatio,
+		CacheHitRatio:       aggRatio,
+		SyncMode:            replStatus.SyncMode,
+		MinSyncReplicas:     replStatus.MinSyncReplicas,
+		SyncTimeoutMs:       replStatus.SyncTimeoutMs,
+		QuorumHealthy:       replStatus.QuorumHealthy,
+		MaxLagLSN:           maxLagLSN,
+		MaxLagMs:            maxLagMs,
+		Replicas:            replStatus.Replicas,
 	})
 }
 
@@ -733,4 +837,73 @@ func (cs *ControlServer) handleScrub(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	}
 	writeAdminJSON(w, status, rep)
+}
+
+type replPolicyRequest struct {
+	SyncMode        string `json:"sync_mode"`
+	MinSyncReplicas int    `json:"min_sync_replicas"`
+	SyncTimeoutMs   int64  `json:"sync_timeout_ms"`
+}
+
+func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
+	eng := store.GetEngine()
+	if eng == nil {
+		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		var st ReplAdminStatus
+		if cs.cfg.GetReplStatus != nil {
+			st = cs.cfg.GetReplStatus()
+		} else {
+			st = ReplAdminStatus{
+				SyncMode:        "async",
+				MinSyncReplicas: 1,
+				SyncTimeoutMs:   5000,
+				PrimaryLSN:      eng.LastLSN(),
+				Term:            eng.Term(),
+				QuorumHealthy:   true,
+				Replicas:        []ReplicaLagStatus{},
+			}
+		}
+		if st.Replicas == nil {
+			st.Replicas = []ReplicaLagStatus{}
+		}
+		writeAdminJSON(w, http.StatusOK, st)
+	case http.MethodPost:
+		if cs.cfg.SetReplPolicy == nil {
+			writeAdminErr(w, http.StatusNotImplemented, "replication policy update hook not configured")
+			return
+		}
+		var req replPolicyRequest
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeAdminErr(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+			return
+		}
+		if req.MinSyncReplicas == 0 {
+			req.MinSyncReplicas = 1
+		}
+		if req.SyncTimeoutMs == 0 {
+			req.SyncTimeoutMs = 5000
+		}
+		if req.MinSyncReplicas < 1 || req.SyncTimeoutMs < 50 {
+			writeAdminErr(w, http.StatusBadRequest, "min_sync_replicas must be >= 1 and sync_timeout_ms must be >= 50")
+			return
+		}
+		if err := cs.cfg.SetReplPolicy(req.SyncMode, req.MinSyncReplicas, req.SyncTimeoutMs); err != nil {
+			writeAdminErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var st ReplAdminStatus
+		if cs.cfg.GetReplStatus != nil {
+			st = cs.cfg.GetReplStatus()
+		}
+		if st.Replicas == nil {
+			st.Replicas = []ReplicaLagStatus{}
+		}
+		writeAdminJSON(w, http.StatusOK, st)
+	default:
+		writeAdminErr(w, http.StatusMethodNotAllowed, fmt.Sprintf("method %s not allowed (expected GET or POST)", r.Method))
+	}
 }

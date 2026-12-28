@@ -451,6 +451,9 @@ func (h *ConnectionHandler) writeMappedStoreError(conn net.Conn, fallbackStatus 
 	case errors.Is(err, store.ErrFencedPrimary):
 		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeFencedPrimary,
 			fmt.Sprintf("ERROR: %v", err), true, nil)
+	case errors.Is(err, store.ErrSyncQuorumUnavailable):
+		h.writeStructuredError(conn, protocol.StatusError, protocol.ErrCodeSyncQuorumUnavailable,
+			fmt.Sprintf("ERROR: %v", err), true, nil)
 	case errors.Is(err, store.ErrInvalidUpdateOp):
 		h.writeStructuredError(conn, protocol.StatusBadRequest, protocol.ErrCodeInvalidUpdateOp,
 			fmt.Sprintf("BAD REQUEST: %v", err), false, nil)
