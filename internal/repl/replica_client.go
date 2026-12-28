@@ -42,19 +42,19 @@ type ReplicaClientConfig struct {
 
 // ReplicaClient pulls snapshots and live WAL records continuously from the primary node.
 type ReplicaClient struct {
-	cfg           ReplicaClientConfig
-	minTerm       uint64
-	cm            *store.CollectionManager
+	cfg             ReplicaClientConfig
+	minTerm         uint64
+	cm              *store.CollectionManager
 	appliedLSN      atomic.Uint64
 	primaryLSN      atomic.Uint64
 	lastHeartbeatAt atomic.Int64
 	forceSnapshot   atomic.Bool
-	quit          chan struct{}
-	wakeCh        chan struct{}
-	stopOnce      sync.Once
-	wg            sync.WaitGroup
-	connMu        sync.Mutex
-	activeConn    net.Conn
+	quit            chan struct{}
+	wakeCh          chan struct{}
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+	connMu          sync.Mutex
+	activeConn      net.Conn
 }
 
 // NewReplicaClient creates a streaming WAL consumer for a read-only replica node.
@@ -75,12 +75,19 @@ func NewReplicaClient(cfg ReplicaClientConfig, cm *store.CollectionManager) *Rep
 	return rc
 }
 
+const maxReplRecordBytes = 128 << 20 // 128 MiB hard limit for a single ReplRecord frame
+
 func (rc *ReplicaClient) snapshotConfig() (ReplicaClientConfig, uint64) {
 	rc.connMu.Lock()
 	cfg := rc.cfg
 	mt := rc.minTerm
 	rc.connMu.Unlock()
 	return cfg, mt
+}
+
+// SnapshotConfig returns a copy of the replica client's active configuration and minimum term.
+func (rc *ReplicaClient) SnapshotConfig() (ReplicaClientConfig, uint64) {
+	return rc.snapshotConfig()
 }
 
 // Repoint dynamically switches a running replica's upstream primary target (address, CA PEM, SNI, minimum Term)
@@ -94,12 +101,14 @@ func (rc *ReplicaClient) Repoint(primaryAddr, certPEM, serverName string, minTer
 		return errors.New("primary_addr is required for repoint")
 	}
 	rc.connMu.Lock()
+	addrChanged := rc.cfg.PrimaryAddr != addr
 	rc.cfg.PrimaryAddr = addr
 	if strings.TrimSpace(certPEM) != "" {
 		rc.cfg.CertPEM = certPEM
 	}
-	if strings.TrimSpace(serverName) != "" {
-		rc.cfg.ServerName = strings.TrimSpace(serverName)
+	trimmedSNI := strings.TrimSpace(serverName)
+	if addrChanged || trimmedSNI != "" {
+		rc.cfg.ServerName = trimmedSNI
 	}
 	if minTerm > rc.minTerm {
 		rc.minTerm = minTerm
@@ -255,6 +264,7 @@ func (rc *ReplicaClient) runOnce() error {
 	}()
 
 	// 0. Negotiate mandatory Protocol v3 CmdHello to verify primary timeline Term and ClusterID before replicating.
+	_ = conn.SetDeadline(time.Now().Add(replReadTimeout))
 	var primaryTerm uint64
 	var primaryClusterID string
 	helloPayload, _ := bson.Marshal(protocol.ClientHello{
@@ -279,6 +289,7 @@ func (rc *ReplicaClient) runOnce() error {
 	}
 
 	// 1. Authenticate against primary
+	_ = conn.SetDeadline(time.Now().Add(replReadTimeout))
 	if err := protocol.WriteAuthenticateCommand(conn, cfg.Username, cfg.Password); err != nil {
 		return fmt.Errorf("failed to send AUTH to primary: %w", err)
 	}
@@ -317,6 +328,7 @@ func (rc *ReplicaClient) runOnce() error {
 	}
 
 	// 2. Enter CmdReplStream mode
+	_ = conn.SetDeadline(time.Now().Add(replReadTimeout))
 	if err := protocol.WriteReplStreamCommand(conn, fromLSN, cfg.ReplicaID); err != nil {
 		return fmt.Errorf("failed to send REPL_STREAM: %w", err)
 	}
@@ -324,13 +336,15 @@ func (rc *ReplicaClient) runOnce() error {
 	if err != nil || st != protocol.StatusOk {
 		return fmt.Errorf("primary REPL_STREAM rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	slog.Info("Replica streaming WAL from primary", "primary", cfg.PrimaryAddr, "from_lsn", fromLSN)
 
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(replDeadlineReader{conn: conn, timeout: replReadTimeout}, 64*1024)
 	sendAck := func(lsn uint64) error {
 		var ack [9]byte
 		ack[0] = protocol.ReplAckApplied
 		binary.LittleEndian.PutUint64(ack[1:9], lsn)
+		_ = conn.SetWriteDeadline(time.Now().Add(replWriteTimeout))
 		_, wErr := conn.Write(ack[:])
 		return wErr
 	}
@@ -402,6 +416,9 @@ func (rc *ReplicaClient) runOnce() error {
 				}
 				lsn := binary.LittleEndian.Uint64(hdr[0:8])
 				recLen := binary.LittleEndian.Uint32(hdr[8:12])
+				if uint64(recLen) > maxReplRecordBytes {
+					return 0, nil, fmt.Errorf("replication record frame too large: %d bytes (max %d)", recLen, maxReplRecordBytes)
+				}
 				recBytes := make([]byte, recLen)
 				if _, err := io.ReadFull(br, recBytes); err != nil {
 					return 0, nil, err

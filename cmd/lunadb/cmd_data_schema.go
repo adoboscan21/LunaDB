@@ -33,6 +33,11 @@ func bindDBFlags(fs *flag.FlagSet, opts *dbConnectOptions) {
 	fs.BoolVar(&opts.Insecure, "insecure", false, "Skip TLS certificate verification (development only)")
 }
 
+func bindCausalReadFlags(fs *flag.FlagSet, readPref *string, minLSN *uint64) {
+	fs.StringVar(readPref, "read-preference", "", "Optional read preference: primary | secondaryPreferred")
+	fs.Uint64Var(minLSN, "min-lsn", 0, "Optional causal minimum LSN watermark")
+}
+
 // ============================================================================
 // Streaming Import & Keyset Export (O(1) Bounded RAM)
 // ============================================================================
@@ -874,8 +879,9 @@ func runQueryOrExplainCommand(ctx context.Context, forceExplain bool, args []str
 	bindDBFlags(fs, &dbOpts)
 	collection := fs.String("collection", "", "Target collection name")
 	queryStr := fs.String("query", "{}", "JSON query specification (filter, search, vector_search, order_by, limit, ...)")
-	readPref := fs.String("read-preference", "", "Optional read preference: primary | secondaryPreferred")
-	minLSN := fs.Uint64("min-lsn", 0, "Optional causal minimum LSN watermark")
+	var readPref string
+	var minLSN uint64
+	bindCausalReadFlags(fs, &readPref, &minLSN)
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -892,11 +898,11 @@ func runQueryOrExplainCommand(ctx context.Context, forceExplain bool, args []str
 	if rawF, ok := qMap["filter"].(map[string]any); ok {
 		qMap["filter"] = normalizeCLIFilter(rawF)
 	}
-	if rp := strings.TrimSpace(*readPref); rp != "" {
+	if rp := strings.TrimSpace(readPref); rp != "" {
 		qMap["read_preference"] = rp
 	}
-	if *minLSN > 0 {
-		qMap["min_lsn"] = int64(*minLSN)
+	if minLSN > 0 {
+		qMap["min_lsn"] = int64(minLSN)
 	}
 	if forceExplain {
 		qMap["explain"] = true

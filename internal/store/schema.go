@@ -91,7 +91,20 @@ func ValidateNoDuplicateBSONKeysForSchema(colName string, rawBSON []byte, schema
 	return err
 }
 
+const maxBSONCheckDepth = 64
+
 func checkNoDuplicateBSONKeys(raw bson.Raw, prefix string) error {
+	return checkNoDuplicateBSONKeysDepth(raw, prefix, 0)
+}
+
+func checkNoDuplicateBSONKeysDepth(raw bson.Raw, prefix string, depth int) error {
+	if depth > maxBSONCheckDepth {
+		return &SchemaViolationError{
+			Field:  prefix,
+			Rule:   "bson_depth",
+			Reason: fmt.Sprintf("BSON nesting depth exceeds limit of %d", maxBSONCheckDepth),
+		}
+	}
 	elements, err := raw.Elements()
 	if err != nil {
 		return &SchemaViolationError{Field: prefix, Rule: "bson", Reason: "malformed BSON document"}
@@ -112,7 +125,7 @@ func checkNoDuplicateBSONKeys(raw bson.Raw, prefix string) error {
 		}
 		seen[k] = struct{}{}
 		v := el.Value()
-		if err := checkBSONValueIntegrity(v, fullKey); err != nil {
+		if err := checkBSONValueIntegrityDepth(v, fullKey, depth+1); err != nil {
 			return err
 		}
 	}
@@ -125,7 +138,14 @@ func ValidateNoDuplicateBSONKeys(rawBSON []byte) error {
 	return checkNoDuplicateBSONKeys(bson.Raw(rawBSON), "")
 }
 
-func checkBSONValueIntegrity(v bson.RawValue, fullKey string) error {
+func checkBSONValueIntegrityDepth(v bson.RawValue, fullKey string, depth int) error {
+	if depth > maxBSONCheckDepth {
+		return &SchemaViolationError{
+			Field:  fullKey,
+			Rule:   "bson_depth",
+			Reason: fmt.Sprintf("BSON nesting depth exceeds limit of %d", maxBSONCheckDepth),
+		}
+	}
 	switch v.Type {
 	case bsontype.Double:
 		f := v.Double()
@@ -137,7 +157,7 @@ func checkBSONValueIntegrity(v bson.RawValue, fullKey string) error {
 			}
 		}
 	case bsontype.EmbeddedDocument:
-		return checkNoDuplicateBSONKeys(v.Document(), fullKey)
+		return checkNoDuplicateBSONKeysDepth(v.Document(), fullKey, depth)
 	case bsontype.Array:
 		arrVals, aErr := v.Array().Values()
 		if aErr != nil {
@@ -149,7 +169,7 @@ func checkBSONValueIntegrity(v bson.RawValue, fullKey string) error {
 		}
 		for idx, elem := range arrVals {
 			elemPrefix := fmt.Sprintf("%s[%d]", fullKey, idx)
-			if err := checkBSONValueIntegrity(elem, elemPrefix); err != nil {
+			if err := checkBSONValueIntegrityDepth(elem, elemPrefix, depth+1); err != nil {
 				return err
 			}
 		}

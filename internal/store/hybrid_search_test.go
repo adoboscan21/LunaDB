@@ -367,7 +367,7 @@ func TestPhaseC_BackupLENC_PITR_ReplOpMergeIdempotency_AndBranchClone(t *testing
 	}
 	pitrEng := GetEngine()
 	// Second replay over the EXACT SAME WAL segments MUST apply 0 records and NOT double-merge BM25 stats!
-	replayed2, err := replayPITRSegments(pitrEng, walArchiveDir, manifest.BaseLSN, encKey, time.Time{}, finalLSN)
+	replayed2, err := replayPITRSegments(ctx, pitrEng, walArchiveDir, manifest.BaseLSN, encKey, time.Time{}, finalLSN)
 	if err != nil || replayed2 != 0 {
 		t.Fatalf("expected 0 records on duplicate WAL replay (idempotency), got replayed=%d err=%v", replayed2, err)
 	}

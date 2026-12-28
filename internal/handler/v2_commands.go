@@ -260,8 +260,8 @@ func VerifySessionTokenWithExpiry(cm *store.CollectionManager, token string, isL
 		return nil, time.Time{}, errors.New("token revoked by auth generation change")
 	}
 
-	sysCol := cm.GetCollection(globalconst.SystemCollectionName)
-	if sysCol == nil {
+	sysCol, ok := cm.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
 		return nil, time.Time{}, errors.New("system catalog unavailable")
 	}
 	userDataBytes, found := sysCol.Get(globalconst.UserPrefix + payload.Username)
@@ -292,8 +292,8 @@ func VerifyPasswordCredentials(cm *store.CollectionManager, username, password s
 		return nil, errors.New("invalid username or password")
 	}
 
-	sysCol := cm.GetCollection(globalconst.SystemCollectionName)
-	if sysCol == nil {
+	sysCol, ok := cm.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
 		return nil, errors.New("system catalog unavailable")
 	}
 
@@ -610,10 +610,14 @@ func (h *ConnectionHandler) HandleIndexCreateEx(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid IndexSpec BSON format", nil)
 		return
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
-	if colStore == nil {
-		h.writeResponse(conn, protocol.StatusError, "Failed to open collection", nil)
-		return
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
+		var oErr error
+		colStore, oErr = h.CollectionManager.CreateCollection(colName)
+		if oErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to open collection '%s': %v", colName, oErr), oErr)
+			return
+		}
 	}
 	created, cErr := colStore.CreateIndexEx(context.Background(), spec)
 	if cErr != nil {
@@ -656,10 +660,14 @@ func (h *ConnectionHandler) HandleCollectionSchemaSet(r io.Reader, conn net.Conn
 		}
 		schema = &s
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
-	if colStore == nil {
-		h.writeResponse(conn, protocol.StatusError, "Failed to open collection", nil)
-		return
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
+		var oErr error
+		colStore, oErr = h.CollectionManager.CreateCollection(colName)
+		if oErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to open collection '%s': %v", colName, oErr), oErr)
+			return
+		}
 	}
 	if err := colStore.SetSchema(schema); err != nil {
 		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("ERROR: %v", err), err)
@@ -688,11 +696,11 @@ func (h *ConnectionHandler) handleCollectionSchemaGet(r io.Reader, conn net.Conn
 		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: No read permission for '%s'", colName), nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
 		return
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
 	schema := colStore.GetSchema()
 	if schema == nil {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: No schema configured on '%s'.", colName), nil)
@@ -839,11 +847,11 @@ func (h *ConnectionHandler) HandleAnalyze(r io.Reader, conn net.Conn) {
 	if !h.checkWritableOrRespond(conn) {
 		return
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
 		return
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
 	analyzed, aErr := colStore.Analyze(context.Background())
 	if aErr != nil {
 		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: ANALYZE failed: %v", aErr), aErr)
@@ -895,11 +903,11 @@ func (h *ConnectionHandler) HandleCompact(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist.", colName), nil)
 		return
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
 	colID := colStore.CollectionID()
 	dStart, dEnd := storage.CollectionDataRange(colID)
 	if err := st.CompactRange(ctx, dStart, dEnd); err != nil {
@@ -1004,6 +1012,10 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 		return
 	}
 	if err := store.ValidateNoDuplicateBSONKeys(reqBytes); err != nil {
+		var svErr *store.SchemaViolationError
+		if errors.As(err, &svErr) && svErr.Rule == "type" {
+			err = fmt.Errorf("%w: %v", store.ErrInvalidUpdateOp, err)
+		}
 		h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
 		return
 	}
@@ -1110,8 +1122,8 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
 			return
 		}
-		if h.CollectionManager.CollectionExists(collectionName) {
-			if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+		if colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName); exists {
+			if colSchema := colStore.GetSchema(); colSchema != nil {
 				if sErr := store.ValidateDocumentSchema(collectionName, nextVal, colSchema); sErr != nil {
 					h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", sErr), sErr)
 					return
@@ -1163,12 +1175,19 @@ func (h *ConnectionHandler) HandleCollectionItemMutate(r io.Reader, conn net.Con
 	if !h.checkWritableOrRespond(conn) {
 		return
 	}
-	if !wireOpts.Upsert && !h.CollectionManager.CollectionExists(collectionName) {
-		writeMutateOK(store.MutateResult{Matched: false, Exists: false, Key: key})
-		return
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		if !wireOpts.Upsert {
+			writeMutateOK(store.MutateResult{Matched: false, Exists: false, Key: key})
+			return
+		}
+		var cErr error
+		colStore, cErr = h.CollectionManager.CreateCollection(collectionName)
+		if cErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to open collection '%s': %v", collectionName, cErr), cErr)
+			return
+		}
 	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	res, mutErr := colStore.Mutate(key, store.MutateOptions{
 		Update:         uPlan,
 		Condition:      wireOpts.Condition,

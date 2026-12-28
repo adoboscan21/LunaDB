@@ -21,6 +21,7 @@ type TransactionState int
 
 const (
 	StateActive TransactionState = iota
+	StateCommitting
 	StateCommitted
 	StateAborted
 )
@@ -128,19 +129,22 @@ func (tm *TransactionManager) runGC(defaultTimeout, interval time.Duration) {
 			tm.mu.RLock()
 			for txID, tx := range tm.transactions {
 				tx.mu.RLock()
-				if tx.State == StateActive {
-					expired := (!tx.Deadline.IsZero() && now.After(tx.Deadline)) || now.Sub(tx.StartTime) > defaultTimeout
-					if expired {
-						toAbort = append(toAbort, txID)
-					} else {
-						hasActive = true
-						if tx.StartSeq < minStartSeq {
-							minStartSeq = tx.StartSeq
+				if tx.State == StateActive || tx.State == StateCommitting {
+					if tx.State == StateActive {
+						expired := (!tx.Deadline.IsZero() && now.After(tx.Deadline)) || now.Sub(tx.StartTime) > defaultTimeout
+						if expired {
+							toAbort = append(toAbort, txID)
+							tx.mu.RUnlock()
+							continue
 						}
 						if oldestTxID == "" || tx.StartTime.Before(oldestStart) {
 							oldestTxID = txID
 							oldestStart = tx.StartTime
 						}
+					}
+					hasActive = true
+					if tx.StartSeq < minStartSeq {
+						minStartSeq = tx.StartSeq
 					}
 				}
 				tx.mu.RUnlock()
@@ -187,7 +191,7 @@ func (tm *TransactionManager) abortAllActiveWithEngine(eng *Engine) int {
 	aborted := 0
 	for _, tx := range txList {
 		tx.mu.Lock()
-		if tx.State == StateActive {
+		if tx.State == StateActive || tx.State == StateCommitting {
 			tx.State = StateAborted
 			tx.closeSnapshotLocked()
 			aborted++
@@ -247,15 +251,6 @@ func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
 		}
 	}
 
-	// Increment activeTxCount BEFORE capturing snapshot + startSeq so any commit finishing concurrently
-	// with or after CaptureSnapshotAndStartSeq records its document keys in commitLog (closing P0-03).
-	eng.activeTxCount.Add(1)
-	snap, startSeq, err := eng.CaptureSnapshotAndStartSeq(context.Background())
-	if err != nil {
-		eng.activeTxCount.Add(-1)
-		return "", err
-	}
-
 	maxBytes := opts.MaxWriteSetSize
 	if maxBytes <= 0 || maxBytes > DefaultMaxTxWriteSetBytes {
 		maxBytes = DefaultMaxTxWriteSetBytes
@@ -267,6 +262,17 @@ func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
 	}
 
 	txID := uuid.New().String()
+
+	// Hold tm.mu across activeTxCount++, CaptureSnapshotAndStartSeq, and map registration so runGC
+	// can never observe younger transactions without this transaction's StartSeq (closing P1-03).
+	tm.mu.Lock()
+	eng.activeTxCount.Add(1)
+	snap, startSeq, err := eng.CaptureSnapshotAndStartSeq(context.Background())
+	if err != nil {
+		eng.activeTxCount.Add(-1)
+		tm.mu.Unlock()
+		return "", err
+	}
 	tx := &Transaction{
 		ID:              txID,
 		State:           StateActive,
@@ -278,8 +284,6 @@ func (tm *TransactionManager) BeginEx(opts TxOptions) (string, error) {
 		StartTime:       now,
 		Deadline:        deadline,
 	}
-
-	tm.mu.Lock()
 	tm.transactions[txID] = tx
 	tm.mu.Unlock()
 	return txID, nil
@@ -372,6 +376,8 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 		return nil, false, fmt.Errorf("transaction %s not found", txID)
 	}
 
+	ps, ok := tm.cm.GetPebbleStore(collection)
+
 	tx.mu.RLock()
 	if tx.State != StateActive {
 		tx.mu.RUnlock()
@@ -388,28 +394,33 @@ func (tm *TransactionManager) GetEffectiveValue(txID, collection, key string) ([
 			matchingOps = append(matchingOps, op)
 		}
 	}
-	snap := tx.Snap
-	tx.mu.RUnlock()
-
-	ps, ok := tm.cm.GetPebbleStore(collection)
+	if tx.Snap == nil {
+		tx.mu.RUnlock()
+		return nil, false, fmt.Errorf("transaction %s snapshot is closed", txID)
+	}
 	if len(matchingOps) == 0 {
 		if !ok || ps == nil {
+			tx.mu.RUnlock()
 			return nil, false, nil
 		}
-		return ps.GetWithSnapshot(snap, key)
+		val, found, err := ps.GetWithSnapshot(tx.Snap, key)
+		tx.mu.RUnlock()
+		return val, found, err
 	}
 
 	var currentVal []byte
 	var currentExists bool
 	// Load base snapshot state if the first buffered op on this key depends on pre-existing state (OpTypeMutate).
 	if matchingOps[0].OpType == OpTypeMutate && ok && ps != nil {
-		baseVal, baseFound, baseErr := ps.GetWithSnapshot(snap, key)
+		baseVal, baseFound, baseErr := ps.GetWithSnapshot(tx.Snap, key)
 		if baseErr != nil {
+			tx.mu.RUnlock()
 			return nil, false, baseErr
 		}
 		currentVal = baseVal
 		currentExists = baseFound
 	}
+	tx.mu.RUnlock()
 
 	now := time.Now().UTC()
 	for _, op := range matchingOps {
@@ -476,18 +487,19 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 		tm.mu.Unlock()
 		return 0, fmt.Errorf("transaction %s not found", txID)
 	}
-	delete(tm.transactions, txID)
-	tm.mu.Unlock()
 
 	tx.mu.Lock()
 	if tx.State != StateActive {
 		tx.mu.Unlock()
+		tm.mu.Unlock()
 		return 0, errors.New("cannot commit, transaction state is not active")
 	}
 	if !tx.Deadline.IsZero() && time.Now().After(tx.Deadline) {
+		delete(tm.transactions, txID)
 		tx.State = StateAborted
 		tx.closeSnapshotLocked()
 		tx.mu.Unlock()
+		tm.mu.Unlock()
 		eng.activeTxCount.Add(-1)
 		return 0, ErrTimeout
 	}
@@ -495,18 +507,34 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 	copy(writeSet, tx.WriteSet)
 	startSeq := tx.StartSeq
 	readOnly := tx.ReadOnly
-	tx.State = StateCommitted
-	// Keep snap open until after commit/abort is done, then guarantee close.
+	// Keep tx registered in tm.transactions under StateCommitting so runGC keeps its StartSeq
+	// pinned in commitLog and excludes it from timeout aborts until commit completes.
+	tx.State = StateCommitting
+	tx.mu.Unlock()
+	tm.mu.Unlock()
+
+	commitSucceeded := false
 	defer func() {
+		tm.mu.Lock()
+		delete(tm.transactions, txID)
 		tx.mu.Lock()
+		wasLive := tx.State == StateActive || tx.State == StateCommitting
+		if commitSucceeded {
+			tx.State = StateCommitted
+		} else {
+			tx.State = StateAborted
+		}
 		tx.closeSnapshotLocked()
 		tx.mu.Unlock()
-		eng.activeTxCount.Add(-1)
+		tm.mu.Unlock()
+		if wasLive {
+			eng.activeTxCount.Add(-1)
+		}
 	}()
-	tx.mu.Unlock()
 
 	// Empty or read-only transaction commits cleanly in memory (0 disk I/O).
 	if readOnly || len(writeSet) == 0 {
+		commitSucceeded = true
 		return eng.LastLSN(), nil
 	}
 	hasGrowthWrites := false
@@ -599,6 +627,13 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 
 		unlockKeys := eng.LockKeys(lockKeys)
 
+		for _, ps := range storesByCol {
+			if ps.dropped.Load() {
+				unlockKeys()
+				return 0, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, ps.colName)
+			}
+		}
+
 		// Refresh index specs and schemas AFTER acquiring LockKeys so concurrent online CreateIndexEx
 		// LockAllStripes() barriers partition pre-snapshot vs post-barrier transactions without gaps.
 		for col, ps := range storesByCol {
@@ -689,8 +724,13 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				}
 			}
 
-			currExists := originallyExisted
-			currVal := oldPayload
+			isExpired := originallyExisted && grp.store.IsPayloadExpiredTTL(oldPayload, now)
+			logicalOriginallyExisted := originallyExisted && !isExpired
+			currExists := logicalOriginallyExisted
+			var currVal []byte
+			if logicalOriginallyExisted {
+				currVal = oldPayload
+			}
 			var currDoc bson.M
 			docDirty := false
 
@@ -748,7 +788,7 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 
 				case OpTypeDelete:
 					if !currExists {
-						foldErr = fmt.Errorf("commit failed: key '%s' does not exist in '%s'", op.Key, op.Collection)
+						foldErr = fmt.Errorf("commit failed: %w: key '%s' does not exist in '%s'", ErrKeyNotFound, op.Key, op.Collection)
 						break
 					}
 					currDoc = nil
@@ -782,10 +822,10 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 
 			specs := colSpecs[grp.target.col]
 			switch {
-			case !originallyExisted && !currExists:
-				continue // Set then Delete on a new key -> net no-op
-			case !originallyExisted && currExists:
-				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, nil, false, currVal, true, specs)
+			case !logicalOriginallyExisted && !currExists:
+				continue // Set then Delete on a new or logically expired key -> net no-op
+			case !logicalOriginallyExisted && currExists:
+				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, oldPayload, originallyExisted, currVal, true, specs)
 				if pErr != nil {
 					foldErr = pErr
 					break
@@ -795,6 +835,11 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 						missingUniqueKeys = append(missingUniqueKeys, uc.Key)
 					}
 				}
+				for _, dk := range plan.UniqueDeletes {
+					if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+						missingUniqueKeys = append(missingUniqueKeys, dk)
+					}
+				}
 				if len(missingUniqueKeys) > 0 {
 					continue
 				}
@@ -802,7 +847,7 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					foldErr = err
 					break
 				}
-				if err := grp.store.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, grp.target.key, nil, false, currVal, true, plan.VectorSpecs); err != nil {
+				if err := grp.store.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, grp.target.key, oldPayload, originallyExisted, currVal, true, plan.VectorSpecs); err != nil {
 					foldErr = err
 					break
 				}
@@ -815,9 +860,11 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 					tb.RecordCDCMeta(grp.docKey, false, nil)
 				}
 				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
-				docCountDeltas[grp.store]++
+				if !originallyExisted {
+					docCountDeltas[grp.store]++
+				}
 
-			case originallyExisted && currExists:
+			case logicalOriginallyExisted && currExists:
 				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, oldPayload, true, currVal, true, specs)
 				if pErr != nil {
 					foldErr = pErr
@@ -826,6 +873,11 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				for _, uc := range plan.UniqueChecks {
 					if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
 						missingUniqueKeys = append(missingUniqueKeys, uc.Key)
+					}
+				}
+				for _, dk := range plan.UniqueDeletes {
+					if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+						missingUniqueKeys = append(missingUniqueKeys, dk)
 					}
 				}
 				if len(missingUniqueKeys) > 0 {
@@ -853,14 +905,19 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 				}
 				writtenDocKeys = append(writtenDocKeys, string(grp.docKey))
 
-			case originallyExisted && !currExists:
-				if len(missingUniqueKeys) > 0 {
-					continue
-				}
+			case logicalOriginallyExisted && !currExists:
 				plan, pErr := grp.store.computePlanForDoc(ctx, engStorage, grp.target.key, oldPayload, true, nil, false, specs)
 				if pErr != nil {
 					foldErr = pErr
 					break
+				}
+				for _, dk := range plan.UniqueDeletes {
+					if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+						missingUniqueKeys = append(missingUniqueKeys, dk)
+					}
+				}
+				if len(missingUniqueKeys) > 0 {
+					continue
 				}
 				if err := verifyAndApplyIndexPlan(tb, grp.target.key, plan); err != nil {
 					foldErr = err
@@ -898,14 +955,17 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 			_ = tb.Close()
 			eng.EndInFlightCommit(commitSeq)
 			unlock()
+			commitSucceeded = true
 			return eng.LastLSN(), nil
 		}
 
 		// 3. Single atomic durable Pebble commit (1 fsync across all collections and indexes!)
 		commitErr := tb.Commit(ctx)
 		assignedLSN := tb.AssignedLSN()
+		committedLocally := commitErr == nil || tb.CommittedLocally()
 		_ = tb.Close()
-		if commitErr == nil {
+		if committedLocally {
+			commitSucceeded = true
 			eng.RecordCommitLog(writtenDocKeys, commitSeq)
 			obs.Global.WriteOps.Add(1)
 			obs.Global.DocsWritten.Add(uint64(len(writtenDocKeys)))
@@ -930,19 +990,22 @@ func (tm *TransactionManager) CommitWithLSN(txID string) (uint64, error) {
 func (tm *TransactionManager) Rollback(txID string) error {
 	tm.mu.Lock()
 	tx, exists := tm.transactions[txID]
-	if exists {
-		delete(tm.transactions, txID)
-	}
-	tm.mu.Unlock()
-
 	if !exists {
+		tm.mu.Unlock()
 		return nil
 	}
 	tx.mu.Lock()
+	if tx.State == StateCommitting {
+		tx.mu.Unlock()
+		tm.mu.Unlock()
+		return errors.New("cannot rollback transaction while commit is in progress")
+	}
+	delete(tm.transactions, txID)
 	wasActive := tx.State == StateActive
 	tx.State = StateAborted
 	tx.closeSnapshotLocked()
 	tx.mu.Unlock()
+	tm.mu.Unlock()
 
 	if wasActive {
 		if eng := GetEngine(); eng != nil {

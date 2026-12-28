@@ -511,7 +511,13 @@ func (h *ConnectionHandler) refreshAuthenticatedSession() bool {
 		return false
 	}
 
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
+	sysCol, ok := h.CollectionManager.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
+		h.IsAuthenticated = false
+		h.IsRoot = false
+		clear(h.Permissions)
+		return false
+	}
 	userDataBytes, found := sysCol.Get(globalconst.UserPrefix + h.AuthenticatedUser)
 	if !found {
 		h.IsAuthenticated = false
@@ -675,7 +681,11 @@ func (h *ConnectionHandler) HandleChangeUserPassword(r io.Reader, conn net.Conn)
 	if !h.checkWritableOrRespond(conn) {
 		return
 	}
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
+	sysCol, ok := h.CollectionManager.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
+		h.writeResponse(conn, protocol.StatusError, "ERROR: System catalog unavailable.", nil)
+		return
+	}
 	targetUserKey := globalconst.UserPrefix + targetUsername
 
 	_, patchErr := sysCol.Patch(targetUserKey, func(existing []byte) ([]byte, error) {

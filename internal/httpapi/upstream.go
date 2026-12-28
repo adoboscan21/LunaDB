@@ -36,9 +36,22 @@ var (
 )
 
 const (
-	defaultDialBackoff    = 1500 * time.Millisecond
-	defaultBoundedWaitMax = 500 * time.Millisecond
+	defaultDialBackoff      = 1500 * time.Millisecond
+	defaultBoundedWaitMax   = 500 * time.Millisecond
+	healthHelloCacheTTL     = 1500 * time.Millisecond
+	defaultWatchReadTimeout = 45 * time.Second
 )
+
+type poolWaiter struct {
+	ch      chan struct{}
+	authKey string
+}
+
+type healthHelloCall struct {
+	done chan struct{}
+	sh   *protocol.ServerHello
+	err  error
+}
 
 // ComputeEdgePoolMax computes the per-tenant lunadb-api UpstreamPool cap from a plan's max_conns quota:
 //   - maxConns <= 0   (fallback/standalone): 16
@@ -227,7 +240,12 @@ type UpstreamPool struct {
 	dialBackoffUntil time.Time
 	lastDialErr      error
 	idle             []*upstreamConn
-	waiters          []chan struct{}
+	waiters          []poolWaiter
+
+	healthMu       sync.Mutex
+	healthCached   *protocol.ServerHello
+	healthCachedAt time.Time
+	healthInFlight *healthHelloCall
 }
 
 // NewUpstreamPool constructs a validated TLS 1.2+ connection pool to lunadb-server.
@@ -502,7 +520,7 @@ func (p *UpstreamPool) Close() error {
 		uc.close()
 	}
 	for _, w := range waiters {
-		close(w)
+		close(w.ch)
 	}
 	p.wg.Wait()
 	return nil
@@ -512,11 +530,29 @@ func (p *UpstreamPool) notifyOneWaiterLocked() {
 	if len(p.waiters) == 0 {
 		return
 	}
-	w := p.waiters[0]
+	ch := p.waiters[0].ch
 	copy(p.waiters, p.waiters[1:])
-	p.waiters[len(p.waiters)-1] = nil
+	p.waiters[len(p.waiters)-1] = poolWaiter{}
 	p.waiters = p.waiters[:len(p.waiters)-1]
-	close(w)
+	close(ch)
+}
+
+func (p *UpstreamPool) notifyWaiterForAuthLocked(authKey string) {
+	if len(p.waiters) == 0 {
+		return
+	}
+	idx := 0
+	for i, w := range p.waiters {
+		if w.authKey == authKey {
+			idx = i
+			break
+		}
+	}
+	ch := p.waiters[idx].ch
+	copy(p.waiters[idx:], p.waiters[idx+1:])
+	p.waiters[len(p.waiters)-1] = poolWaiter{}
+	p.waiters = p.waiters[:len(p.waiters)-1]
+	close(ch)
 }
 
 func (p *UpstreamPool) broadcastWaitersLocked() {
@@ -526,7 +562,7 @@ func (p *UpstreamPool) broadcastWaitersLocked() {
 	waiters := p.waiters
 	p.waiters = nil
 	for _, w := range waiters {
-		close(w)
+		close(w.ch)
 	}
 }
 
@@ -753,6 +789,10 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			if err != nil {
 				p.mu.Lock()
 				p.dialingConns--
+				if p.closed {
+					p.mu.Unlock()
+					return nil, ErrPoolClosed
+				}
 				if !isTransientDialError(err) {
 					if p.establishedConns == 0 && p.dialingConns == 0 {
 						p.dialBackoffUntil = time.Time{}
@@ -786,6 +826,11 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			}
 			p.mu.Lock()
 			p.dialingConns--
+			if p.closed {
+				p.mu.Unlock()
+				uc.close()
+				return nil, ErrPoolClosed
+			}
 			p.establishedConns++
 			p.dialBackoffUntil = time.Time{}
 			p.lastDialErr = nil
@@ -811,6 +856,10 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			if err != nil {
 				p.mu.Lock()
 				p.dialingConns--
+				if p.closed {
+					p.mu.Unlock()
+					return nil, ErrPoolClosed
+				}
 				if !isTransientDialError(err) {
 					if p.establishedConns == 0 && p.dialingConns == 0 {
 						p.dialBackoffUntil = time.Time{}
@@ -841,6 +890,11 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			}
 			p.mu.Lock()
 			p.dialingConns--
+			if p.closed {
+				p.mu.Unlock()
+				uc.close()
+				return nil, ErrPoolClosed
+			}
 			p.establishedConns++
 			p.dialBackoffUntil = time.Time{}
 			p.lastDialErr = nil
@@ -863,7 +917,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 		}
 
 		waitCh := make(chan struct{})
-		p.waiters = append(p.waiters, waitCh)
+		p.waiters = append(p.waiters, poolWaiter{ch: waitCh, authKey: cred.key})
 		p.mu.Unlock()
 
 		for _, sc := range staleToClose {
@@ -926,9 +980,9 @@ func (p *UpstreamPool) removeWaiter(target chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, w := range p.waiters {
-		if w == target {
+		if w.ch == target {
 			copy(p.waiters[i:], p.waiters[i+1:])
-			p.waiters[len(p.waiters)-1] = nil
+			p.waiters[len(p.waiters)-1] = poolWaiter{}
 			p.waiters = p.waiters[:len(p.waiters)-1]
 			return
 		}
@@ -939,11 +993,14 @@ func (p *UpstreamPool) release(uc *upstreamConn, healthy bool) {
 	if uc == nil {
 		return
 	}
+	now := time.Now()
 	p.mu.Lock()
 	if p.closed || !healthy || uc.closed || p.establishedConns > p.maxPoolSize {
 		p.establishedConns--
 		if p.establishedConns == 0 && p.dialingConns == 0 {
 			p.dialBackoffUntil = time.Time{}
+			p.broadcastWaitersLocked()
+		} else if now.Before(p.dialBackoffUntil) {
 			p.broadcastWaitersLocked()
 		} else if p.establishedConns+p.dialingConns < p.maxPoolSize {
 			p.notifyOneWaiterLocked()
@@ -952,9 +1009,13 @@ func (p *UpstreamPool) release(uc *upstreamConn, healthy bool) {
 		uc.close()
 		return
 	}
-	uc.lastUsed = time.Now()
+	uc.lastUsed = now
 	p.idle = append(p.idle, uc)
-	p.notifyOneWaiterLocked()
+	if now.Before(p.dialBackoffUntil) {
+		p.broadcastWaitersLocked()
+	} else {
+		p.notifyWaiterForAuthLocked(uc.authKey)
+	}
 	p.mu.Unlock()
 }
 
@@ -1067,19 +1128,95 @@ func serverWillCloseConn(resp UpstreamResponse) bool {
 }
 
 // HealthHello probes lunadb-server via pre-auth CmdHello and returns live server metadata.
+// Concurrent calls are coalesced (singleflight) and successful responses are cached briefly (1.5s)
+// so unauthenticated GET /v1/health floods cannot exhaust upstream TCP/TLS sockets.
 func (p *UpstreamPool) HealthHello(ctx context.Context) (*protocol.ServerHello, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
 		return nil, ErrPoolClosed
 	}
-	conn, sh, err := p.dialRawAndHello(ctx)
-	if err != nil {
-		return nil, err
+
+	p.healthMu.Lock()
+	if p.healthCached != nil && time.Since(p.healthCachedAt) < healthHelloCacheTTL {
+		cp := *p.healthCached
+		p.healthMu.Unlock()
+		return &cp, nil
 	}
-	_ = conn.Close()
-	return sh, nil
+	if call := p.healthInFlight; call != nil {
+		p.healthMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			cp := *call.sh
+			return &cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.baseCtx.Done():
+			return nil, ErrPoolClosed
+		}
+	}
+	call := &healthHelloCall{done: make(chan struct{})}
+	p.healthInFlight = call
+	p.healthMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.healthMu.Lock()
+		call.err = ErrPoolClosed
+		if p.healthInFlight == call {
+			p.healthInFlight = nil
+		}
+		close(call.done)
+		p.healthMu.Unlock()
+		return nil, ErrPoolClosed
+	}
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	go func() {
+		defer p.wg.Done()
+		probeCtx, cancel := context.WithTimeout(p.baseCtx, p.cfg.DialTimeout)
+		defer cancel()
+		conn, sh, err := p.dialRawAndHello(probeCtx)
+		if err == nil && conn != nil {
+			_ = conn.Close()
+		}
+		call.sh = sh
+		call.err = err
+
+		p.healthMu.Lock()
+		if err == nil && sh != nil {
+			cp := *sh
+			p.healthCached = &cp
+			p.healthCachedAt = time.Now()
+		}
+		if p.healthInFlight == call {
+			p.healthInFlight = nil
+		}
+		close(call.done)
+		p.healthMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		cp := *call.sh
+		return &cp, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.baseCtx.Done():
+		return nil, ErrPoolClosed
+	}
 }
 
 // Exec borrows an authenticated persistent connection matching cred, executes writeFn,
@@ -1133,12 +1270,24 @@ const maxGatewayWatchStreamsPerPool = 256
 // DedicatedWatchConn wraps a non-pooled TLS connection upgraded to CmdWatch (39) so long-lived
 // SSE/NDJSON Change Streams never starve UpstreamPool's short-request PoolSize.
 type DedicatedWatchConn struct {
-	pool      *UpstreamPool
-	conn      net.Conn
-	Handshake []byte
-	stopReq   func() bool
-	stopPool  func() bool
-	closeOnce sync.Once
+	pool        *UpstreamPool
+	conn        net.Conn
+	Handshake   []byte
+	readTimeout time.Duration
+	stopReq     func() bool
+	stopPool    func() bool
+	closeOnce   sync.Once
+}
+
+// SetReadTimeout configures the sliding per-frame read deadline applied by ReadSubFrame.
+func (w *DedicatedWatchConn) SetReadTimeout(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d <= 0 {
+		d = defaultWatchReadTimeout
+	}
+	w.readTimeout = d
 }
 
 // ReadSubFrame reads the next [kind 1B][len 4B LE][payload] watch sub-frame from lunadb-server.
@@ -1146,6 +1295,11 @@ func (w *DedicatedWatchConn) ReadSubFrame() (byte, []byte, error) {
 	if w == nil || w.conn == nil {
 		return 0, nil, io.EOF
 	}
+	timeout := w.readTimeout
+	if timeout <= 0 {
+		timeout = defaultWatchReadTimeout
+	}
+	_ = w.conn.SetReadDeadline(time.Now().Add(timeout))
 	return protocol.ReadWatchSubFrame(w.conn)
 }
 
@@ -1218,6 +1372,14 @@ func (p *UpstreamPool) DialDedicatedWatch(ctx context.Context, cred AuthCreds, o
 		releaseSlot()
 		return nil, err
 	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		_ = uc.conn.Close()
+		releaseSlot()
+		return nil, ErrPoolClosed
+	}
 
 	resp, rtErr := p.roundTripRaw(ctx, uc.conn, func(w io.Writer) error {
 		return protocol.WriteWatchCommand(w, optsBSON)
@@ -1239,9 +1401,10 @@ func (p *UpstreamPool) DialDedicatedWatch(ctx context.Context, cred AuthCreds, o
 	// Clear deadlines for continuous streaming and wire context + pool cancellation to close socket immediately.
 	_ = uc.conn.SetDeadline(time.Time{})
 	dw := &DedicatedWatchConn{
-		pool:      p,
-		conn:      uc.conn,
-		Handshake: resp.Data,
+		pool:        p,
+		conn:        uc.conn,
+		Handshake:   resp.Data,
+		readTimeout: defaultWatchReadTimeout,
 	}
 	dw.stopReq = context.AfterFunc(ctx, func() {
 		_ = uc.conn.Close()

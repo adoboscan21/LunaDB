@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -984,10 +985,19 @@ func classifyStrictNum(v any) (i64 int64, f64 float64, isInt bool, isI32 bool, o
 	}
 }
 
+const maxConditionDepth = 32
+
 // MatchesCondition evaluates a conditional Mutate filter against a raw BSON document, supporting both
 // LunaDB canonical filter AST ({"field": "balance", "op": ">=", "value": 50}, {"and": [...]}) AND
 // concise Mongo-style conditions ({"balance": {"$gte": 50}, "status": "active"}, {"$and": [...]}).
 func MatchesCondition(raw bson.Raw, cond map[string]any) (bool, error) {
+	return matchesConditionDepth(raw, cond, 0)
+}
+
+func matchesConditionDepth(raw bson.Raw, cond map[string]any, depth int) (bool, error) {
+	if depth > maxConditionDepth {
+		return false, fmt.Errorf("%w: condition nesting depth exceeds limit of %d", ErrInvalidUpdateOp, maxConditionDepth)
+	}
 	if len(cond) == 0 {
 		return true, nil
 	}
@@ -1006,7 +1016,7 @@ func MatchesCondition(raw bson.Raw, cond map[string]any) (bool, error) {
 				if !isM {
 					return false, fmt.Errorf("%w: '%s' clause must be an object", ErrInvalidUpdateOp, andKey)
 				}
-				matched, err := MatchesCondition(raw, sm)
+				matched, err := matchesConditionDepth(raw, sm, depth+1)
 				if err != nil || !matched {
 					return false, err
 				}
@@ -1028,7 +1038,7 @@ func MatchesCondition(raw bson.Raw, cond map[string]any) (bool, error) {
 				if !isM {
 					return false, fmt.Errorf("%w: '%s' clause must be an object", ErrInvalidUpdateOp, orKey)
 				}
-				matched, err := MatchesCondition(raw, sm)
+				matched, err := matchesConditionDepth(raw, sm, depth+1)
 				if err != nil {
 					return false, err
 				}
@@ -1051,7 +1061,7 @@ func MatchesCondition(raw bson.Raw, cond map[string]any) (bool, error) {
 			if !isM {
 				return false, fmt.Errorf("%w: '%s' condition requires an object", ErrInvalidUpdateOp, notKey)
 			}
-			matched, err := MatchesCondition(raw, sm)
+			matched, err := matchesConditionDepth(raw, sm, depth+1)
 			if err != nil {
 				return false, err
 			}
@@ -1502,7 +1512,17 @@ func bsonValuesEquivalent(a, b any) bool {
 		binB, okB := b.(primitive.Binary)
 		return okB && binA.Subtype == binB.Subtype && bytes.Equal(binA.Data, binB.Data)
 	}
-	return a == b
+	if cwsA, okA := a.(primitive.CodeWithScope); okA {
+		cwsB, okB := b.(primitive.CodeWithScope)
+		if !okB || cwsA.Code != cwsB.Code {
+			return false
+		}
+		return bsonValuesEquivalent(cwsA.Scope, cwsB.Scope)
+	}
+	if _, okB := b.(primitive.CodeWithScope); okB {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // bsonValuesStrictTypeEqual checks whether two values have the exact same Go/BSON representation

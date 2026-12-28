@@ -321,8 +321,32 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	if eng == nil {
 		return ErrEngineClosed
 	}
-	savedOpts := eng.opts
+	savedOpts := eng.Options()
+	savedLeaseRequired := eng.IsLeaseRequired()
+	savedRole := eng.Role()
+	savedQuota := eng.GetQuota()
+	savedSuspended, savedSuspReason, _ := eng.IsSuspended()
+	savedOpts.LeaseRequired = savedLeaseRequired
+	savedOpts.Role = savedRole
 	dataDir := eng.DataDir()
+
+	reapplyRuntimeState := func(e *Engine) {
+		if e == nil {
+			return
+		}
+		e.SetLeaseRequired(savedLeaseRequired)
+		e.SetRole(savedRole)
+		e.SetQuota(savedQuota)
+		if savedSuspended {
+			e.Suspend(savedSuspReason)
+		} else {
+			e.Resume()
+		}
+	}
+
+	metaPath := filepath.Join(dataDir, "system_metadata.json")
+	oldMetaBytes, oldMetaErr := os.ReadFile(metaPath)
+	hadOldMeta := oldMetaErr == nil
 
 	streamReader, err := wrapOptionalDecryptReader(src, opts.EncryptionKey, opts.RequireEncrypted)
 	if err != nil {
@@ -381,45 +405,86 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 
 	livePebble := filepath.Join(dataDir, "pebble")
 	backupOldPebble := filepath.Join(dataDir, fmt.Sprintf(".pebble_old_%d", time.Now().UnixNano()))
+	hadOldPebble := false
+	swappedLive := false
+	wroteMeta := false
+
+	reloadActiveCM := func(e *Engine) error {
+		if e == nil {
+			return ErrEngineClosed
+		}
+		activeManagersMu.Lock()
+		cm := activeCM
+		activeManagersMu.Unlock()
+		if cm != nil {
+			return cm.ReloadFromDisk(e)
+		}
+		return nil
+	}
+
+	restoreOldAndReopen := func() {
+		if GetEngine() != nil {
+			_ = CloseEngine()
+		}
+		if swappedLive {
+			_ = os.RemoveAll(livePebble)
+			if hadOldPebble {
+				_ = os.Rename(backupOldPebble, livePebble)
+			}
+			swappedLive = false
+		}
+		if wroteMeta {
+			if hadOldMeta {
+				_ = storage.AtomicWriteFile(metaPath, oldMetaBytes, 0640)
+			} else {
+				_ = os.Remove(metaPath)
+			}
+			wroteMeta = false
+		}
+		_ = storage.SyncDir(dataDir)
+		if reErr := InitEngine(savedOpts); reErr == nil {
+			reEng := GetEngine()
+			reapplyRuntimeState(reEng)
+			_ = reloadActiveCM(reEng)
+		}
+	}
 
 	if _, statErr := os.Stat(livePebble); statErr == nil {
 		if err := os.Rename(livePebble, backupOldPebble); err != nil {
-			if reErr := InitEngine(savedOpts); reErr == nil {
-				activeManagersMu.Lock()
-				cm := activeCM
-				activeManagersMu.Unlock()
-				if cm != nil {
-					_ = cm.ReloadFromDisk(GetEngine())
-				}
-			}
+			restoreOldAndReopen()
 			return fmt.Errorf("failed to move old pebble dir aside: %w", err)
 		}
+		hadOldPebble = true
 	}
 
 	if err := os.Rename(stagingPebble, livePebble); err != nil {
-		_ = os.Rename(backupOldPebble, livePebble)
-		if reErr := InitEngine(savedOpts); reErr == nil {
-			activeManagersMu.Lock()
-			cm := activeCM
-			activeManagersMu.Unlock()
-			if cm != nil {
-				_ = cm.ReloadFromDisk(GetEngine())
-			}
+		if hadOldPebble {
+			_ = os.Rename(backupOldPebble, livePebble)
 		}
+		restoreOldAndReopen()
 		return fmt.Errorf("failed to swap restored pebble dir into place: %w", err)
 	}
-	_ = storage.AtomicWriteFile(filepath.Join(dataDir, "system_metadata.json"), metaBytes, 0640)
+	swappedLive = true
+	if err := storage.AtomicWriteFile(metaPath, metaBytes, 0640); err != nil {
+		restoreOldAndReopen()
+		return fmt.Errorf("failed to write restored system_metadata.json: %w", err)
+	}
+	wroteMeta = true
 	_ = storage.SyncDir(dataDir)
-	_ = os.RemoveAll(backupOldPebble)
-	_ = os.RemoveAll(stagingRoot)
-	cleanupStaging = false
 
 	// 3. Reopen restored Pebble engine and align LSN cleanly to the verified checkpoint BaseLSN.
 	if err := InitEngine(savedOpts); err != nil {
+		restoreOldAndReopen()
 		return fmt.Errorf("failed to reopen restored engine: %w", err)
 	}
 	newEng := GetEngine()
+	if newEng == nil {
+		restoreOldAndReopen()
+		return ErrEngineClosed
+	}
+	reapplyRuntimeState(newEng)
 	if err := newEng.ResetLSNToBase(manifest.BaseLSN); err != nil {
+		restoreOldAndReopen()
 		return fmt.Errorf("failed to align restored engine LSN to base %d: %w", manifest.BaseLSN, err)
 	}
 	newEng.SetLatestVerifiedBackupLSN(manifest.BaseLSN)
@@ -428,6 +493,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	if opts.ObjectStore != nil {
 		replayedS3, s3Err := replayS3PITRSegments(ctx, newEng, opts.ObjectStore, manifest.ClusterID, manifest.BaseLSN, opts.EncryptionKey, opts.TargetTime, opts.TargetLSN)
 		if s3Err != nil {
+			restoreOldAndReopen()
 			return fmt.Errorf("S3 PITR WAL replay failed: %w", s3Err)
 		}
 		if replayedS3 > 0 {
@@ -435,25 +501,29 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		}
 	}
 	if opts.WALArchiveDir != "" {
-		replayed, replayErr := replayPITRSegments(newEng, opts.WALArchiveDir, newEng.LastLSN(), opts.EncryptionKey, opts.TargetTime, opts.TargetLSN)
+		replayed, replayErr := replayPITRSegments(ctx, newEng, opts.WALArchiveDir, newEng.LastLSN(), opts.EncryptionKey, opts.TargetTime, opts.TargetLSN)
 		if replayErr != nil {
+			restoreOldAndReopen()
 			return fmt.Errorf("PITR WAL replay failed: %w", replayErr)
 		}
 		slog.Info("PITR WAL replay completed", "base_lsn", manifest.BaseLSN, "records_replayed", replayed, "final_lsn", newEng.LastLSN())
 	}
 	if opts.TargetLSN > 0 && newEng.LastLSN() < opts.TargetLSN {
+		restoreOldAndReopen()
 		return fmt.Errorf("%w: incomplete PITR WAL chain (replayed up to LSN %d, requested TargetLSN %d)", ErrInvalidBackup, newEng.LastLSN(), opts.TargetLSN)
 	}
 
-	// 5. Reload CollectionManager cleanly
-	activeManagersMu.Lock()
-	cm := activeCM
-	activeManagersMu.Unlock()
-	if cm != nil {
-		if err := cm.ReloadFromDisk(newEng); err != nil {
-			return fmt.Errorf("failed to reload catalog after restore: %w", err)
-		}
+	// 5. Reload CollectionManager cleanly before retiring backupOldPebble.
+	if err := reloadActiveCM(newEng); err != nil {
+		restoreOldAndReopen()
+		return fmt.Errorf("failed to reload catalog after restore: %w", err)
 	}
+	reapplyRuntimeState(newEng)
+	if hadOldPebble {
+		_ = os.RemoveAll(backupOldPebble)
+	}
+	_ = os.RemoveAll(stagingRoot)
+	cleanupStaging = false
 	return nil
 }
 
@@ -562,20 +632,67 @@ func ReadWALArchiveSegmentWithKey(segPath string, encKey []byte) ([][]byte, erro
 	return ReadWALArchiveSegmentFromReader(f, encKey, segPath)
 }
 
-// ReadWALArchiveSegmentFromReader decodes a .lwal.zst[.enc] stream from any io.Reader.
-func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string) ([][]byte, error) {
+// readWALRecordBounded reads exactly recLen bytes incrementally in bounded chunks so a corrupted
+// header claiming up to 128 MiB never triggers an upfront multi-megabyte allocation before EOF.
+func readWALRecordBounded(r io.Reader, recLen uint32, label string) ([]byte, error) {
+	const (
+		initialCap = 64 * 1024
+		maxStep    = 1024 * 1024
+	)
+	target := int(recLen)
+	initSize := target
+	if initSize > initialCap {
+		initSize = initialCap
+	}
+	buf := make([]byte, 0, initSize)
+	remaining := target
+	var chunk [64 * 1024]byte
+	for remaining > 0 {
+		step := remaining
+		if step > maxStep {
+			step = maxStep
+		}
+		if step <= len(chunk) {
+			n, err := io.ReadFull(r, chunk[:step])
+			if err != nil {
+				return nil, fmt.Errorf("%w: truncated record body in '%s': %v", ErrCorruptedData, label, err)
+			}
+			buf = append(buf, chunk[:n]...)
+			remaining -= n
+			continue
+		}
+		tmp := make([]byte, step)
+		n, err := io.ReadFull(r, tmp)
+		if err != nil {
+			return nil, fmt.Errorf("%w: truncated record body in '%s': %v", ErrCorruptedData, label, err)
+		}
+		buf = append(buf, tmp[:n]...)
+		remaining -= n
+	}
+	return buf, nil
+}
+
+func streamWALArchiveSegmentWithKey(segPath string, encKey []byte, fn func(rec []byte) error) error {
+	f, err := os.Open(segPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return streamWALArchiveSegmentFromReader(f, encKey, segPath, fn)
+}
+
+func streamWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string, fn func(rec []byte) error) error {
 	reqEnc := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".enc")
 	decSrc, err := wrapOptionalDecryptReader(src, encKey, reqEnc)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed decrypting WAL segment '%s': %v", ErrCorruptedData, label, err)
+		return fmt.Errorf("%w: failed decrypting WAL segment '%s': %v", ErrCorruptedData, label, err)
 	}
 	zr, err := zstd.NewReader(decSrc, storage.ZstdDecoderOptions()...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer zr.Close()
 
-	var out [][]byte
 	var lenBuf [4]byte
 	for {
 		_, err := io.ReadFull(zr, lenBuf[:])
@@ -583,17 +700,31 @@ func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string)
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: truncated segment length prefix in '%s': %v", ErrCorruptedData, label, err)
+			return fmt.Errorf("%w: truncated segment length prefix in '%s': %v", ErrCorruptedData, label, err)
 		}
 		recLen := binary.LittleEndian.Uint32(lenBuf[:])
 		if recLen == 0 || recLen > 128*1024*1024 {
-			return nil, fmt.Errorf("%w: invalid record length %d in '%s'", ErrCorruptedData, recLen, label)
+			return fmt.Errorf("%w: invalid record length %d in '%s'", ErrCorruptedData, recLen, label)
 		}
-		rec := make([]byte, recLen)
-		if _, err := io.ReadFull(zr, rec); err != nil {
-			return nil, fmt.Errorf("%w: truncated record body in '%s': %v", ErrCorruptedData, label, err)
+		rec, err := readWALRecordBounded(zr, recLen, label)
+		if err != nil {
+			return err
 		}
+		if err := fn(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReadWALArchiveSegmentFromReader decodes a .lwal.zst[.enc] stream from any io.Reader.
+func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string) ([][]byte, error) {
+	var out [][]byte
+	if err := streamWALArchiveSegmentFromReader(src, encKey, label, func(rec []byte) error {
 		out = append(out, rec)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -633,31 +764,32 @@ func isWALSegmentFilename(name string) bool {
 	return ok
 }
 
-func replayDecodedSegmentRecords(ctx context.Context, eng *Engine, rawRecs [][]byte, baseLSN uint64, targetTime time.Time, targetLSN uint64) (int, bool, error) {
-	replayed := 0
-	for _, raw := range rawRecs {
-		rec, err := DecodeReplRecord(raw)
-		if err != nil {
-			return replayed, false, err
-		}
-		if rec.LSN <= baseLSN || rec.LSN <= eng.LastLSN() {
-			continue
-		}
-		if targetLSN > 0 && rec.LSN > targetLSN {
-			return replayed, true, nil
-		}
-		if !targetTime.IsZero() && rec.TimestampNano > targetTime.UTC().UnixNano() {
-			return replayed, true, nil
-		}
-		if _, err := eng.ApplyReplRecordPITR(ctx, raw); err != nil {
-			return replayed, false, err
-		}
-		replayed++
+var errStopPITRTarget = errors.New("pitr target reached")
+
+func replaySingleSegmentRecord(ctx context.Context, eng *Engine, raw []byte, baseLSN uint64, targetTime time.Time, targetLSN uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return replayed, false, nil
+	rec, err := DecodeReplRecord(raw)
+	if err != nil {
+		return false, err
+	}
+	if rec.LSN <= baseLSN || rec.LSN <= eng.LastLSN() {
+		return false, nil
+	}
+	if targetLSN > 0 && rec.LSN > targetLSN {
+		return false, errStopPITRTarget
+	}
+	if !targetTime.IsZero() && rec.TimestampNano > targetTime.UTC().UnixNano() {
+		return false, errStopPITRTarget
+	}
+	if _, err := eng.ApplyReplRecordPITR(ctx, raw); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func replayPITRSegments(eng *Engine, archiveDir string, baseLSN uint64, encKey []byte, targetTime time.Time, targetLSN uint64) (int, error) {
+func replayPITRSegments(ctx context.Context, eng *Engine, archiveDir string, baseLSN uint64, encKey []byte, targetTime time.Time, targetLSN uint64) (int, error) {
 	entries, err := os.ReadDir(archiveDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -690,20 +822,23 @@ func replayPITRSegments(eng *Engine, archiveDir string, baseLSN uint64, encKey [
 		return segs[i].endLSN < segs[j].endLSN
 	})
 
-	ctx := context.Background()
 	totalReplayed := 0
 	for _, sg := range segs {
-		rawRecs, err := ReadWALArchiveSegmentWithKey(sg.path, encKey)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return totalReplayed, err
 		}
-		n, reachedTarget, err := replayDecodedSegmentRecords(ctx, eng, rawRecs, eng.LastLSN(), targetTime, targetLSN)
-		totalReplayed += n
-		if err != nil {
-			return totalReplayed, err
-		}
-		if reachedTarget {
+		streamErr := streamWALArchiveSegmentWithKey(sg.path, encKey, func(raw []byte) error {
+			applied, rErr := replaySingleSegmentRecord(ctx, eng, raw, eng.LastLSN(), targetTime, targetLSN)
+			if applied {
+				totalReplayed++
+			}
+			return rErr
+		})
+		if errors.Is(streamErr, errStopPITRTarget) {
 			return totalReplayed, nil
+		}
+		if streamErr != nil {
+			return totalReplayed, streamErr
 		}
 	}
 	return totalReplayed, nil
@@ -735,22 +870,26 @@ func replayS3PITRSegments(ctx context.Context, eng *Engine, client *objstore.Cli
 
 	totalReplayed := 0
 	for _, sg := range segs {
+		if err := ctx.Err(); err != nil {
+			return totalReplayed, err
+		}
 		rc, _, err := client.GetObject(ctx, sg.key)
 		if err != nil {
 			return totalReplayed, err
 		}
-		rawRecs, decErr := ReadWALArchiveSegmentFromReader(rc, encKey, sg.key)
+		streamErr := streamWALArchiveSegmentFromReader(rc, encKey, sg.key, func(raw []byte) error {
+			applied, rErr := replaySingleSegmentRecord(ctx, eng, raw, eng.LastLSN(), targetTime, targetLSN)
+			if applied {
+				totalReplayed++
+			}
+			return rErr
+		})
 		_ = rc.Close()
-		if decErr != nil {
-			return totalReplayed, decErr
-		}
-		n, reachedTarget, rErr := replayDecodedSegmentRecords(ctx, eng, rawRecs, eng.LastLSN(), targetTime, targetLSN)
-		totalReplayed += n
-		if rErr != nil {
-			return totalReplayed, rErr
-		}
-		if reachedTarget {
+		if errors.Is(streamErr, errStopPITRTarget) {
 			return totalReplayed, nil
+		}
+		if streamErr != nil {
+			return totalReplayed, streamErr
 		}
 	}
 	return totalReplayed, nil

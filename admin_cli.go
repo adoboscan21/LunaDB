@@ -17,6 +17,7 @@ import (
 
 	"lunadb/internal/objstore"
 	"lunadb/internal/protocol"
+	"lunadb/internal/proxyproto"
 	"lunadb/internal/store"
 )
 
@@ -187,8 +188,9 @@ func runVerifyLocalPITR(args []string) int {
 	defer f.Close()
 
 	if err := store.RestoreBackupFromReader(context.Background(), f, store.RestoreOptions{
-		EncryptionKey: encKey,
-		WALArchiveDir: walDir,
+		EncryptionKey:    encKey,
+		RequireEncrypted: len(encKey) > 0,
+		WALArchiveDir:    walDir,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "PITR restore rejected (fail-closed): %v\n", err)
 		return 3
@@ -204,21 +206,37 @@ func runVerifyLocalPITR(args []string) int {
 }
 
 func dialLocalLoopbackRoot() (*tls.Conn, error) {
-	port := strings.TrimSpace(os.Getenv("LUNADB_PORT"))
-	if port == "" {
-		port = "127.0.0.1:5876"
-	} else if strings.HasPrefix(port, ":") {
-		port = "127.0.0.1" + port
-	}
+	target := rewriteServerLoopback(os.Getenv("LUNADB_PORT"), "5876")
 	rootPass := os.Getenv("LUNADB_ROOT_PASSWORD")
 	if rootPass == "" {
 		rootPass = "rootpass"
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", port, &tls.Config{
+	rawConn, err := (&net.Dialer{Timeout: 5 * time.Second}).Dial("tcp", target)
+	if err != nil {
+		return nil, err
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	if trustedCIDRs, cErr := proxyproto.ParseTrustedCIDRs(os.Getenv("LUNADB_TRUSTED_PROXY_CIDRS")); cErr == nil && len(trustedCIDRs) > 0 {
+		if proxyproto.IsTrustedAddr(rawConn.LocalAddr(), trustedCIDRs) {
+			hdr, hErr := proxyproto.BuildV2Header(true, nil, nil)
+			if hErr != nil {
+				_ = rawConn.Close()
+				return nil, fmt.Errorf("failed to build PROXY v2 LOCAL header: %w", hErr)
+			}
+			if _, wErr := rawConn.Write(hdr); wErr != nil {
+				_ = rawConn.Close()
+				return nil, fmt.Errorf("failed to write PROXY v2 LOCAL header: %w", wErr)
+			}
+		}
+	}
+
+	conn := tls.Client(rawConn, &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 	})
-	if err != nil {
+	if err := conn.Handshake(); err != nil {
+		_ = rawConn.Close()
 		return nil, err
 	}
 	hb, _ := bson.Marshal(protocol.ClientHello{
@@ -242,6 +260,7 @@ func dialLocalLoopbackRoot() (*tls.Conn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("local root auth failed: %v %s %v", st, msg, err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 

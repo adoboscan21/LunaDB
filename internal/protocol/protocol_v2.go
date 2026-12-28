@@ -377,8 +377,8 @@ func ReadCollectionItemMutateCommand(r io.Reader) (string, string, []byte, error
 // --- CmdWatch (39) & Watch Sub-Frames ---
 
 func WriteWatchCommand(w io.Writer, optsBSON []byte) error {
-	if uint32(len(optsBSON)) > MaxWatchOptionsPayloadLen {
-		return fmt.Errorf("WATCH options payload exceeds %d bytes", MaxWatchOptionsPayloadLen)
+	if _, err := checkUint32Limit(len(optsBSON), MaxWatchOptionsPayloadLen, "WATCH options payload"); err != nil {
+		return err
 	}
 	var buf bytes.Buffer
 	buf.WriteByte(byte(CmdWatch))
@@ -401,12 +401,13 @@ func ReadWatchCommand(r io.Reader) ([]byte, error) {
 
 // WriteWatchSubFrame writes [frameKind:1B][payloadLen:u32 LE][payload] onto an active WATCH stream.
 func WriteWatchSubFrame(w io.Writer, frameKind byte, payload []byte) error {
-	if uint32(len(payload)) > MaxWatchSubFrameLen {
-		return fmt.Errorf("watch sub-frame payload (%d bytes) exceeds maximum %d", len(payload), MaxWatchSubFrameLen)
+	uLen, err := checkUint32Limit(len(payload), MaxWatchSubFrameLen, "watch sub-frame payload")
+	if err != nil {
+		return err
 	}
 	var hdr [5]byte
 	hdr[0] = frameKind
-	ByteOrder.PutUint32(hdr[1:5], uint32(len(payload)))
+	ByteOrder.PutUint32(hdr[1:5], uLen)
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
@@ -432,8 +433,8 @@ func ReadWatchSubFrame(r io.Reader) (byte, []byte, error) {
 	if n == 0 {
 		return kind, nil, nil
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
+	buf, err := readBoundedSlice(r, n)
+	if err != nil {
 		return 0, nil, err
 	}
 	return kind, buf, nil

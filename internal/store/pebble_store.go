@@ -58,6 +58,7 @@ type PebbleStore struct {
 
 	approxDocCount atomic.Int64
 	mutCounter     atomic.Uint64
+	dropped        atomic.Bool
 }
 
 func (s *PebbleStore) refreshTTLRulesLocked() {
@@ -173,6 +174,17 @@ func (s *PebbleStore) hasUniqueIndex() bool {
 	defer s.metaMu.RUnlock()
 	for _, idx := range s.indexes {
 		if idx.Unique {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *PebbleStore) hasBuildingUniqueIndex() bool {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	for _, idx := range s.indexes {
+		if idx.Unique && idx.State == IndexStateBuilding {
 			return true
 		}
 	}
@@ -707,6 +719,10 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 		}
 
 		unlock := s.engine.LockKeys(lockKeys)
+		if s.dropped.Load() {
+			unlock()
+			return nil, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
 		// Snapshot active+BUILDING indexes and schema AFTER acquiring LockKeys so LockAllStripes() in CreateIndexEx
 		// forms an airtight barrier with zero missed dual-writes!
 		allSpecs := s.snapshotIndexes(true)
@@ -724,19 +740,6 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 			return nil, gErr
 		}
 
-		switch kind {
-		case opInsert:
-			if exists {
-				unlock()
-				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyExists, key, s.colName)
-			}
-		case opUpdate, opPatch, opDelete:
-			if !exists {
-				unlock()
-				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, key, s.colName)
-			}
-		}
-
 		var oldPayload []byte
 		var oldCreatedNano int64
 		if exists {
@@ -748,16 +751,55 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 			}
 		}
 
+		now := time.Now().UTC()
+		isExpired := exists && s.IsPayloadExpiredTTL(oldPayload, now)
+		logicalExists := exists && !isExpired
+
+		switch kind {
+		case opInsert:
+			if logicalExists {
+				unlock()
+				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyExists, key, s.colName)
+			}
+		case opUpdate, opPatch:
+			if !logicalExists {
+				unlock()
+				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, key, s.colName)
+			}
+		case opDelete:
+			if !exists {
+				unlock()
+				return nil, fmt.Errorf("%w: key '%s' in collection '%s'", ErrKeyNotFound, key, s.colName)
+			}
+		}
+
 		if kind == opDelete {
 			plan, pErr := s.computePlanForDoc(ctx, engStorage, key, oldPayload, true, nil, false, allSpecs)
 			if pErr != nil {
 				unlock()
 				return nil, pErr
 			}
+			if len(plan.UniqueDeletes) > 0 {
+				lockedStripes := make(map[uint32]struct{}, len(lockKeys))
+				for _, lk := range lockKeys {
+					lockedStripes[hashKeyStripe(lk)] = struct{}{}
+				}
+				var needed [][]byte
+				for _, dk := range plan.UniqueDeletes {
+					if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+						needed = append(needed, dk)
+					}
+				}
+				if len(needed) > 0 {
+					unlock()
+					extraLockKeys = append(extraLockKeys, needed...)
+					continue
+				}
+			}
 			if len(plan.VectorSpecs) > 0 {
 				s.vecMu.Lock()
 			}
-			tb, bErr := s.engine.NewTrackedBatch(false)
+			tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueDeletes) > 0)
 			if bErr != nil {
 				if len(plan.VectorSpecs) > 0 {
 					s.vecMu.Unlock()
@@ -792,11 +834,12 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 			}
 			seq := s.engine.BeginInFlightCommit()
 			commitErr := tb.Commit(ctx)
+			committed := commitErr == nil || tb.CommittedLocally()
 			_ = tb.Close()
 			if len(plan.VectorSpecs) > 0 {
 				s.vecMu.Unlock()
 			}
-			if commitErr == nil {
+			if committed {
 				s.engine.RecordCommitLog([]string{string(docKey)}, seq)
 				s.approxDocCount.Add(-1)
 				s.mutCounter.Add(1)
@@ -835,7 +878,7 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 		}
 
 		// If the operation produced UNIQUE keys whose stripes weren't in lockKeys, acquire the full sorted lock set cleanly.
-		if len(plan.UniqueChecks) > 0 {
+		if len(plan.UniqueChecks) > 0 || len(plan.UniqueDeletes) > 0 {
 			missing := false
 			lockedStripes := make(map[uint32]struct{}, len(lockKeys))
 			for _, lk := range lockKeys {
@@ -848,6 +891,12 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 					needed = append(needed, uc.Key)
 				}
 			}
+			for _, dk := range plan.UniqueDeletes {
+				if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+					missing = true
+					needed = append(needed, dk)
+				}
+			}
 			if missing {
 				unlock()
 				extraLockKeys = append(extraLockKeys, needed...)
@@ -855,15 +904,15 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 			}
 		}
 
-		createdNano := time.Now().UTC().UnixNano()
-		if exists && oldCreatedNano != 0 {
+		createdNano := now.UnixNano()
+		if logicalExists && oldCreatedNano != 0 {
 			createdNano = oldCreatedNano
 		}
 
 		if len(plan.VectorSpecs) > 0 {
 			s.vecMu.Lock()
 		}
-		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0)
+		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0 || len(plan.UniqueDeletes) > 0)
 		if bErr != nil {
 			if len(plan.VectorSpecs) > 0 {
 				s.vecMu.Unlock()
@@ -905,18 +954,19 @@ func (s *PebbleStore) execSingleOp(kind docOpKind, key string, value []byte, pat
 		}
 		if tb.IsTracking() {
 			var diff *UpdateDiff
-			if exists {
+			if logicalExists {
 				diff = ComputeBSONUpdateDiff(oldPayload, targetVal)
 			}
-			tb.RecordCDCMeta(docKey, exists, diff)
+			tb.RecordCDCMeta(docKey, logicalExists, diff)
 		}
 
 		commitErr := tb.Commit(ctx)
+		committed := commitErr == nil || tb.CommittedLocally()
 		_ = tb.Close()
 		if len(plan.VectorSpecs) > 0 {
 			s.vecMu.Unlock()
 		}
-		if commitErr == nil {
+		if committed {
 			s.engine.RecordCommitLog([]string{string(docKey)}, seq)
 			if !exists {
 				s.approxDocCount.Add(1)
@@ -992,6 +1042,10 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 		lockKeys = append(lockKeys, extraLockKeys...)
 
 		unlock := s.engine.LockKeys(lockKeys)
+		if s.dropped.Load() {
+			unlock()
+			return MutateResult{}, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
 		allSpecs := s.snapshotIndexes(true)
 		schema := s.currentSchema()
 
@@ -1018,9 +1072,13 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 			}
 		}
 
+		now := time.Now().UTC()
+		isExpired := exists && s.IsPayloadExpiredTTL(oldPayload, now)
+		logicalExists := exists && !isExpired
+
 		if len(opts.Condition) > 0 {
 			var condTarget bson.Raw
-			if exists {
+			if logicalExists {
 				condTarget = bson.Raw(oldPayload)
 			} else {
 				emptyDoc, _ := bson.Marshal(bson.D{})
@@ -1035,13 +1093,13 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 				unlock()
 				return MutateResult{
 					Matched: false,
-					Exists:  exists,
+					Exists:  logicalExists,
 					Key:     candidateKey,
 				}, nil
 			}
 		}
 
-		if !exists && !opts.Upsert {
+		if !logicalExists && !opts.Upsert {
 			unlock()
 			return MutateResult{
 				Matched: false,
@@ -1050,14 +1108,17 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 			}, nil
 		}
 
-		now := time.Now().UTC()
-		targetVal, diff, applyErr := opts.Update.Apply(oldPayload, candidateKey, now, !exists)
+		var basePayload []byte
+		if logicalExists {
+			basePayload = oldPayload
+		}
+		targetVal, diff, applyErr := opts.Update.Apply(basePayload, candidateKey, now, !logicalExists)
 		if applyErr != nil {
 			unlock()
 			return MutateResult{}, applyErr
 		}
 
-		modified := !exists || !bytes.Equal(oldPayload, targetVal)
+		modified := !logicalExists || !bytes.Equal(oldPayload, targetVal)
 		if !modified {
 			curLSN := s.engine.LastLSN()
 			unlock()
@@ -1088,7 +1149,7 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 			return MutateResult{}, pErr
 		}
 
-		if len(plan.UniqueChecks) > 0 {
+		if len(plan.UniqueChecks) > 0 || len(plan.UniqueDeletes) > 0 {
 			missing := false
 			lockedStripes := make(map[uint32]struct{}, len(lockKeys))
 			for _, lk := range lockKeys {
@@ -1101,6 +1162,12 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 					needed = append(needed, uc.Key)
 				}
 			}
+			for _, dk := range plan.UniqueDeletes {
+				if _, ok := lockedStripes[hashKeyStripe(dk)]; !ok {
+					missing = true
+					needed = append(needed, dk)
+				}
+			}
 			if missing {
 				unlock()
 				extraLockKeys = append(extraLockKeys, needed...)
@@ -1109,14 +1176,14 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 		}
 
 		createdNano := now.UnixNano()
-		if exists && oldCreatedNano != 0 {
+		if logicalExists && oldCreatedNano != 0 {
 			createdNano = oldCreatedNano
 		}
 
 		if len(plan.VectorSpecs) > 0 {
 			s.vecMu.Lock()
 		}
-		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0)
+		tb, bErr := s.engine.NewTrackedBatch(len(plan.UniqueChecks) > 0 || len(plan.UniqueDeletes) > 0)
 		if bErr != nil {
 			if len(plan.VectorSpecs) > 0 {
 				s.vecMu.Unlock()
@@ -1157,16 +1224,17 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 			return MutateResult{}, err
 		}
 		if tb.IsTracking() {
-			tb.RecordCDCMeta(docKey, exists, diff)
+			tb.RecordCDCMeta(docKey, logicalExists, diff)
 		}
 
 		commitErr := tb.Commit(ctx)
+		committed := commitErr == nil || tb.CommittedLocally()
 		assignedLSN := tb.AssignedLSN()
 		_ = tb.Close()
 		if len(plan.VectorSpecs) > 0 {
 			s.vecMu.Unlock()
 		}
-		if commitErr == nil {
+		if committed {
 			s.engine.RecordCommitLog([]string{string(docKey)}, seq)
 			if !exists {
 				s.approxDocCount.Add(1)
@@ -1186,7 +1254,7 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 		case "after":
 			retDoc = targetVal
 		case "before":
-			if exists {
+			if logicalExists {
 				retDoc = oldPayload
 			}
 		case "none":
@@ -1194,10 +1262,10 @@ func (s *PebbleStore) Mutate(key string, opts MutateOptions) (MutateResult, erro
 		}
 
 		return MutateResult{
-			Matched:   exists,
+			Matched:   logicalExists,
 			Modified:  true,
-			Upserted:  !exists,
-			Exists:    exists,
+			Upserted:  !logicalExists,
+			Exists:    logicalExists,
 			Key:       candidateKey,
 			CommitLSN: assignedLSN,
 			Document:  retDoc,
@@ -1253,6 +1321,10 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 		}
 
 		unlock := s.engine.LockKeys(lockKeys)
+		if s.dropped.Load() {
+			unlock()
+			return 0, 0, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
 		allSpecs := s.snapshotIndexes(true)
 		schema := s.currentSchema()
 		hasUnique := s.hasUniqueIndex()
@@ -1289,10 +1361,12 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 			return 0, 0, err
 		}
 
-		nowNano := time.Now().UTC().UnixNano()
+		now := time.Now().UTC()
+		nowNano := now.UnixNano()
 		seq := s.engine.BeginInFlightCommit()
 
 		inserted := 0
+		physInserted := int64(0)
 		duplicated := 0
 		writtenDocKeys := make([]string, 0, len(sortedKeys))
 		var missingUniqueKeys [][]byte
@@ -1301,17 +1375,28 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 
 		for i, k := range sortedKeys {
 			dk := docKeys[i]
-			_, exists, gErr := tb.Get(dk)
+			existingEnv, exists, gErr := tb.Get(dk)
 			if gErr != nil {
 				opErr = gErr
 				break
 			}
+			var oldPayload []byte
+			var hadOld bool
 			if exists {
-				duplicated++
-				continue
+				var decErr error
+				oldPayload, _, _, decErr = storage.DecodeRecordEnvelope(existingEnv)
+				if decErr != nil {
+					opErr = decErr
+					break
+				}
+				if !s.IsPayloadExpiredTTL(oldPayload, now) {
+					duplicated++
+					continue
+				}
+				hadOld = true
 			}
 			val := items[k]
-			plan, pErr := s.computePlanForDoc(ctx, engStorage, k, nil, false, val, true, allSpecs)
+			plan, pErr := s.computePlanForDoc(ctx, engStorage, k, oldPayload, hadOld, val, true, allSpecs)
 			if pErr != nil {
 				opErr = pErr
 				break
@@ -1321,6 +1406,11 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 					missingUniqueKeys = append(missingUniqueKeys, uc.Key)
 				}
 			}
+			for _, udk := range plan.UniqueDeletes {
+				if _, ok := lockedStripes[hashKeyStripe(udk)]; !ok {
+					missingUniqueKeys = append(missingUniqueKeys, udk)
+				}
+			}
 			if len(missingUniqueKeys) > 0 {
 				continue
 			}
@@ -1328,7 +1418,7 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 				opErr = err
 				break
 			}
-			if err := s.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, k, nil, false, val, true, plan.VectorSpecs); err != nil {
+			if err := s.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, k, oldPayload, hadOld, val, true, plan.VectorSpecs); err != nil {
 				opErr = err
 				break
 			}
@@ -1341,6 +1431,9 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 				tb.RecordCDCMeta(dk, false, nil)
 			}
 			inserted++
+			if !hadOld {
+				physInserted++
+			}
 			writtenDocKeys = append(writtenDocKeys, string(dk))
 		}
 
@@ -1364,20 +1457,23 @@ func (s *PebbleStore) SetMany(items map[string][]byte) (int, int, error) {
 			unlockAll()
 			return 0, duplicated, nil
 		}
-		if err := tb.Commit(ctx); err != nil {
-			_ = tb.Close()
-			s.engine.EndInFlightCommit(seq)
-			unlockAll()
-			return 0, 0, err
-		}
+		commitErr := tb.Commit(ctx)
+		committed := commitErr == nil || tb.CommittedLocally()
 		_ = tb.Close()
-		s.engine.RecordCommitLog(writtenDocKeys, seq)
-		s.approxDocCount.Add(int64(inserted))
-		s.mutCounter.Add(uint64(inserted))
-		obs.Global.WriteOps.Add(1)
-		obs.Global.DocsWritten.Add(uint64(inserted))
+		if committed {
+			s.engine.RecordCommitLog(writtenDocKeys, seq)
+			if physInserted > 0 {
+				s.approxDocCount.Add(physInserted)
+			}
+			s.mutCounter.Add(uint64(inserted))
+			obs.Global.WriteOps.Add(1)
+			obs.Global.DocsWritten.Add(uint64(inserted))
+		}
 		s.engine.EndInFlightCommit(seq)
 		unlockAll()
+		if commitErr != nil {
+			return 0, 0, commitErr
+		}
 		return inserted, duplicated, nil
 	}
 	return 0, 0, errors.New("exceeded lock-upgrade retry attempts during SetMany")
@@ -1424,6 +1520,10 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 		}
 
 		unlock := s.engine.LockKeys(lockKeys)
+		if s.dropped.Load() {
+			unlock()
+			return 0, nil, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
 		allSpecs := s.snapshotIndexes(true)
 		schema := s.currentSchema()
 		hasUnique := s.hasUniqueIndex()
@@ -1450,7 +1550,8 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 			return 0, nil, err
 		}
 
-		nowNano := time.Now().UTC().UnixNano()
+		now := time.Now().UTC()
+		nowNano := now.UnixNano()
 		seq := s.engine.BeginInFlightCommit()
 
 		updated := 0
@@ -1477,6 +1578,10 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 				opErr = decErr
 				break
 			}
+			if s.IsPayloadExpiredTTL(oldPayload, now) {
+				failedKeys = append(failedKeys, k)
+				continue
+			}
 			newVal, pFnErr := patches[k](oldPayload)
 			if pFnErr != nil {
 				opErr = pFnErr
@@ -1494,6 +1599,11 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 			for _, uc := range plan.UniqueChecks {
 				if _, ok := lockedStripes[hashKeyStripe(uc.Key)]; !ok {
 					missingUniqueKeys = append(missingUniqueKeys, uc.Key)
+				}
+			}
+			for _, udk := range plan.UniqueDeletes {
+				if _, ok := lockedStripes[hashKeyStripe(udk)]; !ok {
+					missingUniqueKeys = append(missingUniqueKeys, udk)
 				}
 			}
 			if len(missingUniqueKeys) > 0 {
@@ -1537,27 +1647,37 @@ func (s *PebbleStore) PatchMany(patches map[string]func(existing []byte) ([]byte
 			continue
 		}
 
+		var commitErr error
 		if updated > 0 {
-			if err := tb.Commit(ctx); err != nil {
-				_ = tb.Close()
-				s.engine.EndInFlightCommit(seq)
-				unlockAll()
-				return 0, nil, err
+			commitErr = tb.Commit(ctx)
+			committed := commitErr == nil || tb.CommittedLocally()
+			if committed {
+				s.engine.RecordCommitLog(writtenDocKeys, seq)
+				s.mutCounter.Add(uint64(updated))
+				obs.Global.WriteOps.Add(1)
+				obs.Global.DocsWritten.Add(uint64(updated))
 			}
-			s.engine.RecordCommitLog(writtenDocKeys, seq)
-			s.mutCounter.Add(uint64(updated))
-			obs.Global.WriteOps.Add(1)
-			obs.Global.DocsWritten.Add(uint64(updated))
 		}
 		_ = tb.Close()
 		s.engine.EndInFlightCommit(seq)
 		unlockAll()
+		if commitErr != nil {
+			return 0, nil, commitErr
+		}
 		return updated, failedKeys, nil
 	}
 	return 0, nil, errors.New("exceeded lock-upgrade retry attempts during PatchMany")
 }
 
 func (s *PebbleStore) DeleteMany(keys []string) (int, error) {
+	return s.deleteManyInternal(keys, nil)
+}
+
+func (s *PebbleStore) deleteExpiredMany(keys []string, now time.Time) (int, error) {
+	return s.deleteManyInternal(keys, &now)
+}
+
+func (s *PebbleStore) deleteManyInternal(keys []string, ttlNow *time.Time) (int, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
@@ -1583,86 +1703,159 @@ func (s *PebbleStore) DeleteMany(keys []string) (int, error) {
 		docKeys[i] = storage.EncodeDocKey(s.colID, k)
 	}
 
-	unlock := s.engine.LockKeys(docKeys)
-	defer unlock()
-	allSpecs := s.snapshotIndexes(true)
-
 	ctx := context.Background()
-	engStorage, err := s.engine.Storage()
-	if err != nil {
-		return 0, err
-	}
-	if s.hasVectorIndex() {
-		s.vecMu.Lock()
-		defer s.vecMu.Unlock()
-	}
-	tb, err := s.engine.NewTrackedBatch(false)
-	if err != nil {
-		return 0, err
-	}
-	defer tb.Close()
+	var extraLockKeys [][]byte
+	for attempt := 0; attempt < 5; attempt++ {
+		lockKeys := make([][]byte, 0, len(docKeys)+len(extraLockKeys))
+		lockKeys = append(lockKeys, docKeys...)
+		lockKeys = append(lockKeys, extraLockKeys...)
 
-	seq := s.engine.BeginInFlightCommit()
-	defer func() { s.engine.EndInFlightCommit(seq) }()
-
-	deleted := 0
-	writtenDocKeys := make([]string, 0, len(sortedKeys))
-	var vecOv *vecBatchOverlay
-
-	for i, k := range sortedKeys {
-		dk := docKeys[i]
-		existingEnv, exists, gErr := engStorage.Get(ctx, dk)
-		if gErr != nil {
-			return 0, gErr
+		lockedStripes := make(map[uint32]struct{}, len(lockKeys))
+		for _, lk := range lockKeys {
+			lockedStripes[hashKeyStripe(lk)] = struct{}{}
 		}
-		if !exists {
+
+		unlock := s.engine.LockKeys(lockKeys)
+		if s.dropped.Load() {
+			unlock()
+			return 0, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
+		var activeTTLRules []ttlRule
+		if ttlNow != nil {
+			rulesPtr := s.ttlRules.Load()
+			if rulesPtr == nil || len(*rulesPtr) == 0 {
+				unlock()
+				return 0, nil
+			}
+			activeTTLRules = *rulesPtr
+		}
+		allSpecs := s.snapshotIndexes(true)
+		indexedBatch := s.hasBuildingUniqueIndex()
+
+		engStorage, err := s.engine.Storage()
+		if err != nil {
+			unlock()
+			return 0, err
+		}
+		hasVec := s.hasVectorIndex()
+		if hasVec {
+			s.vecMu.Lock()
+		}
+		unlockAll := func() {
+			if hasVec {
+				s.vecMu.Unlock()
+			}
+			unlock()
+		}
+		tb, err := s.engine.NewTrackedBatch(indexedBatch)
+		if err != nil {
+			unlockAll()
+			return 0, err
+		}
+
+		seq := s.engine.BeginInFlightCommit()
+
+		deleted := 0
+		writtenDocKeys := make([]string, 0, len(sortedKeys))
+		var missingUniqueKeys [][]byte
+		var vecOv *vecBatchOverlay
+		var opErr error
+
+		for i, k := range sortedKeys {
+			dk := docKeys[i]
+			existingEnv, exists, gErr := engStorage.Get(ctx, dk)
+			if gErr != nil {
+				opErr = gErr
+				break
+			}
+			if !exists {
+				continue
+			}
+			oldPayload, _, _, decErr := storage.DecodeRecordEnvelope(existingEnv)
+			if decErr != nil {
+				opErr = decErr
+				break
+			}
+			if ttlNow != nil && !isPayloadExpiredTTL(oldPayload, activeTTLRules, *ttlNow) {
+				continue
+			}
+			plan, pErr := s.computePlanForDoc(ctx, engStorage, k, oldPayload, true, nil, false, allSpecs)
+			if pErr != nil {
+				opErr = pErr
+				break
+			}
+			for _, udk := range plan.UniqueDeletes {
+				if _, ok := lockedStripes[hashKeyStripe(udk)]; !ok {
+					missingUniqueKeys = append(missingUniqueKeys, udk)
+				}
+			}
+			if len(missingUniqueKeys) > 0 {
+				continue
+			}
+			if err := tb.Delete(dk); err != nil {
+				opErr = err
+				break
+			}
+			if err := verifyAndApplyIndexPlan(tb, k, plan); err != nil {
+				opErr = err
+				break
+			}
+			if err := s.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, k, oldPayload, true, nil, false, plan.VectorSpecs); err != nil {
+				opErr = err
+				break
+			}
+			deleted++
+			writtenDocKeys = append(writtenDocKeys, string(dk))
+		}
+
+		if opErr != nil {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlockAll()
+			return 0, opErr
+		}
+		if len(missingUniqueKeys) > 0 {
+			_ = tb.Close()
+			s.engine.EndInFlightCommit(seq)
+			unlockAll()
+			extraLockKeys = append(extraLockKeys, missingUniqueKeys...)
 			continue
 		}
-		oldPayload, _, _, decErr := storage.DecodeRecordEnvelope(existingEnv)
-		if decErr != nil {
-			return 0, decErr
-		}
-		plan, pErr := s.computePlanForDoc(ctx, engStorage, k, oldPayload, true, nil, false, allSpecs)
-		if pErr != nil {
-			return 0, pErr
-		}
-		if err := tb.Delete(dk); err != nil {
-			return 0, err
-		}
-		if err := verifyAndApplyIndexPlan(tb, k, plan); err != nil {
-			return 0, err
-		}
-		if err := s.applyVectorPlanLocked(ctx, engStorage, tb, &vecOv, k, oldPayload, true, nil, false, plan.VectorSpecs); err != nil {
-			return 0, err
-		}
-		deleted++
-		writtenDocKeys = append(writtenDocKeys, string(dk))
-	}
 
-	if deleted > 0 {
-		if err := tb.Commit(ctx); err != nil {
-			return 0, err
-		}
-		s.engine.RecordCommitLog(writtenDocKeys, seq)
-		s.approxDocCount.Add(-int64(deleted))
-		s.mutCounter.Add(uint64(deleted))
-		obs.Global.WriteOps.Add(1)
-		obs.Global.DocsWritten.Add(uint64(deleted))
-		s.engine.RefreshDiskBytes()
+		var commitErr error
+		if deleted > 0 {
+			commitErr = tb.Commit(ctx)
+			committed := commitErr == nil || tb.CommittedLocally()
+			if committed {
+				s.engine.RecordCommitLog(writtenDocKeys, seq)
+				s.approxDocCount.Add(-int64(deleted))
+				s.mutCounter.Add(uint64(deleted))
+				obs.Global.WriteOps.Add(1)
+				obs.Global.DocsWritten.Add(uint64(deleted))
+				s.engine.RefreshDiskBytes()
 
-		// Hint non-blocking compaction after large deletes to keep LSM range scans fast!
-		if deleted > 5000 {
-			go func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				if st, sErr := s.engine.Storage(); sErr == nil {
-					iStart, iEnd := storage.CollectionIndexRange(storage.NSIndex, s.colID)
-					_ = st.CompactRange(bgCtx, iStart, iEnd)
+				// Hint non-blocking compaction after large deletes to keep LSM range scans fast!
+				if deleted > 5000 {
+					go func() {
+						bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer cancel()
+						if st, sErr := s.engine.Storage(); sErr == nil {
+							iStart, iEnd := storage.CollectionIndexRange(storage.NSIndex, s.colID)
+							_ = st.CompactRange(bgCtx, iStart, iEnd)
+						}
+					}()
 				}
-			}()
+			}
 		}
+		_ = tb.Close()
+		s.engine.EndInFlightCommit(seq)
+		unlockAll()
+		if commitErr != nil {
+			return 0, commitErr
+		}
+		return deleted, nil
 	}
-	return deleted, nil
+	return 0, errors.New("exceeded lock-upgrade retry attempts during DeleteMany")
 }
 
 // =========================================================================
@@ -2085,6 +2278,11 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	// Phase 1: Register BUILDING index atomically in catalog & capture Snapshot under brief stripe barrier
 	unlockPhase1 := s.engine.LockAllStripes()
 	s.metaMu.Lock()
+	if s.dropped.Load() {
+		s.metaMu.Unlock()
+		unlockPhase1()
+		return IndexSpec{}, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 	for _, existing := range s.indexes {
 		if existing.Name == spec.Name {
 			// Idempotent if identical spec already exists and is ready
@@ -2118,12 +2316,15 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 		unlockPhase1()
 		return IndexSpec{}, err
 	}
-	if err := tb1.Commit(ctx); err != nil {
+	if commitErr := tb1.Commit(ctx); commitErr != nil {
+		committed := tb1.CommittedLocally()
 		_ = tb1.Close()
-		s.indexes = s.indexes[:len(s.indexes)-1]
+		if !committed {
+			s.indexes = s.indexes[:len(s.indexes)-1]
+		}
 		s.metaMu.Unlock()
 		unlockPhase1()
-		return IndexSpec{}, err
+		return IndexSpec{}, commitErr
 	}
 	_ = tb1.Close()
 	snap, snapErr := engStorage.NewSnapshot(ctx)
@@ -2136,6 +2337,14 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 			s.vecMu.Lock()
 		}
 		s.metaMu.Lock()
+		if s.dropped.Load() {
+			s.metaMu.Unlock()
+			if specType == IndexTypeVector {
+				s.vecMu.Unlock()
+			}
+			unlockRoll()
+			return
+		}
 		filtered := make([]IndexSpec, 0, len(s.indexes))
 		for _, idx := range s.indexes {
 			if idx.ID != spec.ID {
@@ -2216,6 +2425,10 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 			}
 
 			unlock := s.engine.LockKeys(lockKeys)
+			if s.dropped.Load() {
+				unlock()
+				return fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+			}
 			if specType == IndexTypeVector {
 				s.vecMu.Lock()
 			}
@@ -2396,6 +2609,11 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	// Phase 3: Atomically transition State -> READY in catalog under brief stripe barrier & purge temporary 'b' markers!
 	unlockPhase3 := s.engine.LockAllStripes()
 	s.metaMu.Lock()
+	if s.dropped.Load() {
+		s.metaMu.Unlock()
+		unlockPhase3()
+		return IndexSpec{}, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 	candidateIndexes := make([]IndexSpec, len(s.indexes))
 	copy(candidateIndexes, s.indexes)
 	readySpec := spec
@@ -2422,18 +2640,18 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 		unlockPhase3()
 		return IndexSpec{}, err
 	}
-	if err := tb3.Commit(ctx); err != nil {
-		_ = tb3.Close()
-		s.metaMu.Unlock()
-		unlockPhase3()
-		return IndexSpec{}, err
-	}
+	commitErr := tb3.Commit(ctx)
+	committedLocally := commitErr == nil || tb3.CommittedLocally()
 	_ = tb3.Close()
-	s.indexes = candidateIndexes
-	s.refreshTTLRulesLocked()
+	if committedLocally {
+		s.indexes = candidateIndexes
+		s.refreshTTLRulesLocked()
+	}
 	s.metaMu.Unlock()
 	unlockPhase3()
-
+	if commitErr != nil {
+		return IndexSpec{}, commitErr
+	}
 	return readySpec, nil
 }
 
@@ -2493,6 +2711,9 @@ func (s *PebbleStore) deleteIndexInternal(fieldOrName string, allowRollupSupport
 	defer s.vecMu.Unlock()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	if s.dropped.Load() {
+		return fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 
 	targetIdx := -1
 	for i, idx := range s.indexes {
@@ -2544,8 +2765,9 @@ func (s *PebbleStore) deleteIndexInternal(fieldOrName string, allowRollupSupport
 	if err := s.persistCatalogMetaLocked(tb, candidateIndexes, s.schema); err != nil {
 		return err
 	}
-	if err := tb.Commit(ctx); err != nil {
-		return err
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
+		return commitErr
 	}
 	if spec.EffectiveType() == IndexTypeVector && s.engine.vecCache != nil {
 		s.engine.vecCache.InvalidateIndex(s.colID, spec.ID)
@@ -2554,7 +2776,7 @@ func (s *PebbleStore) deleteIndexInternal(fieldOrName string, allowRollupSupport
 	s.refreshTTLRulesLocked()
 	delete(s.statsByIdx, spec.ID)
 	s.engine.RefreshDiskBytes()
-	return nil
+	return commitErr
 }
 
 func (s *PebbleStore) ListIndexes() []string {
@@ -2655,8 +2877,13 @@ func (s *PebbleStore) SetSchema(schema *CollectionSchema) error {
 		return err
 	}
 	ctx := context.Background()
+	unlockStripes := s.engine.LockAllStripes()
+	defer unlockStripes()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	if s.dropped.Load() {
+		return fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 	tb, err := s.engine.NewTrackedBatch(false)
 	if err != nil {
 		return err
@@ -2665,12 +2892,13 @@ func (s *PebbleStore) SetSchema(schema *CollectionSchema) error {
 	if err := s.persistCatalogMetaLocked(tb, s.indexes, schema); err != nil {
 		return err
 	}
-	if err := tb.Commit(ctx); err != nil {
-		return err
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
+		return commitErr
 	}
 	s.schema = schema
 	s.engine.RefreshDiskBytes()
-	return nil
+	return commitErr
 }
 
 func (s *PebbleStore) GetSchema() *CollectionSchema {
@@ -2724,18 +2952,18 @@ func (s *PebbleStore) Analyze(ctx context.Context) (int, error) {
 	defer snap.Close()
 
 	specs := s.snapshotIndexes(false)
-	tb, err := s.engine.NewTrackedBatch(false)
-	if err != nil {
-		return 0, err
+	type computedStat struct {
+		idxID uint32
+		name  string
+		st    *IndexStats
+		raw   []byte
 	}
-	defer tb.Close()
-
-	analyzed := 0
+	computed := make([]computedStat, 0, len(specs))
 	now := time.Now().UTC()
 
 	for _, spec := range specs {
 		if ctx.Err() != nil {
-			return analyzed, ctx.Err()
+			return 0, ctx.Err()
 		}
 		if spec.EffectiveType() != IndexTypeBTree {
 			continue
@@ -2743,15 +2971,24 @@ func (s *PebbleStore) Analyze(ctx context.Context) (int, error) {
 		iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
 		it, itErr := snap.NewIter(ctx, storage.IterOptions{LowerBound: iStart, UpperBound: iEnd})
 		if itErr != nil {
-			return analyzed, itErr
+			return 0, itErr
 		}
 
 		var docCount, distinctCount uint64
 		freqMap := make(map[string]uint64, 256)
 		var sampleKeys [][]byte
 		var lastCol0 []byte
+		rows := 0
 
 		for it.First(); it.Valid(); it.Next() {
+			rows++
+			if rows&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					_ = it.Close()
+					return 0, err
+				}
+				runtime.Gosched()
+			}
 			k := it.Key()
 			if len(k) <= 9 {
 				continue
@@ -2817,26 +3054,62 @@ func (s *PebbleStore) Analyze(ctx context.Context) (int, error) {
 		}
 		rawSt, mErr := bson.Marshal(st)
 		if mErr != nil {
-			return analyzed, mErr
+			return 0, mErr
 		}
-		if err := tb.Set(storage.EncodeStatsKey(s.colID, spec.ID), storage.EncodeCheckedBytes(rawSt)); err != nil {
-			return analyzed, err
-		}
-
-		s.metaMu.Lock()
-		s.statsByIdx[spec.ID] = st
-		if spec.Name == globalconst.ID {
-			s.approxDocCount.Store(int64(docCount))
-		}
-		s.metaMu.Unlock()
-		analyzed++
+		computed = append(computed, computedStat{
+			idxID: spec.ID,
+			name:  spec.Name,
+			st:    st,
+			raw:   rawSt,
+		})
 	}
 
-	if err := tb.Commit(ctx); err != nil {
-		return analyzed, err
+	unlockStripes := s.engine.LockAllStripes()
+	defer unlockStripes()
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.dropped.Load() {
+		return 0, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
+	liveIdxIDs := make(map[uint32]struct{}, len(s.indexes))
+	for _, idx := range s.indexes {
+		if idx.State == "" || idx.State == IndexStateReady {
+			liveIdxIDs[idx.ID] = struct{}{}
+		}
+	}
+
+	tb, err := s.engine.NewTrackedBatch(false)
+	if err != nil {
+		return 0, err
+	}
+	defer tb.Close()
+
+	kept := make([]computedStat, 0, len(computed))
+	for _, cs := range computed {
+		if _, ok := liveIdxIDs[cs.idxID]; !ok {
+			continue
+		}
+		if err := tb.Set(storage.EncodeStatsKey(s.colID, cs.idxID), storage.EncodeCheckedBytes(cs.raw)); err != nil {
+			return 0, err
+		}
+		kept = append(kept, cs)
+	}
+	if len(kept) == 0 {
+		s.mutCounter.Store(0)
+		return 0, nil
+	}
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
+		return 0, commitErr
+	}
+	for _, cs := range kept {
+		s.statsByIdx[cs.idxID] = cs.st
+		if cs.name == globalconst.ID {
+			s.approxDocCount.Store(int64(cs.st.DocCount))
+		}
 	}
 	s.mutCounter.Store(0)
-	return analyzed, nil
+	return len(kept), commitErr
 }
 
 // =========================================================================
@@ -3158,6 +3431,7 @@ func (s *PebbleStore) StreamByIndexExWithSnapshot(
 	if rangeColIdx < len(spec.Fields) && (low != nil || high != nil) {
 		// Verify strict same-category type tag on low/high
 		var expectedTag byte
+		var hasExpectedTag bool
 		var lowEnc, highEnc []byte
 		if low != nil {
 			lowEnc = storage.EncodeScalar(low, colDesc)
@@ -3165,14 +3439,16 @@ func (s *PebbleStore) StreamByIndexExWithSnapshot(
 				return nil
 			}
 			expectedTag = lowEnc[0]
+			hasExpectedTag = true
 		}
 		if high != nil {
 			highEnc = storage.EncodeScalar(high, colDesc)
 			if len(highEnc) == 0 {
 				return nil
 			}
-			if expectedTag == 0 {
+			if !hasExpectedTag {
 				expectedTag = highEnc[0]
+				hasExpectedTag = true
 			} else if expectedTag != highEnc[0] {
 				return nil // Cross-category range is always empty
 			}
@@ -3473,7 +3749,7 @@ func (s *PebbleStore) sweepExpiredTTL(ctx context.Context, now time.Time) int {
 			return len(expiredIDs) < maxBatch
 		})
 		if len(expiredIDs) > 0 {
-			if n, err := s.DeleteMany(expiredIDs); err == nil {
+			if n, err := s.deleteExpiredMany(expiredIDs, now); err == nil {
 				totalDeleted += n
 			}
 		}

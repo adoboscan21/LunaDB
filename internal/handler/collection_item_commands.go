@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,8 +48,8 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		return
 	}
 
-	if h.CollectionManager.CollectionExists(collectionName) {
-		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+	if colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName); exists {
+		if colSchema := colStore.GetSchema(); colSchema != nil {
 			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, value, colSchema); err != nil {
 				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
 				return
@@ -100,7 +99,15 @@ func (h *ConnectionHandler) HandleCollectionItemSet(r io.Reader, conn net.Conn) 
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		var cErr error
+		colStore, cErr = h.CollectionManager.CreateCollection(collectionName)
+		if cErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to open collection '%s': %v", collectionName, cErr), cErr)
+			return
+		}
+	}
 	now := time.Now().UTC()
 	data[globalconst.UPDATED_AT] = now
 	if _, exists := data[globalconst.CREATED_AT]; !exists {
@@ -182,9 +189,14 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED", nil)
 		return
 	}
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
 
-	if h.CollectionManager.CollectionExists(collectionName) {
-		if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+	var colStore store.DataStore
+	if cs, exists := h.CollectionManager.GetCollectionIfExists(collectionName); exists {
+		colStore = cs
+		if colSchema := cs.GetSchema(); colSchema != nil {
 			if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, value, colSchema); err != nil {
 				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
 				return
@@ -199,8 +211,12 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid BSON array format", nil)
 		return
 	}
+	if len(payload.Array) > int(protocol.MaxDeleteKeysCount) {
+		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Update batch exceeds maximum allowed limit (%d)", protocol.MaxDeleteKeysCount), nil)
+		return
+	}
 
-	if h.CurrentTransactionID == "" && !h.CollectionManager.CollectionExists(collectionName) {
+	if h.CurrentTransactionID == "" && colStore == nil {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
@@ -208,13 +224,13 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	now := time.Now().UTC()
 	patchesByID := make(map[string][]*store.UpdatePlan, len(payload.Array))
 	var failedKeys []string
-	queuedInTx := 0
-
-	var colStore store.DataStore
-	if h.CurrentTransactionID == "" {
-		colStore = h.CollectionManager.GetCollection(collectionName)
+	var txOpsToRecord []store.WriteOperation
+	var txSimDocs map[string][]byte
+	if h.CurrentTransactionID != "" {
+		txSimDocs = make(map[string][]byte, len(payload.Array))
 	}
 
+	// Validate and compile every item BEFORE recording any TX ops so partial errors never poison the transaction.
 	for _, p := range payload.Array {
 		if p.ID == "" || len(p.ID) > store.MaxKeySize || len(p.Patch) == 0 {
 			failedKeys = append(failedKeys, p.ID)
@@ -227,21 +243,22 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 		}
 
 		if h.CurrentTransactionID != "" {
-			existingValue, found, effErr := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, p.ID)
-			if effErr != nil || !found {
-				failedKeys = append(failedKeys, p.ID)
-				continue
+			existingValue, found := txSimDocs[p.ID]
+			if !found {
+				var effErr error
+				existingValue, found, effErr = h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, collectionName, p.ID)
+				if effErr != nil || !found {
+					failedKeys = append(failedKeys, p.ID)
+					continue
+				}
 			}
-			if _, _, applyErr := uPlan.Apply(existingValue, p.ID, now, false); applyErr != nil {
+			nextVal, _, applyErr := uPlan.Apply(existingValue, p.ID, now, false)
+			if applyErr != nil {
 				h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", applyErr), applyErr)
 				return
 			}
-			op := store.WriteOperation{Collection: collectionName, Key: p.ID, Value: []byte(p.Patch), OpType: store.OpTypeMutate}
-			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
-				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
-				return
-			}
-			queuedInTx++
+			txSimDocs[p.ID] = nextVal
+			txOpsToRecord = append(txOpsToRecord, store.WriteOperation{Collection: collectionName, Key: p.ID, Value: []byte(p.Patch), OpType: store.OpTypeMutate})
 			continue
 		}
 
@@ -249,7 +266,13 @@ func (h *ConnectionHandler) HandleCollectionItemUpdateMany(r io.Reader, conn net
 	}
 
 	if h.CurrentTransactionID != "" {
-		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: %d ops queued.", queuedInTx), nil)
+		for _, op := range txOpsToRecord {
+			if err := h.TransactionManager.RecordWrite(h.CurrentTransactionID, op); err != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, "ERROR: Failed to record update in transaction: "+err.Error(), err)
+				return
+			}
+		}
+		h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: %d ops queued.", len(txOpsToRecord)), nil)
 		return
 	}
 
@@ -351,7 +374,7 @@ func (h *ConnectionHandler) handleCollectionItemGet(r io.Reader, conn net.Conn) 
 	)
 	found, vErr := colStore.GetView(context.Background(), nil, key, func(payload []byte) error {
 		// Never flush/write to net.Conn while holding Pebble's engine RLock & closer.
-		if uint32(len(payload)) <= protocol.MaxBytesLen && h.bw != nil && 11+len(payload) <= h.bw.Available() {
+		if _, limErr := protocol.CheckUint32Limit(len(payload), protocol.MaxBytesLen, "response payload"); limErr == nil && h.bw != nil && 11+len(payload) <= h.bw.Available() {
 			encodeErr = protocol.WriteResponse(h.bw, protocol.StatusOk, "OK", payload)
 			bufferedEncoded = encodeErr == nil
 			return encodeErr
@@ -361,6 +384,10 @@ func (h *ConnectionHandler) handleCollectionItemGet(r io.Reader, conn net.Conn) 
 		return nil
 	})
 	if vErr != nil {
+		if encodeErr != nil {
+			h.writeErr = encodeErr
+			return
+		}
 		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to read key '%s': %v", key, vErr), vErr)
 		return
 	}
@@ -535,12 +562,11 @@ func (h *ConnectionHandler) HandleCollectionItemDelete(r io.Reader, conn net.Con
 	if !h.checkWritableOrRespond(conn) {
 		return
 	}
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
 		return
 	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	if err := colStore.Delete(key); err != nil {
 		if errors.Is(err, store.ErrKeyNotFound) {
 			h.writeResponse(conn, protocol.StatusNotFound, "NOT FOUND", nil)
@@ -571,27 +597,42 @@ func (h *ConnectionHandler) handleCollectionItemList(r io.Reader, conn net.Conn)
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Only root can list all items.", nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	budget := newQueryBudget(context.Background(), nil)
+	defer budget.Close()
 	resultsArray := make([]bson.M, 0)
-	var mu sync.Mutex
+	var memErr error
 
-	colStore.StreamAll(func(k string, vBytes []byte) bool {
+	scanErr := colStore.StreamAllContext(budget.ctx, func(k string, vBytes []byte) bool {
+		if err := budget.AddMem(int64(len(vBytes)*2 + 128)); err != nil {
+			memErr = err
+			return false
+		}
 		var doc bson.M
 		if err := bson.Unmarshal(vBytes, &doc); err == nil && doc != nil {
 			if _, ok := doc[globalconst.ID]; !ok {
 				doc[globalconst.ID] = k
 			}
-			mu.Lock()
 			resultsArray = append(resultsArray, doc)
-			mu.Unlock()
 		}
 		return true
 	})
+	if memErr != nil {
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", memErr), memErr)
+		return
+	}
+	if scanErr != nil {
+		if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+			scanErr = fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+		}
+		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to list items: %v", scanErr), scanErr)
+		return
+	}
 
 	bsonResponseData, err := bson.Marshal(bson.M{"results": resultsArray})
 	if err != nil {
@@ -639,10 +680,14 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		h.writeResponse(conn, protocol.StatusBadRequest, "Invalid BSON array elements", nil)
 		return
 	}
+	if len(elements) > int(protocol.MaxDeleteKeysCount) {
+		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Set batch exceeds maximum allowed limit (%d)", protocol.MaxDeleteKeysCount), nil)
+		return
+	}
 
 	var colSchema *store.CollectionSchema
-	if h.CollectionManager.CollectionExists(collectionName) {
-		colSchema = h.CollectionManager.GetCollection(collectionName).GetSchema()
+	if colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName); exists {
+		colSchema = colStore.GetSchema()
 	}
 
 	var processedCount, duplicateCount, batchDuplicates, invalidCount int
@@ -717,7 +762,15 @@ func (h *ConnectionHandler) HandleCollectionItemSetMany(r io.Reader, conn net.Co
 		return
 	}
 	if len(itemsToSet) > 0 {
-		colStore := h.CollectionManager.GetCollection(collectionName)
+		colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+		if !exists {
+			var cErr error
+			colStore, cErr = h.CollectionManager.CreateCollection(collectionName)
+			if cErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to open collection '%s': %v", collectionName, cErr), cErr)
+				return
+			}
+		}
 		var diskDups int
 		var setErr error
 		processedCount, diskDups, setErr = colStore.SetMany(itemsToSet)
@@ -752,6 +805,10 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 		h.writeResponse(conn, protocol.StatusBadRequest, "Keys array cannot be empty", nil)
 		return
 	}
+	if len(keys) > int(protocol.MaxDeleteKeysCount) {
+		h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Delete batch exceeds maximum allowed limit (%d)", protocol.MaxDeleteKeysCount), nil)
+		return
+	}
 	if !h.hasPermission(collectionName, globalconst.PermissionWrite) {
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED", nil)
 		return
@@ -772,12 +829,11 @@ func (h *ConnectionHandler) HandleCollectionItemDeleteMany(r io.Reader, conn net
 	if !h.checkWritableOrRespond(conn) {
 		return
 	}
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusOk, "OK: 0 keys deleted.", nil)
 		return
 	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	deletedCount, delErr := colStore.DeleteMany(keys)
 	if delErr != nil {
 		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Bulk delete failed: %v", delErr), delErr)
@@ -805,7 +861,11 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED", nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
@@ -817,7 +877,7 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 		return
 	}
 
-	if colSchema := h.CollectionManager.GetCollection(collectionName).GetSchema(); colSchema != nil {
+	if colSchema := colStore.GetSchema(); colSchema != nil {
 		if err := store.ValidateNoDuplicateBSONKeysForSchema(collectionName, patchBSON, colSchema); err != nil {
 			h.writeMappedStoreError(conn, protocol.StatusBadRequest, fmt.Sprintf("BAD REQUEST: %v", err), err)
 			return
@@ -867,7 +927,6 @@ func (h *ConnectionHandler) HandleCollectionUpdateWhere(r io.Reader, conn net.Co
 	var failedKeys []string
 	matchedAny := false
 	const chunkSize = 10000
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	now := time.Now().UTC()
 
 	streamErr := h.streamMatchingKeys(collectionName, query, chunkSize, func(chunkKeys []string) error {
@@ -925,7 +984,11 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 		h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED", nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
@@ -962,7 +1025,6 @@ func (h *ConnectionHandler) HandleCollectionDeleteWhere(r io.Reader, conn net.Co
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	const chunkSize = 20000
 	var totalDeleted int
 	matchedAny := false

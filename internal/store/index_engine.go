@@ -27,11 +27,12 @@ type indexEntry struct {
 // indexMutationPlan describes exact index deletions, unique checks, insertions, associative merges,
 // and HNSW vector index specs requiring mutation for one document change.
 type indexMutationPlan struct {
-	Deletes      [][]byte
-	Puts         []indexEntry
-	UniqueChecks []indexEntry // subset of Puts whose Key must not belong to another docID
-	Merges       []indexMergeOp
-	VectorSpecs  []IndexSpec
+	Deletes       [][]byte
+	UniqueDeletes [][]byte // UNIQUE keys deleted during BUILDING state; verified to belong to docID before Delete
+	Puts          []indexEntry
+	UniqueChecks  []indexEntry // subset of Puts whose Key must not belong to another docID
+	Merges        []indexMergeOp
+	VectorSpecs   []IndexSpec
 }
 
 // NormalizeIndexSpec validates and normalizes an IndexSpec (auto-generating Name, Type, directions, HasCI, FullText/Vector defaults).
@@ -615,8 +616,11 @@ func computeIndexPlanWithBuildCheck(
 			}
 		}
 
+		isBuildingUnique := spec.Unique && spec.State == IndexStateBuilding
+
 		// Fast path: single entry identical key & value -> 0 index writes!
-		if len(oldEntries) == 1 && len(newEntries) == 1 &&
+		// Never skip UNIQUE verification while an index is still BUILDING.
+		if !isBuildingUnique && len(oldEntries) == 1 && len(newEntries) == 1 &&
 			bytes.Equal(oldEntries[0].Key, newEntries[0].Key) &&
 			bytes.Equal(oldEntries[0].Value, newEntries[0].Value) {
 			continue
@@ -631,17 +635,24 @@ func computeIndexPlanWithBuildCheck(
 			kStr := string(oe.Key)
 			oldByKey[kStr] = oe
 			if _, stillPresent := newByKey[kStr]; !stillPresent {
-				plan.Deletes = append(plan.Deletes, oe.Key)
+				if isBuildingUnique && oe.UniqueSpec != nil {
+					plan.UniqueDeletes = append(plan.UniqueDeletes, oe.Key)
+				} else {
+					plan.Deletes = append(plan.Deletes, oe.Key)
+				}
 			}
 		}
 		for _, ne := range newEntries {
 			kStr := string(ne.Key)
-			if oe, existed := oldByKey[kStr]; existed && bytes.Equal(oe.Value, ne.Value) {
+			oe, existed := oldByKey[kStr]
+			if !isBuildingUnique && existed && bytes.Equal(oe.Value, ne.Value) {
 				continue
 			}
-			plan.Puts = append(plan.Puts, ne)
+			if !(isBuildingUnique && existed && bytes.Equal(oe.Value, ne.Value)) || ne.UniqueSpec != nil {
+				plan.Puts = append(plan.Puts, ne)
+			}
 			if ne.UniqueSpec != nil {
-				if _, ownedByOld := oldByKey[kStr]; !ownedByOld {
+				if !existed || isBuildingUnique {
 					plan.UniqueChecks = append(plan.UniqueChecks, ne)
 				}
 			}
@@ -687,6 +698,20 @@ func verifyAndApplyIndexPlan(tb *TrackedBatch, docID string, plan indexMutationP
 			}
 		}
 	}
+	for _, delKey := range plan.UniqueDeletes {
+		existingVal, found, err := tb.Get(delKey)
+		if err != nil {
+			return err
+		}
+		if found {
+			existingDocID, _, decErr := storage.DecodeUniqueValue(existingVal)
+			if decErr == nil && existingDocID == docID {
+				if err := tb.Delete(delKey); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, delKey := range plan.Deletes {
 		if err := tb.Delete(delKey); err != nil {
 			return err
@@ -709,14 +734,23 @@ func verifyAndApplyIndexPlan(tb *TrackedBatch, docID string, plan indexMutationP
 // PARTIAL INDEX FILTER EVALUATOR (STRICT BSON SEMANTICS)
 // =========================================================================
 
+const maxFilterDepth = 32
+
 // MatchesPartialFilter evaluates a LunaDB filter map against a raw BSON document for partial indexes.
 func MatchesPartialFilter(raw bson.Raw, filter map[string]any) bool {
+	return matchesPartialFilterDepth(raw, filter, 0)
+}
+
+func matchesPartialFilterDepth(raw bson.Raw, filter map[string]any, depth int) bool {
+	if depth > maxFilterDepth {
+		return false
+	}
 	if len(filter) == 0 {
 		return true
 	}
 	if andRaw, ok := filter[globalconst.OpAnd]; ok {
 		for _, sub := range toAnySlice(andRaw) {
-			if sm, isM := toFilterMap(sub); !isM || !MatchesPartialFilter(raw, sm) {
+			if sm, isM := toFilterMap(sub); !isM || !matchesPartialFilterDepth(raw, sm, depth+1) {
 				return false
 			}
 		}
@@ -728,7 +762,7 @@ func MatchesPartialFilter(raw bson.Raw, filter map[string]any) bool {
 			return false
 		}
 		for _, sub := range conds {
-			if sm, isM := toFilterMap(sub); isM && MatchesPartialFilter(raw, sm) {
+			if sm, isM := toFilterMap(sub); isM && matchesPartialFilterDepth(raw, sm, depth+1) {
 				return true
 			}
 		}
@@ -736,7 +770,7 @@ func MatchesPartialFilter(raw bson.Raw, filter map[string]any) bool {
 	}
 	if notRaw, ok := filter[globalconst.OpNot]; ok {
 		if sm, isM := toFilterMap(notRaw); isM {
-			return !MatchesPartialFilter(raw, sm)
+			return !matchesPartialFilterDepth(raw, sm, depth+1)
 		}
 		return false
 	}
@@ -752,7 +786,7 @@ func MatchesPartialFilter(raw bson.Raw, filter map[string]any) bool {
 			return false
 		}
 		for k, v := range filter {
-			if !MatchesPartialFilter(raw, map[string]any{"field": k, "op": globalconst.OpEqual, "value": v}) {
+			if !matchesPartialFilterDepth(raw, map[string]any{"field": k, "op": globalconst.OpEqual, "value": v}, depth+1) {
 				return false
 			}
 		}

@@ -267,18 +267,10 @@ func extractUniqueQueryTerms(spec IndexSpec, query string, phrases []string) ([]
 		preserveEnie = spec.FullText.PreserveEnie
 	}
 	rawToks := TokenizeText(query, lang, preserveEnie, MaxQueryTerms*4)
+	// Prioritize phrase terms before filling remaining MaxQueryTerms slots with free-text query tokens.
+	var phraseSeqs [][]string
 	seen := make(map[string]struct{}, len(rawToks)+len(phrases)*2)
 	terms := make([]string, 0, min(len(rawToks)+len(phrases)*2, MaxQueryTerms))
-	for _, t := range rawToks {
-		if _, dup := seen[t]; !dup {
-			seen[t] = struct{}{}
-			terms = append(terms, t)
-			if len(terms) >= MaxQueryTerms {
-				break
-			}
-		}
-	}
-	var phraseSeqs [][]string
 	for _, ph := range phrases {
 		pSeq := TokenizeText(ph, lang, preserveEnie, MaxQueryTerms)
 		if len(pSeq) == 0 {
@@ -290,6 +282,15 @@ func extractUniqueQueryTerms(spec IndexSpec, query string, phrases []string) ([]
 				seen[t] = struct{}{}
 				terms = append(terms, t)
 			}
+		}
+	}
+	for _, t := range rawToks {
+		if len(terms) >= MaxQueryTerms {
+			break
+		}
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			terms = append(terms, t)
 		}
 	}
 	return terms, phraseSeqs
@@ -486,7 +487,14 @@ func (s *PebbleStore) SearchFullText(ctx context.Context, opts TextSearchOptions
 	}
 
 	if opts.OnMemAlloc != nil {
-		if err := opts.OnMemAlloc(int64(topK)*64 + int64(len(terms))*256); err != nil {
+		termOverhead := int64(len(terms)) * 256
+		var memEst int64
+		if int64(topK) > (math.MaxInt64-termOverhead)/64 {
+			memEst = math.MaxInt64
+		} else {
+			memEst = int64(topK)*64 + termOverhead
+		}
+		if err := opts.OnMemAlloc(memEst); err != nil {
 			return nil, stats, err
 		}
 	}

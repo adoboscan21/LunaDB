@@ -100,6 +100,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	defer it.Close()
 
 	type orphanCleanup struct {
+		loadedIdx     int
 		meta          CollectionMeta
 		orphans       []IndexSpec
 		orphanRollups []RollupSpec
@@ -147,7 +148,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 				}
 			}
 			if len(orphans) > 0 || len(orphanRollups) > 0 {
-				pendingCleanups = append(pendingCleanups, orphanCleanup{meta: meta, orphans: orphans, orphanRollups: orphanRollups})
+				pendingCleanups = append(pendingCleanups, orphanCleanup{loadedIdx: len(loadedMetas), meta: meta, orphans: orphans, orphanRollups: orphanRollups})
 			}
 		}
 		loadedMetas = append(loadedMetas, meta)
@@ -158,6 +159,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	_ = it.Close()
 
 	// Purge orphaned BUILDING indexes left behind by an interrupted crash on primary before exposing stores.
+	var cleanCommitErr error
 	if len(pendingCleanups) > 0 && !eng.IsReplica() {
 		tbClean, cErr := eng.NewTrackedBatch(false)
 		if cErr != nil {
@@ -246,6 +248,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 				}
 				slog.Warn("Purged orphaned BUILDING rollup during catalog recovery", "collection", cl.meta.Name, "rollup", orpR.Name, "rollup_id", orpR.ID)
 			}
+			loadedMetas[cl.loadedIdx] = cl.meta
 			rawMeta, mErr := bson.Marshal(cl.meta)
 			if mErr != nil {
 				_ = tbClean.Close()
@@ -256,9 +259,11 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 				return err
 			}
 		}
-		if err := tbClean.Commit(ctx); err != nil {
+		if err := tbClean.Commit(ctx); err != nil && !tbClean.CommittedLocally() {
 			_ = tbClean.Close()
 			return err
+		} else if err != nil {
+			cleanCommitErr = err
 		}
 		_ = tbClean.Close()
 	}
@@ -317,7 +322,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	}
 
 	slog.Info("Collection catalog initialized from Pebble", "collections", len(cm.collections))
-	return nil
+	return cleanCommitErr
 }
 
 // GetCollectionIfExists returns an existing collection handle under a single RLock without auto-creating it.
@@ -357,16 +362,20 @@ func (cm *CollectionManager) GetCollection(name string) DataStore {
 	}
 
 	ps, err := cm.createCollectionLocked(eng, name, name == globalconst.SystemCollectionName)
+	if ps != nil {
+		cm.collections[name] = ps
+		cm.byID[ps.colID] = ps
+		if cm.historicalNames == nil {
+			cm.historicalNames = make(map[uint32]string)
+		}
+		cm.historicalNames[ps.colID] = name
+	}
 	if err != nil {
 		slog.Error("Failed to create collection", "name", name, "error", err)
-		return nil
+		if ps == nil {
+			return nil
+		}
 	}
-	cm.collections[name] = ps
-	cm.byID[ps.colID] = ps
-	if cm.historicalNames == nil {
-		cm.historicalNames = make(map[uint32]string)
-	}
-	cm.historicalNames[ps.colID] = name
 	return ps
 }
 
@@ -395,15 +404,17 @@ func (cm *CollectionManager) CreateCollection(name string) (DataStore, error) {
 		return existing, nil
 	}
 	ps, err := cm.createCollectionLocked(eng, name, name == globalconst.SystemCollectionName)
+	if ps != nil {
+		cm.collections[name] = ps
+		cm.byID[ps.colID] = ps
+		if cm.historicalNames == nil {
+			cm.historicalNames = make(map[uint32]string)
+		}
+		cm.historicalNames[ps.colID] = name
+	}
 	if err != nil {
 		return nil, err
 	}
-	cm.collections[name] = ps
-	cm.byID[ps.colID] = ps
-	if cm.historicalNames == nil {
-		cm.historicalNames = make(map[uint32]string)
-	}
-	cm.historicalNames[ps.colID] = name
 	return ps, nil
 }
 
@@ -468,10 +479,11 @@ func (cm *CollectionManager) createCollectionLocked(eng *Engine, name string, is
 	if err := tb.Set(catKey, storage.EncodeCheckedBytes(metaBytes)); err != nil {
 		return nil, err
 	}
-	if err := tb.Commit(ctx); err != nil {
-		return nil, err
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
+		return nil, commitErr
 	}
-	return newPebbleStoreFromMeta(eng, meta), nil
+	return newPebbleStoreFromMeta(eng, meta), commitErr
 }
 
 // DeleteCollection drops a collection and all its data, indexes, and stats in O(1) via Pebble DeleteRange!
@@ -504,8 +516,13 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 	defer tb.Close()
 
 	// O(1) range deletions across NSData, NSIndex, NSIndexCI, NSFullText, NSVector, and stats!
+	// Strict lock hierarchy: cm.mu -> LockAllStripes -> vecMu -> metaMu.
 	unlockStripes := eng.LockAllStripes()
 	defer unlockStripes()
+	ps.vecMu.Lock()
+	defer ps.vecMu.Unlock()
+	ps.metaMu.Lock()
+	defer ps.metaMu.Unlock()
 
 	dStart, dEnd := storage.CollectionDataRange(colID)
 	if err := tb.DeleteRange(dStart, dEnd); err != nil {
@@ -546,15 +563,17 @@ func (cm *CollectionManager) DeleteCollection(name string) error {
 		return err
 	}
 
-	if err := tb.Commit(ctx); err != nil {
-		return err
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
+		return commitErr
 	}
 
+	ps.dropped.Store(true)
 	delete(cm.collections, name)
 	delete(cm.byID, colID)
 	eng.RefreshDiskBytes()
 	slog.Info("Collection dropped via O(1) DeleteRange", "name", name, "col_id", colID)
-	return nil
+	return commitErr
 }
 
 // ListCollections returns all known collection names sorted lexicographically.

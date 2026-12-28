@@ -1,6 +1,8 @@
 package cdc
 
 import (
+	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -48,15 +50,15 @@ type ChangeEvent struct {
 }
 
 // DecodeRecordEvents converts a physical ReplRecord into zero or more logical ChangeEvents
-// with deterministic per-record opIdx coordinates.
+// with deterministic per-record opIdx coordinates. Returns an error if opIdx would overflow TailOpIdx.
 func DecodeRecordEvents(
 	clusterID string,
 	rec store.ReplRecord,
 	cm *store.CollectionManager,
 	fullDocMode string,
-) []ChangeEvent {
+) ([]ChangeEvent, error) {
 	if len(rec.Ops) == 0 {
-		return nil
+		return nil, nil
 	}
 	mode := strings.ToLower(strings.TrimSpace(fullDocMode))
 	if mode == "" {
@@ -125,7 +127,9 @@ func DecodeRecordEvents(
 				continue
 			}
 			if nextOpIdx >= TailOpIdx {
-				break
+				err := fmt.Errorf("cdc: LSN %d exceeded maximum op_idx capacity (%d)", rec.LSN, TailOpIdx)
+				slog.Error("CDC record exceeded op_idx capacity", "lsn", rec.LSN, "term", rec.Term, "collection", colName, "limit", TailOpIdx)
+				return out, err
 			}
 			opIdx := nextOpIdx
 			nextOpIdx++
@@ -183,7 +187,9 @@ func DecodeRecordEvents(
 					continue
 				}
 				if nextOpIdx >= TailOpIdx {
-					break
+					err := fmt.Errorf("cdc: LSN %d exceeded maximum op_idx capacity (%d)", rec.LSN, TailOpIdx)
+					slog.Error("CDC record exceeded op_idx capacity", "lsn", rec.LSN, "term", rec.Term, "collection", colName, "limit", TailOpIdx)
+					return out, err
 				}
 				opIdx := nextOpIdx
 				nextOpIdx++
@@ -208,7 +214,9 @@ func DecodeRecordEvents(
 					continue
 				}
 				if nextOpIdx >= TailOpIdx {
-					break
+					err := fmt.Errorf("cdc: LSN %d exceeded maximum op_idx capacity (%d)", rec.LSN, TailOpIdx)
+					slog.Error("CDC record exceeded op_idx capacity", "lsn", rec.LSN, "term", rec.Term, "collection", colName, "limit", TailOpIdx)
+					return out, err
 				}
 				opIdx := nextOpIdx
 				nextOpIdx++
@@ -226,7 +234,7 @@ func DecodeRecordEvents(
 		}
 	}
 
-	return out
+	return out, nil
 }
 
 func normalizeBSONMapForJSON(in map[string]any) map[string]any {

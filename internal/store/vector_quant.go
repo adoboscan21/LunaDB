@@ -364,6 +364,9 @@ func l2SqSQ8(pq preparedQueryVec, raw []byte) float32 {
 	normSq := math.Float32frombits(binary.LittleEndian.Uint32(raw[8:12]))
 	dot := dotSQ8(pq, raw)
 	v := pq.qNorm2 + normSq - 2.0*dot
+	if math.IsNaN(float64(v)) {
+		return math.MaxFloat32
+	}
 	if v < 0 {
 		return 0
 	}

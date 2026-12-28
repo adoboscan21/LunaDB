@@ -750,10 +750,20 @@ func (r *MultiTenantResolver) getOrCreatePool(res ResolvedEndpoint) (*UpstreamPo
 		r.poolLRU.Remove(el)
 		delete(r.poolItems, res.EndpointID)
 	} else if r.poolLRU.Len() >= r.cfg.MaxTenantPools {
-		if back := r.poolLRU.Back(); back != nil {
-			evictedEnt := back.Value.(*tenantPoolEntry)
+		var victim *list.Element
+		for el := r.poolLRU.Back(); el != nil; el = el.Prev() {
+			if el.Value.(*tenantPoolEntry).activeStreams.Load() == 0 {
+				victim = el
+				break
+			}
+		}
+		if victim == nil {
+			victim = r.poolLRU.Back()
+		}
+		if victim != nil {
+			evictedEnt := victim.Value.(*tenantPoolEntry)
 			evictedPool = evictedEnt.pool
-			r.poolLRU.Remove(back)
+			r.poolLRU.Remove(victim)
 			delete(r.poolItems, evictedEnt.endpointID)
 		}
 	}
@@ -818,7 +828,7 @@ func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplic
 	}
 
 	var caughtUp []ResolvedReplicaTarget
-	bestIdx := 0
+	bestIdx := -1
 	for i, rep := range res.Replicas {
 		if strings.TrimSpace(rep.EndpointID) == "" || strings.TrimSpace(rep.Host) == "" {
 			continue
@@ -826,7 +836,7 @@ func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplic
 		if minLSN == 0 || rep.LastLSN >= minLSN {
 			caughtUp = append(caughtUp, rep)
 		}
-		if rep.LastLSN > res.Replicas[bestIdx].LastLSN {
+		if bestIdx == -1 || rep.LastLSN > res.Replicas[bestIdx].LastLSN {
 			bestIdx = i
 		}
 	}
@@ -835,8 +845,10 @@ func (r *MultiTenantResolver) ResolveReadTargets(req *http.Request, preferReplic
 	if len(caughtUp) > 0 {
 		idx := int((r.replicaRR.Add(1) - 1) % uint64(len(caughtUp)))
 		chosen = caughtUp[idx]
-	} else {
+	} else if bestIdx >= 0 {
 		chosen = res.Replicas[bestIdx]
+	} else {
+		return nil, "", primaryPool, res.EndpointID, nil
 	}
 	if strings.TrimSpace(chosen.EndpointID) == "" || strings.TrimSpace(chosen.Host) == "" {
 		return nil, "", primaryPool, res.EndpointID, nil
@@ -914,7 +926,23 @@ func routeMatchesInvalidationHost(cachedHost, normHost string) bool {
 	return false
 }
 
-// Invalidate evicts cached routes (including FQDN/slug sibling aliases), purges stale metrics,
+func routeContainsEndpoint(res ResolvedEndpoint, normEP string) bool {
+	if normEP == "" {
+		return false
+	}
+	if res.EndpointID == normEP {
+		return true
+	}
+	for _, rep := range res.Replicas {
+		if rep.EndpointID == normEP {
+			return true
+		}
+	}
+	return false
+}
+
+// Invalidate evicts cached routes (including FQDN/slug sibling aliases and primary routes
+// referencing an invalidated replica endpoint), purges stale metrics,
 // and closes pooled upstream connections matching endpointID and/or host.
 func (r *MultiTenantResolver) Invalidate(endpointID, host string) int {
 	if r == nil {
@@ -942,7 +970,7 @@ func (r *MultiTenantResolver) Invalidate(endpointID, host string) int {
 	}
 	for k, el := range r.routeItems {
 		ent := el.Value.(*routeCacheEntry)
-		if routeMatchesInvalidationHost(k, normHost) || (normEP != "" && ent.resolved.EndpointID == normEP) {
+		if routeMatchesInvalidationHost(k, normHost) || routeContainsEndpoint(ent.resolved, normEP) {
 			if normEP == "" && ent.resolved.EndpointID != "" {
 				normEP = ent.resolved.EndpointID
 			}

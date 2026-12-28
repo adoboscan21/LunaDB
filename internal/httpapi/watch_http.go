@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,13 +136,27 @@ func (g *Gateway) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pool, releasePoolPin, ok := g.acquireUpstreamPoolForWatch(w, r)
+	watchCtx := r.Context()
+	if g.watchCtx != nil {
+		var cancelWatch context.CancelFunc
+		watchCtx, cancelWatch = context.WithCancel(r.Context())
+		stopGatewayWatch := context.AfterFunc(g.watchCtx, cancelWatch)
+		defer func() {
+			stopGatewayWatch()
+			cancelWatch()
+		}()
+		if watchCtx.Err() != nil {
+			return
+		}
+	}
+
+	pool, releasePoolPin, ok := g.acquireUpstreamPoolForWatch(w, r.WithContext(watchCtx))
 	if !ok {
 		return
 	}
 	defer releasePoolPin()
 
-	watchConn, dialErr := pool.DialDedicatedWatch(r.Context(), creds, optsBSON)
+	watchConn, dialErr := pool.DialDedicatedWatch(watchCtx, creds, optsBSON)
 	if dialErr != nil {
 		if errors.Is(dialErr, ErrUpstreamAuthFailed) {
 			g.recordClientAuthOutcome(r, true)
@@ -150,6 +165,13 @@ func (g *Gateway) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = watchConn.Close() }()
+	watchReadTimeout := defaultWatchReadTimeout
+	if opts.HeartbeatMs > 0 {
+		if candidate := 3 * time.Duration(opts.HeartbeatMs) * time.Millisecond; candidate > watchReadTimeout {
+			watchReadTimeout = candidate
+		}
+	}
+	watchConn.SetReadTimeout(watchReadTimeout)
 	g.recordClientAuthOutcome(r, false)
 
 	var initAck struct {
@@ -183,6 +205,7 @@ func (g *Gateway) handleWatch(w http.ResponseWriter, r *http.Request) {
 		if canFlush {
 			flusher.Flush()
 		}
+		_ = rc.SetWriteDeadline(time.Time{})
 		return nil
 	}
 

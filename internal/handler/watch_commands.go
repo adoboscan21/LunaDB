@@ -248,6 +248,19 @@ func (h *ConnectionHandler) HandleWatch(r io.Reader, conn net.Conn) bool {
 			// Keep draining immediately if more commits may already be queued behind the batch cap.
 			continue
 		}
+		if cur.HasPending() {
+			select {
+			case <-ctx.Done():
+				return true
+			case <-clientDone:
+				return true
+			case <-maxAwaitCh:
+				sendEndFrame("WATCH_AWAIT_COMPLETED", "max_await_ms elapsed", true, nil)
+				return true
+			default:
+			}
+			continue
+		}
 
 		select {
 		case <-ctx.Done():

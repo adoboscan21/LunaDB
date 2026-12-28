@@ -74,7 +74,18 @@ func (h *ConnectionHandler) HandleUserCreate(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	sysCol, ok := h.CollectionManager.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
+		var cErr error
+		sysCol, cErr = h.CollectionManager.CreateCollection(globalconst.SystemCollectionName)
+		if cErr != nil {
+			h.writeMappedStoreError(conn, protocol.StatusError, "Failed to open system catalog", cErr)
+			return
+		}
+	}
 	userKey := globalconst.UserPrefix + username
 
 	// Inserción atómica MustNotExist: elimina la condición de carrera TOCTOU en creación concurrente de usuarios.
@@ -127,7 +138,14 @@ func (h *ConnectionHandler) HandleUserUpdate(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	sysCol, ok := h.CollectionManager.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
+		h.writeResponse(conn, protocol.StatusError, "System catalog unavailable", nil)
+		return
+	}
 	userKey := globalconst.UserPrefix + username
 
 	_, patchErr := sysCol.Patch(userKey, func(existing []byte) ([]byte, error) {
@@ -188,7 +206,14 @@ func (h *ConnectionHandler) HandleUserDelete(r io.Reader, conn net.Conn) {
 		return
 	}
 
-	sysCol := h.CollectionManager.GetCollection(globalconst.SystemCollectionName)
+	if !h.checkWritableOrRespond(conn) {
+		return
+	}
+	sysCol, ok := h.CollectionManager.GetCollectionIfExists(globalconst.SystemCollectionName)
+	if !ok || sysCol == nil {
+		h.writeResponse(conn, protocol.StatusError, "System catalog unavailable", nil)
+		return
+	}
 	userKey := globalconst.UserPrefix + username
 
 	userData, found := sysCol.Get(userKey)

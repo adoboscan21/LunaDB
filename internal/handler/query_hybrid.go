@@ -16,10 +16,55 @@ import (
 	"lunadb/internal/store"
 )
 
+func (h *ConnectionHandler) getHybridDocsMany(colStore store.DataStore, keys []string) (map[string][]byte, error) {
+	if h != nil && h.CurrentTransactionID != "" && h.TransactionManager != nil {
+		colName := colStore.CollectionName()
+		out := make(map[string][]byte, len(keys))
+		for _, k := range keys {
+			v, found, err := h.TransactionManager.GetEffectiveValue(h.CurrentTransactionID, colName, k)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				out[k] = v
+			}
+		}
+		return out, nil
+	}
+	return colStore.GetMany(keys), nil
+}
+
+func (h *ConnectionHandler) makeHybridFilterFn(
+	budget *queryBudget,
+	colStore store.DataStore,
+	evalFilter func(bson.Raw) bool,
+) func(snap storage.Snapshot) func(docID string) (bool, error) {
+	return func(snap storage.Snapshot) func(docID string) (bool, error) {
+		return func(docID string) (bool, error) {
+			if err := budget.CheckCtx(); err != nil {
+				return false, err
+			}
+			if snap != nil {
+				rawB, found, err := colStore.GetWithSnapshot(snap, docID)
+				if err != nil || !found {
+					return false, err
+				}
+				return evalFilter(bson.Raw(rawB)), nil
+			}
+			rawB, found := colStore.Get(docID)
+			if !found {
+				return false, nil
+			}
+			return evalFilter(bson.Raw(rawB)), nil
+		}
+	}
+}
+
 func (h *ConnectionHandler) execSearchVector(
 	ctx context.Context,
 	colStore store.DataStore,
 	opts store.VectorSearchOptions,
+	makeFilterFn func(snap storage.Snapshot) func(docID string) (bool, error),
 ) ([]store.VectorSearchHit, store.VectorSearchStats, error) {
 	if h != nil && h.CurrentTransactionID != "" && h.TransactionManager != nil {
 		var hits []store.VectorSearchHit
@@ -29,6 +74,9 @@ func (h *ConnectionHandler) execSearchVector(
 			opts.Snapshot = snap
 			opts.ReadSeq = startSeq
 			opts.BypassCache = true
+			if makeFilterFn != nil {
+				opts.FilterFn = makeFilterFn(snap)
+			}
 			hits, st, sErr = colStore.SearchVector(ctx, opts)
 			return sErr
 		})
@@ -36,6 +84,9 @@ func (h *ConnectionHandler) execSearchVector(
 			return nil, st, txErr
 		}
 		return hits, st, nil
+	}
+	if makeFilterFn != nil {
+		opts.FilterFn = makeFilterFn(nil)
 	}
 	return colStore.SearchVector(ctx, opts)
 }
@@ -198,7 +249,10 @@ func (h *ConnectionHandler) resolveExactBTreeCandidateSet(
 			return nil, false, err
 		}
 		end := min(i+chunk, len(keys))
-		fetched := colStore.GetMany(keys[i:end])
+		fetched, gErr := h.getHybridDocsMany(colStore, keys[i:end])
+		if gErr != nil {
+			return nil, false, gErr
+		}
 		for _, k := range keys[i:end] {
 			if rawB, ok := fetched[k]; ok && evalRem(bson.Raw(rawB)) {
 				set[k] = struct{}{}
@@ -238,21 +292,22 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 		evalFilter = h.compileFilter(query.Filter)
 	}
 
+	const maxSafeWindow = 50000
 	isAggregationOrCount := len(query.Aggregations) > 0 || len(query.GroupBy) > 0 || query.Count || query.Distinct != ""
 	var desiredWindow int
 	if query.Limit != nil && !isAggregationOrCount && len(query.OrderBy) == 0 {
 		if *query.Limit == 0 {
 			return []bson.Raw{}, "", nil
 		}
-		if *query.Limit > maxInt-query.Offset {
-			desiredWindow = 10000
+		if *query.Limit >= maxSafeWindow || query.Offset >= maxSafeWindow || *query.Limit > maxSafeWindow-query.Offset {
+			desiredWindow = maxSafeWindow
 		} else {
 			desiredWindow = *query.Limit + query.Offset
 		}
 	} else {
 		desiredWindow = max(int(colStore.EstimatedDocCount()), 1000)
-		if desiredWindow > 50000 {
-			desiredWindow = 50000
+		if desiredWindow > maxSafeWindow {
+			desiredWindow = maxSafeWindow
 		}
 	}
 
@@ -292,9 +347,17 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 		}
 		ftLimit := desiredWindow
 		if hasFilter && !filterAlreadyVerified {
-			ftLimit = max(desiredWindow*4, 512)
-			if estN := int(colStore.EstimatedDocCount()); estN > ftLimit && isAggregationOrCount {
-				ftLimit = estN
+			if desiredWindow > maxSafeWindow/4 {
+				ftLimit = maxSafeWindow
+			} else {
+				ftLimit = max(desiredWindow*4, 512)
+			}
+			if estN := colStore.EstimatedDocCount(); isAggregationOrCount && estN > uint64(ftLimit) {
+				if estN > uint64(maxSafeWindow) {
+					ftLimit = maxSafeWindow
+				} else {
+					ftLimit = int(estN)
+				}
 			}
 		}
 		hits, _, sErr := colStore.SearchFullText(budget.ctx, store.TextSearchOptions{
@@ -324,8 +387,9 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			return nil, "", pErr
 		}
 		var candSet map[string]struct{}
-		var filterFn func(docID string) (bool, error)
+		var makeFilterFn func(snap storage.Snapshot) func(docID string) (bool, error)
 		strategy := planInfo.strategy
+		dirtyTx := h != nil && h.CurrentTransactionID != "" && h.hasDirtyTxCollection(colStore.CollectionName())
 
 		if strategy == "pre_filter" {
 			n := max(int(colStore.EstimatedDocCount()), 1)
@@ -336,7 +400,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			}
 			if okCS {
 				candSet = cs
-				filterAlreadyVerified = true
+				filterAlreadyVerified = !dirtyTx
 			} else {
 				strategy = "beam_filter"
 			}
@@ -346,19 +410,10 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 				return nil, "", cErr
 			} else if okCS {
 				candSet = cs
-				filterAlreadyVerified = true
+				filterAlreadyVerified = !dirtyTx
 			} else {
-				filterFn = func(docID string) (bool, error) {
-					if err := budget.CheckCtx(); err != nil {
-						return false, err
-					}
-					rawB, found := colStore.Get(docID)
-					if !found {
-						return false, nil
-					}
-					return evalFilter(bson.Raw(rawB)), nil
-				}
-				filterAlreadyVerified = true
+				makeFilterFn = h.makeHybridFilterFn(budget, colStore, evalFilter)
+				filterAlreadyVerified = !dirtyTx
 			}
 		}
 
@@ -371,9 +426,8 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			MaxDistance:  vs.MaxDistance,
 			Strategy:     strategy,
 			CandidateIDs: candSet,
-			FilterFn:     filterFn,
 			OnMemAlloc:   budget.AddMem,
-		})
+		}, makeFilterFn)
 		if vErr != nil {
 			return nil, "", vErr
 		}
@@ -386,7 +440,10 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 				for j := i; j < end; j++ {
 					ids[j-i] = hits[j].DocID
 				}
-				fetched := colStore.GetMany(ids)
+				fetched, gErr := h.getHybridDocsMany(colStore, ids)
+				if gErr != nil {
+					return nil, "", gErr
+				}
 				for j := i; j < end; j++ {
 					if rawB, ok := fetched[hits[j].DocID]; ok && evalFilter(bson.Raw(rawB)) {
 						filteredHits = append(filteredHits, hits[j])
@@ -414,12 +471,32 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			return nil, "", pErr
 		}
 		var candSet map[string]struct{}
+		var makeFilterFn func(snap storage.Snapshot) func(docID string) (bool, error)
+		strategy := planInfo.strategy
+		dirtyTx := h != nil && h.CurrentTransactionID != "" && h.hasDirtyTxCollection(colStore.CollectionName())
+
 		if hasFilter {
-			if cs, okCS, cErr := h.resolveExactBTreeCandidateSet(budget, colStore, query.Filter, 4096, cardCache); cErr != nil {
-				return nil, "", cErr
-			} else if okCS {
-				candSet = cs
-				filterAlreadyVerified = true
+			if strategy == "pre_filter" {
+				cs, okCS, cErr := h.resolveExactBTreeCandidateSet(budget, colStore, query.Filter, 4096, cardCache)
+				if cErr != nil {
+					return nil, "", cErr
+				}
+				if okCS {
+					candSet = cs
+					filterAlreadyVerified = !dirtyTx
+				} else {
+					strategy = "beam_filter"
+				}
+			}
+			if strategy == "beam_filter" {
+				if cs, okCS, cErr := h.resolveExactBTreeCandidateSet(budget, colStore, query.Filter, 50000, cardCache); cErr != nil {
+					return nil, "", cErr
+				} else if okCS {
+					candSet = cs
+					filterAlreadyVerified = !dirtyTx
+				} else {
+					makeFilterFn = h.makeHybridFilterFn(budget, colStore, evalFilter)
+				}
 			}
 		}
 		vecHits, _, vErr := h.execSearchVector(budget.ctx, colStore, store.VectorSearchOptions{
@@ -429,12 +506,20 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			K:            vs.K,
 			EfSearch:     planInfo.effectiveEf,
 			MaxDistance:  vs.MaxDistance,
-			Strategy:     planInfo.strategy,
+			Strategy:     strategy,
 			CandidateIDs: candSet,
 			OnMemAlloc:   budget.AddMem,
-		})
+		}, makeFilterFn)
 		if vErr != nil {
 			return nil, "", vErr
+		}
+		ftLimit := max(vs.K*2, desiredWindow)
+		if hasFilter && candSet == nil {
+			if desiredWindow > maxSafeWindow/4 {
+				ftLimit = maxSafeWindow
+			} else {
+				ftLimit = max(ftLimit, max(desiredWindow*4, 512))
+			}
 		}
 		ftHits, _, fErr := colStore.SearchFullText(budget.ctx, store.TextSearchOptions{
 			Query:        query.Search.Query,
@@ -442,7 +527,7 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 			Operator:     query.Search.Operator,
 			Phrases:      query.Search.Phrases,
 			MinScore:     query.Search.MinScore,
-			Limit:        max(vs.K*2, desiredWindow),
+			Limit:        ftLimit,
 			CandidateIDs: candSet,
 			OnMemAlloc:   budget.AddMem,
 		})
@@ -503,7 +588,10 @@ func (h *ConnectionHandler) executeHybridSearchQuery(
 		for i, e := range chunkEntries {
 			keys[i] = e.docID
 		}
-		fetched := colStore.GetMany(keys)
+		fetched, gErr := h.getHybridDocsMany(colStore, keys)
+		if gErr != nil {
+			return nil, "", gErr
+		}
 		for _, e := range chunkEntries {
 			rawB, found := fetched[e.docID]
 			if !found {

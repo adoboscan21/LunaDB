@@ -181,8 +181,13 @@ func OpenCursor(eng *store.Engine, cm *store.CollectionManager, opts WatchOption
 		if opts.StartAtLSN > 0 {
 			prevLSN = opts.StartAtLSN - 1
 		}
+		prevTerm, tErr := resolveLSNTerm(eng, prevLSN)
+		if tErr != nil {
+			return nil, tErr
+		}
+		c.lastTerm = prevTerm
 		c.lastLSN = prevLSN
-		c.lastToken = FormatResumeToken(clusterID, curTerm, prevLSN, TailOpIdx)
+		c.lastToken = FormatResumeToken(clusterID, prevTerm, prevLSN, TailOpIdx)
 
 	default:
 		c.nextLSN = curLSN + 1
@@ -196,6 +201,14 @@ func (c *Cursor) ResumeToken() string { return c.lastToken }
 
 // LastTermAndLSN returns the cursor's latest scanned (term, lsn).
 func (c *Cursor) LastTermAndLSN() (uint64, uint64) { return c.lastTerm, c.lastLSN }
+
+// HasPending reports whether durable records at or beyond c.nextLSN remain unscanned.
+func (c *Cursor) HasPending() bool {
+	if c == nil || c.eng == nil {
+		return false
+	}
+	return c.nextLSN <= c.eng.LastLSN()
+}
 
 // ReadBatch scans up to maxEvents matching events starting at c.nextLSN without holding long-lived Pebble snapshots.
 func (c *Cursor) ReadBatch(
@@ -228,9 +241,12 @@ func (c *Cursor) ReadBatch(
 	const maxRecordsScannedPerCall = 512
 	recordsScanned := 0
 
-	processRecord := func(rec store.ReplRecord) bool {
+	processRecord := func(rec store.ReplRecord) (bool, error) {
 		recordsScanned++
-		decoded := DecodeRecordEvents(c.clusterID, rec, c.cm, c.fullDocMode)
+		decoded, decErr := DecodeRecordEvents(c.clusterID, rec, c.cm, c.fullDocMode)
+		if decErr != nil {
+			return true, decErr
+		}
 		hitCap := false
 		consumedAll := true
 
@@ -282,7 +298,7 @@ func (c *Cursor) ReadBatch(
 			}
 			c.nextLSN = rec.LSN + 1
 		}
-		return hitCap || recordsScanned >= maxRecordsScannedPerCall
+		return hitCap || recordsScanned >= maxRecordsScannedPerCall, nil
 	}
 
 	// Phase 1: If c.nextLSN was already pruned from hot NSRepl, read seamlessly from local .lwal.zst[.enc] segments!
@@ -328,7 +344,9 @@ func (c *Cursor) ReadBatch(
 						CurrentResumeToken: FormatResumeToken(c.clusterID, c.eng.Term(), durableLSN, TailOpIdx),
 					}
 				}
-				if stop := processRecord(rec); stop {
+				if stop, pErr := processRecord(rec); pErr != nil {
+					return events, pErr
+				} else if stop {
 					return events, nil
 				}
 				if hasHot && c.nextLSN >= firstHotLSN {
@@ -376,7 +394,9 @@ func (c *Cursor) ReadBatch(
 			if dErr != nil {
 				return events, dErr
 			}
-			if stop := processRecord(rec); stop {
+			if stop, pErr := processRecord(rec); pErr != nil {
+				return events, pErr
+			} else if stop {
 				break
 			}
 		}
@@ -480,4 +500,52 @@ func verifyLSNAvailable(eng *store.Engine, targetLSN uint64, tailToken string) e
 		}
 	}
 	return nil
+}
+
+func resolveLSNTerm(eng *store.Engine, lsn uint64) (uint64, error) {
+	if lsn == 0 {
+		return 1, nil
+	}
+	st, err := eng.Storage()
+	if err != nil {
+		return 0, err
+	}
+	raw, found, gErr := st.Get(context.Background(), storage.EncodeReplKey(lsn))
+	if gErr != nil {
+		return 0, gErr
+	}
+	if found {
+		rec, dErr := store.DecodeReplRecord(raw)
+		if dErr != nil {
+			return 0, dErr
+		}
+		return rec.Term, nil
+	}
+	segs, sErr := listLocalWALSegments(eng.WALArchiveDir())
+	if sErr != nil {
+		return 0, sErr
+	}
+	for _, seg := range segs {
+		if seg.endLSN < lsn {
+			continue
+		}
+		if seg.startLSN > lsn {
+			break
+		}
+		rawRecs, rErr := store.ReadWALArchiveSegment(seg.path)
+		if rErr != nil {
+			return 0, rErr
+		}
+		for _, rr := range rawRecs {
+			rec, dErr := store.DecodeReplRecord(rr)
+			if dErr != nil {
+				return 0, dErr
+			}
+			if rec.LSN == lsn {
+				return rec.Term, nil
+			}
+		}
+		break
+	}
+	return 1, nil
 }

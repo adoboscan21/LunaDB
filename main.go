@@ -368,6 +368,15 @@ func (s *Server) DisconnectAllClients(drainTimeout time.Duration) int {
 			preserveRepl = true
 		}
 	}
+	return s.disconnectClients(drainTimeout, preserveRepl)
+}
+
+// DisconnectAllClientsForce closes all active client and replication stream sockets, bypassing draining preservation.
+func (s *Server) DisconnectAllClientsForce(drainTimeout time.Duration) int {
+	return s.disconnectClients(drainTimeout, false)
+}
+
+func (s *Server) disconnectClients(drainTimeout time.Duration, preserveRepl bool) int {
 	s.connsMu.Lock()
 	conns := make([]net.Conn, 0, len(s.activeConn))
 	for c := range s.activeConn {
@@ -411,36 +420,68 @@ func (s *Server) DisconnectAllClients(drainTimeout time.Duration) int {
 	return len(conns)
 }
 
-// Shutdown closes the listener, drains active connections up to ShutdownTimeout, and closes remaining sockets.
-func (s *Server) Shutdown() error {
+// CloseListenerAndDrainClients closes the TCP listener and drains non-replication client connections
+// up to ShutdownTimeout while keeping replication streams open so final draining writes are replicated.
+func (s *Server) CloseListenerAndDrainClients() error {
 	s.closing.Store(true)
 	closeErr := s.listener.Close()
 	<-s.acceptDone
-
-	doneCh := make(chan struct{})
-	go func() {
-		s.connWG.Wait()
-		close(doneCh)
-	}()
 
 	timeout := s.cfg.ShutdownTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-
-	select {
-	case <-doneCh:
-		slog.Info("All active client connections drained cleanly.")
-	case <-time.After(timeout):
-		slog.Warn("Shutdown timeout reached; closing remaining idle/active connections...", "timeout", timeout)
+	deadline := time.Now().Add(timeout)
+	for {
 		s.connsMu.Lock()
+		remClients := 0
 		for c := range s.activeConn {
-			_ = c.Close()
+			if _, isRepl := s.replConn[c]; isRepl {
+				continue
+			}
+			remClients++
 		}
 		s.connsMu.Unlock()
-		<-doneCh
+		if remClients == 0 {
+			slog.Info("All active client connections drained cleanly.")
+			break
+		}
+		if !time.Now().Before(deadline) {
+			slog.Warn("Shutdown timeout reached; closing remaining client connections...", "timeout", timeout, "remaining", remClients)
+			s.connsMu.Lock()
+			var toClose []net.Conn
+			for c := range s.activeConn {
+				if _, isRepl := s.replConn[c]; isRepl {
+					continue
+				}
+				toClose = append(toClose, c)
+			}
+			s.connsMu.Unlock()
+			for _, c := range toClose {
+				_ = c.Close()
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	return closeErr
+}
 
+// WaitShutdown closes any remaining active sockets (e.g. replication streams) and waits for all connection goroutines to exit.
+func (s *Server) WaitShutdown() {
+	s.connsMu.Lock()
+	for c := range s.activeConn {
+		_ = c.Close()
+	}
+	s.connsMu.Unlock()
+	s.connWG.Wait()
+	slog.Info("TCP server stopped cleanly.")
+}
+
+// Shutdown closes the listener, drains active connections up to ShutdownTimeout, and closes remaining sockets.
+func (s *Server) Shutdown() error {
+	closeErr := s.CloseListenerAndDrainClients()
+	s.WaitShutdown()
 	return closeErr
 }
 
@@ -750,9 +791,11 @@ func main() {
 	transactionManager := store.NewTransactionManager(collectionManager)
 	transactionManager.StartGC(5*time.Minute, 1*time.Minute)
 
-	// --- 3. Default Users (Primary) or Streaming Pull Loop (Replica) ---
+	// --- 3. Default Users (Primary) or Streaming Pull Client (Replica) ---
 	var replicaMu sync.Mutex
 	var replicaClient *repl.ReplicaClient
+	var stoppedReplicaCfg *repl.ReplicaClientConfig
+	var stoppedReplicaMinTerm uint64
 	if store.NodeRole(cfg.Role) == store.RoleReplica {
 		if cfg.PrimaryAddr != "" {
 			replicaClient = repl.NewReplicaClient(repl.ReplicaClientConfig{
@@ -764,7 +807,6 @@ func main() {
 				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
 				OnAuthInvalidated:  handler.SyncReplicaAuthState,
 			}, collectionManager)
-			replicaClient.Start()
 		} else {
 			slog.Warn("Node started in replica role without LUNADB_PRIMARY_ADDR configured")
 		}
@@ -778,7 +820,8 @@ func main() {
 		}
 	}
 
-	// Arm mandatory HA primary lease fencing (if enabled) and strict_sync quorum enforcement right before accepting external TCP traffic.
+	// Arm mandatory HA primary lease fencing (if enabled) and strict_sync quorum enforcement right before
+	// starting replica pulling or accepting external TCP traffic.
 	if cfg.LeaseRequired {
 		if eng := store.GetEngine(); eng != nil {
 			eng.SetLeaseRequired(true)
@@ -786,6 +829,9 @@ func main() {
 	}
 	if store.NodeRole(cfg.Role) == store.RolePrimary {
 		replMgr.ArmStrictSync(true)
+	}
+	if replicaClient != nil {
+		replicaClient.Start()
 	}
 
 	// --- 4. Hot-Reloadable TLS Server ---
@@ -816,23 +862,52 @@ func main() {
 
 	// --- 4b. Optional Local Open Core Control Socket (LUNADB_ADMIN_SOCKET, 0600 UDS) ---
 	adminCtrl, err := admin.StartControlServer(admin.ControlConfig{
-		SocketPath:        cfg.AdminSocket,
-		CheckpointBaseDir: cfg.CheckpointBaseDir,
+		SocketPath:          cfg.AdminSocket,
+		CheckpointBaseDir:   cfg.CheckpointBaseDir,
 		DisconnectClients:   srv.DisconnectAllClients,
 		WaitReplicasDrained: replMgr.WaitReplicasCaughtUp,
 		AbortTransactions:   transactionManager.AbortAllActiveCount,
-		ActiveTxCount:     transactionManager.ActiveCount,
+		ActiveTxCount:       transactionManager.ActiveCount,
 		OnBeforePromote: func(_ uint64) error {
 			replicaMu.Lock()
 			rc := replicaClient
 			replicaClient = nil
+			if rc != nil {
+				snapCfg, snapMinTerm := rc.SnapshotConfig()
+				stoppedReplicaCfg = &snapCfg
+				stoppedReplicaMinTerm = snapMinTerm
+			} else {
+				stoppedReplicaCfg = nil
+				stoppedReplicaMinTerm = 0
+			}
 			replicaMu.Unlock()
 			if rc != nil {
 				rc.Close()
 			}
 			return nil
 		},
+		OnPromoteFailed: func(_ uint64, _ error) {
+			replicaMu.Lock()
+			if replicaClient == nil && stoppedReplicaCfg != nil {
+				rc := repl.NewReplicaClient(*stoppedReplicaCfg, collectionManager)
+				if stoppedReplicaMinTerm > 0 {
+					_ = rc.Repoint(stoppedReplicaCfg.PrimaryAddr, stoppedReplicaCfg.CertPEM, stoppedReplicaCfg.ServerName, stoppedReplicaMinTerm)
+				}
+				replicaClient = rc
+				stoppedReplicaCfg = nil
+				stoppedReplicaMinTerm = 0
+				rc.Start()
+			}
+			replicaMu.Unlock()
+		},
 		OnAfterPromote: func(_ uint64) error {
+			replicaMu.Lock()
+			stoppedReplicaCfg = nil
+			stoppedReplicaMinTerm = 0
+			replicaMu.Unlock()
+			if eng := store.GetEngine(); eng != nil {
+				eng.SetLeaseRequired(cfg.LeaseRequired)
+			}
 			srv.SetReplStreamer(replMgr.ServeReplStream)
 			if err := BootstrapDefaultUsers(collectionManager, cfg); err != nil {
 				slog.Warn("BootstrapDefaultUsers on promoted primary returned warning", "error", err)
@@ -842,6 +917,11 @@ func main() {
 			}
 			replMgr.ArmStrictSync(true)
 			return nil
+		},
+		OnDemote: func() {
+			replMgr.ArmStrictSync(false)
+			srv.SetReplStreamer(nil)
+			srv.DisconnectAllClientsForce(100 * time.Millisecond)
 		},
 		GetReplStatus: func() admin.ReplAdminStatus {
 			snap := replMgr.StatusSnapshot()
@@ -901,9 +981,11 @@ func main() {
 				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
 				OnAuthInvalidated:  handler.SyncReplicaAuthState,
 			}
-			if rcCfg.ServerName == "" {
+			if rcCfg.ServerName == "" && primaryAddr == cfg.PrimaryAddr {
 				rcCfg.ServerName = cfg.ReplServerName
 			}
+			stoppedReplicaCfg = nil
+			stoppedReplicaMinTerm = 0
 			replicaClient = repl.NewReplicaClient(rcCfg, collectionManager)
 			if minTerm > 0 {
 				_ = replicaClient.Repoint(primaryAddr, primaryCAPEM, rcCfg.ServerName, minTerm)
@@ -1038,13 +1120,12 @@ func main() {
 	if rc != nil {
 		rc.Close()
 	}
-	replMgr.Close()
 
-	if err := srv.Shutdown(); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := srv.CloseListenerAndDrainClients(); err != nil && !errors.Is(err, net.ErrClosed) {
 		slog.Error("Error shutting down TCP listener", "error", err)
-	} else {
-		slog.Info("TCP server stopped cleanly.")
 	}
+	replMgr.Close()
+	srv.WaitShutdown()
 
 	transactionManager.StopGC()
 	slog.Info("Application exiting cleanly.")

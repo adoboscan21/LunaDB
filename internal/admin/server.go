@@ -59,7 +59,9 @@ type ControlConfig struct {
 	AbortTransactions   func() int
 	ActiveTxCount       func() int
 	OnBeforePromote     func(newTerm uint64) error
+	OnPromoteFailed     func(newTerm uint64, err error)
 	OnAfterPromote      func(newTerm uint64) error
+	OnDemote            func()
 	OnRepoint           func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
 	GetReplStatus       func() ReplAdminStatus
 	SetReplPolicy       func(syncMode string, minSync int, timeoutMs int64) error
@@ -500,6 +502,7 @@ func (cs *ControlServer) handleFlush(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	eng := store.GetEngine()
 	if eng == nil {
 		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
@@ -594,6 +597,7 @@ func (cs *ControlServer) handleCheckpoint(w http.ResponseWriter, r *http.Request
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	eng := store.GetEngine()
 	if eng == nil {
 		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")
@@ -688,6 +692,9 @@ func (cs *ControlServer) handlePromote(w http.ResponseWriter, r *http.Request) {
 		ttl = 15 * time.Second
 	}
 	if err := eng.Promote(req.NewTerm, req.LeaseID, ttl); err != nil {
+		if cs.cfg.OnPromoteFailed != nil {
+			cs.cfg.OnPromoteFailed(req.NewTerm, err)
+		}
 		writeAdminErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -789,6 +796,9 @@ func (cs *ControlServer) handleRepoint(w http.ResponseWriter, r *http.Request) {
 	}
 	if !eng.IsReplica() {
 		eng.SetRole(store.RoleReplica)
+		if cs.cfg.OnDemote != nil {
+			cs.cfg.OnDemote()
+		}
 		if cs.cfg.AbortTransactions != nil {
 			_ = cs.cfg.AbortTransactions()
 		}
@@ -822,6 +832,7 @@ func (cs *ControlServer) handleScrub(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	eng := store.GetEngine()
 	if eng == nil {
 		writeAdminErr(w, http.StatusServiceUnavailable, "storage engine unavailable")

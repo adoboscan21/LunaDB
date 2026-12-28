@@ -50,7 +50,7 @@ type dbClient interface {
 	InsertBatch(ctx context.Context, col string, items map[string][]byte, onDuplicate string) (inserted, updated, skipped int, err error)
 	QueryPage(ctx context.Context, col string, query map[string]any) (docs []bson.M, nextCursor string, explain bson.M, err error)
 	Mutate(ctx context.Context, col, key string, req map[string]any) (map[string]any, error)
-	GetMany(ctx context.Context, col string, keys []string) (docs []bson.M, missing []string, err error)
+	GetMany(ctx context.Context, col string, keys []string, readPref string, minLSN uint64) (docs []bson.M, missing []string, err error)
 	RollupCreate(ctx context.Context, col string, spec store.RollupSpec) (store.RollupSpec, error)
 	RollupList(ctx context.Context, col string) ([]store.RollupSpec, error)
 	RollupDelete(ctx context.Context, col, name string) error
@@ -496,9 +496,19 @@ func (c *l4DBClient) InsertBatch(ctx context.Context, col string, items map[stri
 		if duplicated == 0 {
 			return inserted, 0, 0, nil
 		}
-		// Update existing keys via UpdateMany (all pre-existing keys in batch get updated; missing keys wouldn't have duplicated).
+		updateItems, uBuildErr := buildUpdateManyPayload(keys, items)
+		if uBuildErr != nil {
+			return inserted, 0, 0, uBuildErr
+		}
+		if len(updateItems) == 0 {
+			return inserted, 0, duplicated, nil
+		}
+		uPayload, uMarshalErr := bson.Marshal(bson.M{"array": updateItems})
+		if uMarshalErr != nil {
+			return inserted, 0, 0, uMarshalErr
+		}
 		uSt, uMsg, uData, uErr := c.roundTrip(ctx, func(w io.Writer) error {
-			return protocol.WriteCollectionItemUpdateManyCommand(w, col, payload)
+			return protocol.WriteCollectionItemUpdateManyCommand(w, col, uPayload)
 		})
 		if uErr != nil {
 			return inserted, 0, 0, uErr
@@ -506,10 +516,30 @@ func (c *l4DBClient) InsertBatch(ctx context.Context, col string, items map[stri
 		if uSt != protocol.StatusOk {
 			return inserted, 0, 0, formatWireErr(uSt, uMsg, uData)
 		}
-		return inserted, duplicated, 0, nil
+		updated, failed := parseUpdateManySummary(uMsg)
+		return inserted, updated, failed, nil
 	default:
 		return inserted, 0, duplicated, nil
 	}
+}
+
+func buildUpdateManyPayload(keys []string, items map[string][]byte) ([]bson.M, error) {
+	updateItems := make([]bson.M, 0, len(keys))
+	for _, k := range keys {
+		var doc bson.M
+		if err := bson.Unmarshal(items[k], &doc); err != nil {
+			return nil, err
+		}
+		delete(doc, "_id")
+		if len(doc) == 0 {
+			continue
+		}
+		updateItems = append(updateItems, bson.M{
+			"_id":   k,
+			"patch": bson.M{"$set": doc},
+		})
+	}
+	return updateItems, nil
 }
 
 func parseSetManySummary(msg string, total int) (inserted int, duplicated int) {
@@ -520,6 +550,18 @@ func parseSetManySummary(msg string, total int) (inserted int, duplicated int) {
 		return inserted, duplicated
 	}
 	return total, 0
+}
+
+func parseUpdateManySummary(msg string) (updated int, failed int) {
+	// Server returns: "OK: %d items updated. %d failed." (possibly followed by commit LSN metadata).
+	n, _ := fmt.Sscanf(msg, "OK: %d items updated. %d failed.", &updated, &failed)
+	if n == 2 {
+		return updated, failed
+	}
+	if n == 1 {
+		return updated, 0
+	}
+	return 0, 0
 }
 
 func (c *l4DBClient) QueryPage(ctx context.Context, col string, query map[string]any) ([]bson.M, string, bson.M, error) {
@@ -581,7 +623,44 @@ func (c *l4DBClient) Mutate(ctx context.Context, col, key string, req map[string
 	return out, nil
 }
 
-func (c *l4DBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
+func (c *l4DBClient) GetMany(ctx context.Context, col string, keys []string, _ string, minLSN uint64) ([]bson.M, []string, error) {
+	if minLSN > 0 {
+		uniqueKeys := make([]string, 0, len(keys))
+		seen := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				uniqueKeys = append(uniqueKeys, k)
+			}
+		}
+		if len(uniqueKeys) == 0 {
+			return []bson.M{}, []string{}, nil
+		}
+		qDocs, _, _, qErr := c.QueryPage(ctx, col, map[string]any{
+			"filter":  map[string]any{"field": "_id", "op": "in", "value": uniqueKeys},
+			"limit":   len(uniqueKeys),
+			"min_lsn": int64(minLSN),
+		})
+		if qErr != nil {
+			return nil, nil, qErr
+		}
+		byID := make(map[string]bson.M, len(qDocs))
+		for _, d := range qDocs {
+			if id, ok := d["_id"].(string); ok && id != "" {
+				byID[id] = d
+			}
+		}
+		docs := make([]bson.M, 0, len(byID))
+		missing := make([]string, 0)
+		for _, k := range uniqueKeys {
+			if d, ok := byID[k]; ok {
+				docs = append(docs, d)
+			} else {
+				missing = append(missing, k)
+			}
+		}
+		return docs, missing, nil
+	}
 	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
 		return protocol.WriteCollectionItemGetManyCommand(w, col, keys)
 	})
@@ -833,29 +912,33 @@ func (e *edgeDBClient) Close() error {
 	return nil
 }
 
-func (e *edgeDBClient) doEdgeJSON(ctx context.Context, path string, reqBody any, out any) error {
-	raw, err := json.Marshal(reqBody)
-	if err != nil {
-		return err
-	}
+func (e *edgeDBClient) doEdgeRequest(ctx context.Context, method, path, contentType, accept string, rawBody []byte, isRead bool, errPrefix string) ([]byte, error) {
 	backoff := 200 * time.Millisecond
 	for attempt := 0; attempt < 10; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+path, bytes.NewReader(raw))
+		var bodyReader io.Reader
+		if len(rawBody) > 0 {
+			bodyReader = bytes.NewReader(rawBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, e.baseURL+path, bodyReader)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		req.Header.Set("Authorization", e.authHeader)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
 
 		resp, err := e.httpCli.Do(req)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		respBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		_ = resp.Body.Close()
 		if rErr != nil {
-			return rErr
+			return nil, rErr
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			var errEnv struct {
@@ -863,10 +946,13 @@ func (e *edgeDBClient) doEdgeJSON(ctx context.Context, path string, reqBody any,
 				Error     string `json:"error"`
 				Retryable bool   `json:"retryable"`
 			}
-			if json.Unmarshal(respBytes, &errEnv) == nil && (errEnv.Code == protocol.ErrCodeEndpointWaking || errEnv.Retryable) {
+			// Retry ERR_ENDPOINT_WAKING (endpoint was asleep and did not execute the request),
+			// and only retry other retryable 503 responses on read operations — never blindly
+			// retrying non-idempotent writes on generic 503.
+			if json.Unmarshal(respBytes, &errEnv) == nil && (errEnv.Code == protocol.ErrCodeEndpointWaking || (isRead && errEnv.Retryable)) {
 				select {
 				case <-ctx.Done():
-					return ctx.Err()
+					return nil, ctx.Err()
 				case <-time.After(backoff):
 					if backoff < 2*time.Second {
 						backoff *= 2
@@ -881,25 +967,37 @@ func (e *edgeDBClient) doEdgeJSON(ctx context.Context, path string, reqBody any,
 				Error string `json:"error"`
 			}
 			if json.Unmarshal(respBytes, &errEnv) == nil && (errEnv.Code != "" || errEnv.Error != "") {
-				return fmt.Errorf("%s: %s", errEnv.Code, errEnv.Error)
+				return nil, fmt.Errorf("%s: %s", errEnv.Code, errEnv.Error)
 			}
-			return fmt.Errorf("edge HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+			return nil, fmt.Errorf("%s HTTP %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(respBytes)))
 		}
-		if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(respBytes))
-			dec.UseNumber()
-			return dec.Decode(out)
-		}
-		return nil
+		return respBytes, nil
 	}
-	return errors.New("edge endpoint waking retry limit exceeded")
+	return nil, errors.New("edge endpoint waking retry limit exceeded")
+}
+
+func (e *edgeDBClient) doEdgeJSON(ctx context.Context, path string, reqBody any, out any, isRead bool) error {
+	raw, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	respBytes, err := e.doEdgeRequest(ctx, http.MethodPost, path, "application/json", "application/json", raw, isRead, "edge")
+	if err != nil {
+		return err
+	}
+	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(respBytes))
+		dec.UseNumber()
+		return dec.Decode(out)
+	}
+	return nil
 }
 
 func (e *edgeDBClient) ListCollections(ctx context.Context) ([]string, error) {
 	var res struct {
 		Collections []string `json:"collections"`
 	}
-	if err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "collection_list"}, &res); err != nil {
+	if err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "collection_list"}, &res, true); err != nil {
 		return nil, err
 	}
 	sort.Strings(res.Collections)
@@ -907,14 +1005,14 @@ func (e *edgeDBClient) ListCollections(ctx context.Context) ([]string, error) {
 }
 
 func (e *edgeDBClient) CreateCollection(ctx context.Context, col string) error {
-	return e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "collection_create", "collection": col}, nil)
+	return e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "collection_create", "collection": col}, nil, false)
 }
 
 func (e *edgeDBClient) GetSchema(ctx context.Context, col string) (*store.CollectionSchema, error) {
 	var res struct {
 		Schema json.RawMessage `json:"schema"`
 	}
-	err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "schema_get", "collection": col}, &res)
+	err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "schema_get", "collection": col}, &res, true)
 	if err != nil {
 		if strings.Contains(err.Error(), "ERR_NOT_FOUND") {
 			return nil, nil
@@ -939,7 +1037,7 @@ func (e *edgeDBClient) SetSchema(ctx context.Context, col string, schema *store.
 		"op":         "schema_set",
 		"collection": col,
 		"schema":     schema,
-	}, nil)
+	}, nil, false)
 }
 
 func (e *edgeDBClient) ListIndexes(ctx context.Context, col string) ([]store.IndexSpec, error) {
@@ -947,7 +1045,7 @@ func (e *edgeDBClient) ListIndexes(ctx context.Context, col string) ([]store.Ind
 		Indexes    []string          `json:"indexes"`
 		IndexSpecs []store.IndexSpec `json:"index_specs"`
 	}
-	if err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "index_list", "collection": col}, &res); err != nil {
+	if err := e.doEdgeJSON(ctx, "/v1/rpc", map[string]any{"op": "index_list", "collection": col}, &res, true); err != nil {
 		return nil, err
 	}
 	if len(res.IndexSpecs) > 0 {
@@ -972,7 +1070,7 @@ func (e *edgeDBClient) CreateIndexEx(ctx context.Context, col string, spec store
 		"op":         "index_create_ex",
 		"collection": col,
 		"index_spec": spec,
-	}, &res)
+	}, &res, false)
 	return res.Index, err
 }
 
@@ -981,7 +1079,7 @@ func (e *edgeDBClient) DeleteIndex(ctx context.Context, col, name string) error 
 		"op":         "index_delete",
 		"collection": col,
 		"field":      name,
-	}, nil)
+	}, nil, false)
 }
 
 func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[string][]byte, onDuplicate string) (int, int, int, error) {
@@ -1003,33 +1101,14 @@ func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[st
 		docs = append(docs, m)
 	}
 
-	sendBSONRPC := func(opName string) (string, error) {
-		bodyBytes, err := bson.Marshal(bson.M{
-			"op":         opName,
-			"collection": col,
-			"items":      docs,
-		})
+	sendBSONRPC := func(payload bson.M) (string, error) {
+		bodyBytes, err := bson.Marshal(payload)
 		if err != nil {
 			return "", err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/rpc", bytes.NewReader(bodyBytes))
+		rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/rpc", "application/bson", "application/json", bodyBytes, false, "edge")
 		if err != nil {
 			return "", err
-		}
-		req.Header.Set("Authorization", e.authHeader)
-		req.Header.Set("Content-Type", "application/bson")
-		req.Header.Set("Accept", "application/json")
-		resp, err := e.httpCli.Do(req)
-		if err != nil {
-			return "", err
-		}
-		rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		_ = resp.Body.Close()
-		if rErr != nil {
-			return "", rErr
-		}
-		if resp.StatusCode >= 400 {
-			return "", fmt.Errorf("edge HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 		}
 		var out struct {
 			Message string `json:"message"`
@@ -1038,7 +1117,11 @@ func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[st
 		return out.Message, nil
 	}
 
-	msg, err := sendBSONRPC("set_many")
+	msg, err := sendBSONRPC(bson.M{
+		"op":         "set_many",
+		"collection": col,
+		"docs":       docs,
+	})
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -1055,10 +1138,23 @@ func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[st
 		if duplicated == 0 {
 			return inserted, 0, 0, nil
 		}
-		if _, err := sendBSONRPC("update_many"); err != nil {
+		updateItems, uBuildErr := buildUpdateManyPayload(keys, items)
+		if uBuildErr != nil {
+			return inserted, 0, 0, uBuildErr
+		}
+		if len(updateItems) == 0 {
+			return inserted, 0, duplicated, nil
+		}
+		uMsg, err := sendBSONRPC(bson.M{
+			"op":         "update_many",
+			"collection": col,
+			"items":      updateItems,
+		})
+		if err != nil {
 			return inserted, 0, 0, err
 		}
-		return inserted, duplicated, 0, nil
+		updated, failed := parseUpdateManySummary(uMsg)
+		return inserted, updated, failed, nil
 	default:
 		return inserted, 0, duplicated, nil
 	}
@@ -1072,25 +1168,9 @@ func (e *edgeDBClient) QueryPage(ctx context.Context, col string, query map[stri
 	if err != nil {
 		return nil, "", nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/query", bytes.NewReader(bodyBytes))
+	rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/query", "application/json", "application/bson", bodyBytes, true, "edge query")
 	if err != nil {
 		return nil, "", nil, err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/bson")
-
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	_ = resp.Body.Close()
-	if rErr != nil {
-		return nil, "", nil, rErr
-	}
-	if resp.StatusCode >= 400 {
-		return nil, "", nil, fmt.Errorf("edge query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var wrap struct {
 		Results    []bson.M `bson:"results"`
@@ -1130,23 +1210,9 @@ func (e *edgeDBClient) Mutate(ctx context.Context, col, key string, req map[stri
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/rpc", bytes.NewReader(bodyBytes))
+	rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/rpc", "application/json", "application/json", bodyBytes, false, "edge mutate")
 	if err != nil {
 		return nil, err
-	}
-	httpReq.Header.Set("Authorization", e.authHeader)
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := e.httpCli.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	_ = resp.Body.Close()
-	if rErr != nil {
-		return nil, rErr
-	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("edge mutate HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var out map[string]any
 	if err := json.Unmarshal(rb, &out); err != nil {
@@ -1155,30 +1221,21 @@ func (e *edgeDBClient) Mutate(ctx context.Context, col, key string, req map[stri
 	return out, nil
 }
 
-func (e *edgeDBClient) GetMany(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
-	bodyBytes, err := json.Marshal(map[string]any{"keys": keys})
+func (e *edgeDBClient) GetMany(ctx context.Context, col string, keys []string, readPref string, minLSN uint64) ([]bson.M, []string, error) {
+	reqBody := map[string]any{"keys": keys}
+	if rp := strings.TrimSpace(readPref); rp != "" {
+		reqBody["read_preference"] = rp
+	}
+	if minLSN > 0 {
+		reqBody["min_lsn"] = minLSN
+	}
+	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/mget", bytes.NewReader(bodyBytes))
+	rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/collections/"+url.PathEscape(col)+"/mget", "application/json", "application/bson", bodyBytes, true, "edge mget")
 	if err != nil {
 		return nil, nil, err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/bson")
-
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	rb, rErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	_ = resp.Body.Close()
-	if rErr != nil {
-		return nil, nil, rErr
-	}
-	if resp.StatusCode >= 400 {
-		return nil, nil, fmt.Errorf("edge mget HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var env struct {
 		Results []struct {
@@ -1205,20 +1262,9 @@ func (e *edgeDBClient) RollupCreate(ctx context.Context, col string, spec store.
 	if err != nil {
 		return store.RollupSpec{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups", bytes.NewReader(bodyBytes))
+	rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/collections/"+url.PathEscape(col)+"/rollups", "application/json", "application/json", bodyBytes, false, "edge rollup create")
 	if err != nil {
 		return store.RollupSpec{}, err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return store.RollupSpec{}, err
-	}
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return store.RollupSpec{}, fmt.Errorf("edge rollup create HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var env struct {
 		Rollup store.RollupSpec `json:"rollup"`
@@ -1230,19 +1276,9 @@ func (e *edgeDBClient) RollupCreate(ctx context.Context, col string, spec store.
 }
 
 func (e *edgeDBClient) RollupList(ctx context.Context, col string) ([]store.RollupSpec, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups", nil)
+	rb, err := e.doEdgeRequest(ctx, http.MethodGet, "/v1/collections/"+url.PathEscape(col)+"/rollups", "", "application/json", nil, true, "edge rollup list")
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("edge rollup list HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var env struct {
 		Rollups []store.RollupSpec `json:"rollups"`
@@ -1257,21 +1293,8 @@ func (e *edgeDBClient) RollupList(ctx context.Context, col string) ([]store.Roll
 }
 
 func (e *edgeDBClient) RollupDelete(ctx context.Context, col, name string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return err
-	}
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("edge rollup delete HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
-	}
-	return nil
+	_, err := e.doEdgeRequest(ctx, http.MethodDelete, "/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name), "", "application/json", nil, false, "edge rollup delete")
+	return err
 }
 
 func (e *edgeDBClient) RollupQuery(ctx context.Context, col, name string, query map[string]any) ([]bson.M, error) {
@@ -1282,20 +1305,9 @@ func (e *edgeDBClient) RollupQuery(ctx context.Context, col, name string, query 
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name)+"/query", bytes.NewReader(bodyBytes))
+	rb, err := e.doEdgeRequest(ctx, http.MethodPost, "/v1/collections/"+url.PathEscape(col)+"/rollups/"+url.PathEscape(name)+"/query", "application/json", "application/json", bodyBytes, true, "edge rollup query")
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Authorization", e.authHeader)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := e.httpCli.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("edge rollup query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var env struct {
 		Results []bson.M `json:"results"`

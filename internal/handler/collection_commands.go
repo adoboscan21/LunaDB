@@ -147,13 +147,15 @@ func (h *ConnectionHandler) HandleCollectionIndexDelete(r io.Reader, conn net.Co
 		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have write permission for collection '%s'", collectionName), nil)
 		return
 	}
-
-	if !h.CollectionManager.CollectionExists(collectionName) {
-		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
+	if !h.checkWritableOrRespond(conn) {
 		return
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
+		return
+	}
 	if err := colStore.DeleteIndex(fieldName); err != nil {
 		slog.Error("Failed to delete index", "collection", collectionName, "field", fieldName, "error", err)
 		if errors.Is(err, store.ErrInvalidIndexField) {
@@ -191,12 +193,11 @@ func (h *ConnectionHandler) handleCollectionIndexList(r io.Reader, conn net.Conn
 		return
 	}
 
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", collectionName), nil)
 		return
 	}
-
-	colStore := h.CollectionManager.GetCollection(collectionName)
 	indexedFields := colStore.ListIndexes()
 	indexSpecs := colStore.ListIndexSpecs()
 

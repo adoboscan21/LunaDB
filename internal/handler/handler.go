@@ -249,7 +249,7 @@ func (h *ConnectionHandler) writeResponse(conn net.Conn, status protocol.Respons
 	if conn == nil {
 		return
 	}
-	if uint32(len(data)) > protocol.MaxBytesLen {
+	if _, err := protocol.CheckUint32Limit(len(data), protocol.MaxBytesLen, "response payload"); err != nil {
 		slog.Error("Refusing to write oversized wire frame", "remote_addr", remoteAddrString(conn), "bytes", len(data), "max", protocol.MaxBytesLen)
 		status = protocol.StatusError
 		msg = fmt.Sprintf("ERROR: response payload (%d bytes) exceeds maximum wire frame size (%d bytes)", len(data), protocol.MaxBytesLen)
@@ -424,6 +424,7 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 						_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
 						h.CurrentTransactionID = ""
 					}
+					_ = protocol.DiscardCommandPayload(wr, cmdType)
 					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", suspErr), suspErr)
 					return
 				}
@@ -460,6 +461,7 @@ func (h *ConnectionHandler) HandleConnection(conn net.Conn) {
 				_ = h.TransactionManager.Rollback(h.CurrentTransactionID)
 				h.CurrentTransactionID = ""
 			}
+			_ = protocol.DiscardCommandPayload(wr, cmdType)
 			slog.Warn("Closing invalidated user session", "user", h.AuthenticatedUser, "remote_addr", remoteAddr)
 			h.writeResponse(conn, protocol.StatusUnauthorized, "UNAUTHORIZED: Session invalidated.", nil)
 			return

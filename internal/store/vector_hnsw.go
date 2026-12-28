@@ -412,14 +412,14 @@ func readNeighborsView(
 	layer uint8,
 	nodeID uint64,
 	dst []uint64,
-) ([]uint64, error) {
+) ([]uint64, bool, error) {
 	var gKey [19]byte
 	dst = dst[:0]
-	_, err := src.View(ctx, encodeVecGraphKeyInto(&gKey, colID, idxID, layer, nodeID), func(val []byte) error {
+	found, err := src.View(ctx, encodeVecGraphKeyInto(&gKey, colID, idxID, layer, nodeID), func(val []byte) error {
 		dst = decodeVecNeighborsInto(dst, val)
 		return nil
 	})
-	return dst, err
+	return dst, found, err
 }
 
 // greedySearchUpperLayer descends a single upper layer (ef = 1) to find the closest entry point for the next layer.
@@ -442,7 +442,7 @@ func greedySearchUpperLayer(
 	for {
 		changed := false
 		var err error
-		neighbors, err = readNeighborsView(ctx, src, colID, idxID, layer, currID, neighbors)
+		neighbors, _, err = readNeighborsView(ctx, src, colID, idxID, layer, currID, neighbors)
 		if err != nil {
 			return currID, currDist, err
 		}
@@ -527,7 +527,7 @@ func searchLayerBeam(
 		}
 
 		var err error
-		neighbors, err = readNeighborsView(ctx, src, colID, idxID, layer, closest.nodeID, neighbors)
+		neighbors, _, err = readNeighborsView(ctx, src, colID, idxID, layer, closest.nodeID, neighbors)
 		if err != nil {
 			return nil, err
 		}
@@ -819,34 +819,57 @@ func deleteVectorNodeInOverlay(
 		if layer == 0 {
 			maxM = m * 2
 		}
-		neighbors, err := readNeighborsView(ctx, ov, colID, spec.ID, layer, oldNodeID, nil)
+		neighbors, _, err := readNeighborsView(ctx, ov, colID, spec.ID, layer, oldNodeID, nil)
 		if err != nil {
 			return err
 		}
-		if replacementEntry == 0 {
-			for _, nb := range neighbors {
-				if nb != oldNodeID && nb != 0 {
+		if err := ov.Delete(encodeVecGraphKeyOwned(colID, spec.ID, layer, oldNodeID)); err != nil {
+			return err
+		}
+
+		// Filter neighbors to live vertices ('i' non-tombstoned AND 'g' present at layer) so deleted nodes are never resurrected.
+		liveNeighbors := make([]uint64, 0, len(neighbors))
+		liveNbLists := make(map[uint64][]uint64, len(neighbors))
+		seenLive := make(map[uint64]struct{}, len(neighbors))
+		for _, nb := range neighbors {
+			if nb == oldNodeID || nb == 0 {
+				continue
+			}
+			if _, dup := seenLive[nb]; dup {
+				continue
+			}
+			if _, liveI, iErr := resolveNodeDocIDOnSnap(ctx, ov, colID, spec.ID, nb); iErr != nil {
+				return iErr
+			} else if !liveI {
+				continue
+			}
+			nbList, existsG, rErr := readNeighborsView(ctx, ov, colID, spec.ID, layer, nb, nil)
+			if rErr != nil {
+				return rErr
+			}
+			if !existsG {
+				continue
+			}
+			seenLive[nb] = struct{}{}
+			liveNeighbors = append(liveNeighbors, nb)
+			liveNbLists[nb] = nbList
+		}
+
+		if replacementEntry == 0 && len(liveNeighbors) > 0 {
+			for _, nb := range liveNeighbors {
+				if isLiveEntryCandidate(ctx, ov, colID, spec.ID, nb) {
 					replacementEntry = nb
 					replacementLevel = layer
 					break
 				}
 			}
 		}
-		if err := ov.Delete(encodeVecGraphKeyOwned(colID, spec.ID, layer, oldNodeID)); err != nil {
-			return err
-		}
 
-		// Local neighbor repair: remove oldNodeID from each neighbor's list and bridge peers where capacity permits.
-		for _, nb := range neighbors {
-			if nb == oldNodeID {
-				continue
-			}
-			nbList, rErr := readNeighborsView(ctx, ov, colID, spec.ID, layer, nb, nil)
-			if rErr != nil {
-				return rErr
-			}
-			kept := make([]uint64, 0, len(nbList)+len(neighbors))
-			present := make(map[uint64]struct{}, len(nbList)+len(neighbors))
+		// Local neighbor repair: remove oldNodeID from each live neighbor's list and bridge live peers where capacity permits.
+		for _, nb := range liveNeighbors {
+			nbList := liveNbLists[nb]
+			kept := make([]uint64, 0, len(nbList)+len(liveNeighbors))
+			present := make(map[uint64]struct{}, len(nbList)+len(liveNeighbors))
 			present[nb] = struct{}{}
 			present[oldNodeID] = struct{}{}
 			for _, x := range nbList {
@@ -857,8 +880,8 @@ func deleteVectorNodeInOverlay(
 					}
 				}
 			}
-			// Offer former peers of oldNodeID to bridge across the removed vertex.
-			for _, peer := range neighbors {
+			// Offer former live peers of oldNodeID to bridge across the removed vertex.
+			for _, peer := range liveNeighbors {
 				if len(kept) >= maxM {
 					break
 				}
@@ -931,6 +954,20 @@ func deleteVectorNodeInOverlay(
 	return nil
 }
 
+func isLiveEntryCandidate(ctx context.Context, ov *vecBatchOverlay, colID, idxID uint32, nid uint64) bool {
+	if nid == 0 {
+		return false
+	}
+	if _, liveI, iErr := resolveNodeDocIDOnSnap(ctx, ov, colID, idxID, nid); iErr != nil || !liveI {
+		return false
+	}
+	var qKey [18]byte
+	foundQ, qErr := ov.View(ctx, encodeVecNodeKeyInto(&qKey, colID, idxID, 'q', nid), func([]byte) error {
+		return nil
+	})
+	return qErr == nil && foundQ
+}
+
 func findFallbackEntryNode(
 	ctx context.Context,
 	ov *vecBatchOverlay,
@@ -938,7 +975,8 @@ func findFallbackEntryNode(
 	fromMaxLevel uint8,
 	excludeNodeID uint64,
 ) (uint64, uint8, bool) {
-	// Scan from highest layer down to 0 for the first live graph key '[0x07][colID][idxID][g][lvl][nodeID]'.
+	// Scan from highest layer down to 0 for the first live graph key '[0x07][colID][idxID][g][lvl][nodeID]'
+	// that also has a live 'q' vector and non-tombstoned 'i' reverse entry.
 	for lc := int(fromMaxLevel); lc >= 0; lc-- {
 		lvl := uint8(lc)
 		prefix := make([]byte, 11)
@@ -957,7 +995,7 @@ func findFallbackEntryNode(
 			kb := []byte(kStr)
 			if bytes.HasPrefix(kb, prefix) {
 				nid := binary.BigEndian.Uint64(kb[11:19])
-				if nid != 0 && nid != excludeNodeID && (bestOverlay == 0 || nid < bestOverlay) {
+				if nid != 0 && nid != excludeNodeID && (bestOverlay == 0 || nid < bestOverlay) && isLiveEntryCandidate(ctx, ov, colID, idxID, nid) {
 					bestOverlay = nid
 				}
 			}
@@ -983,7 +1021,7 @@ func findFallbackEntryNode(
 				continue // Deleted in current batch
 			}
 			nid := binary.BigEndian.Uint64(k[11:19])
-			if nid != 0 && nid != excludeNodeID {
+			if nid != 0 && nid != excludeNodeID && isLiveEntryCandidate(ctx, ov, colID, idxID, nid) {
 				_ = it.Close()
 				return nid, lvl, true
 			}
@@ -1123,9 +1161,12 @@ func insertVectorNodeInOverlay(
 
 		// Connect bidirectional reverse edges nb -> newNodeID, shrinking with diversity heuristic if degree exceeds maxM.
 		for _, nb := range neighbors {
-			nbList, rErr := readNeighborsView(ctx, ov, colID, spec.ID, layer, nb, nil)
+			nbList, nbExists, rErr := readNeighborsView(ctx, ov, colID, spec.ID, layer, nb, nil)
 			if rErr != nil {
 				return rErr
+			}
+			if !nbExists {
+				continue
 			}
 			already := false
 			for _, x := range nbList {
@@ -1325,6 +1366,7 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 
 	var snap storage.Snapshot
 	var readSeq uint64
+	var snapGlobalGen uint64
 	bypassCache := opts.BypassCache
 	if opts.Snapshot != nil {
 		// Caller-owned MVCC transaction snapshot strictly bypasses vecPageCache.
@@ -1332,6 +1374,12 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 		readSeq = opts.ReadSeq
 		bypassCache = true
 	} else {
+		canCacheSnap := s.engine != nil && s.engine.vecCache != nil && s.engine.vecCache.InFlightWrites() == 0
+		if canCacheSnap {
+			snapGlobalGen = s.engine.vecCache.GlobalWriteGen()
+		} else {
+			bypassCache = true
+		}
 		var err error
 		snap, readSeq, err = s.engine.CaptureSnapshotAndStartSeq(ctx)
 		if err != nil {
@@ -1339,7 +1387,7 @@ func (s *PebbleStore) SearchVector(ctx context.Context, opts VectorSearchOptions
 		}
 		defer snap.Close()
 	}
-	viewSrc := s.newVecSnapView(snap, readSeq, bypassCache)
+	viewSrc := s.newVecSnapView(snap, readSeq, bypassCache, snapGlobalGen)
 
 	// Strategy 1: Exact/Two-Stage Cached Pre-Filtered Scan (high selectivity S <= max(512, 0.05*N))
 	if strategy == "pre_filter" || (opts.CandidateIDs != nil && strategy != "beam_filter") {

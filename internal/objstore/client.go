@@ -280,7 +280,7 @@ func (c *Client) UploadStream(ctx context.Context, key string, r io.Reader, part
 
 	// Peek 1 extra byte to confirm whether the stream was an exact multiple of partSize (single part!)
 	var oneByte [1]byte
-	extraN, extraErr := r.Read(oneByte[:])
+	extraN, extraErr := io.ReadFull(r, oneByte[:])
 	if extraN == 0 && errors.Is(extraErr, io.EOF) {
 		if err := c.PutObject(ctx, key, buf[:firstN], "application/octet-stream"); err != nil {
 			return 0, err

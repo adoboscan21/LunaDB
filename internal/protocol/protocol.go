@@ -79,7 +79,7 @@ const (
 	MaxAuthFieldLen    uint32 = 1024              // 1 KB máximo para usuario/contraseña en AUTH pre-autenticación
 	MaxStringLen       uint32 = 32 * 1024 * 1024  // 32 MB
 	MaxBytesLen        uint32 = 64 * 1024 * 1024  // 64 MB
-	MaxDeleteKeysCount uint32 = 100000            // Máximo de llaves por lote DELETE_MANY
+	MaxDeleteKeysCount uint32 = 65000             // Máximo de llaves por lote DELETE_MANY (< CDC TailOpIdx = 65535)
 	MaxTotalPayloadLen int    = 160 * 1024 * 1024 // Cota total de seguridad por frame
 	preallocChunkCap   uint32 = 4096              // Evitar asignaciones masivas antes de recibir bytes reales
 )
@@ -89,6 +89,11 @@ func checkUint32Limit(length int, maxAllowed uint32, label string) (uint32, erro
 		return 0, fmt.Errorf("%s length (%d bytes) exceeds maximum allowed limit (%d bytes)", label, length, maxAllowed)
 	}
 	return uint32(length), nil
+}
+
+// CheckUint32Limit validates that length fits within [0, min(math.MaxUint32, maxAllowed)].
+func CheckUint32Limit(length int, maxAllowed uint32, label string) (uint32, error) {
+	return checkUint32Limit(length, maxAllowed, label)
 }
 
 func readBoundedSlice(r io.Reader, length uint32) ([]byte, error) {

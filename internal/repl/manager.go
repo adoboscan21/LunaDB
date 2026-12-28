@@ -24,7 +24,31 @@ import (
 	"lunadb/internal/store"
 )
 
-const lsnTimeRingSize = 4096
+const (
+	lsnTimeRingSize  = 4096
+	replReadTimeout  = 15 * time.Second
+	replWriteTimeout = 10 * time.Second
+)
+
+type replDeadlineReader struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (r replDeadlineReader) Read(p []byte) (int, error) {
+	_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
+	return r.conn.Read(p)
+}
+
+type replDeadlineWriter struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (w replDeadlineWriter) Write(p []byte) (int, error) {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+	return w.conn.Write(p)
+}
 
 type lsnTimeEntry struct {
 	lsn    uint64
@@ -32,13 +56,16 @@ type lsnTimeEntry struct {
 }
 
 type replicaSession struct {
-	id            string
-	remoteAddr    string
-	connectedAt   time.Time
-	appliedLSN    atomic.Uint64
-	lastAckAt     atomic.Int64 // UnixNano of latest ReplAckApplied (incl. heartbeat ACKs)
-	bootstrapping atomic.Bool
-	notifyCh      chan struct{}
+	id                string
+	remoteAddr        string
+	conn              net.Conn
+	connectedAt       time.Time
+	appliedLSN        atomic.Uint64
+	lastAckAt         atomic.Int64 // UnixNano of latest ReplAckApplied (incl. heartbeat ACKs)
+	bootstrapping     atomic.Bool
+	snapshotTargetLSN atomic.Uint64
+	snapshotSent      atomic.Bool
+	notifyCh          chan struct{}
 }
 
 // ReplPolicy describes the hot-reloadable synchronous replication durability policy.
@@ -87,12 +114,16 @@ type Manager struct {
 	retentionHours   int
 	hotWindowRecords int
 
-	mu          sync.Mutex
-	replicas    map[string]*replicaSession
-	lsnTimes    [lsnTimeRingSize]lsnTimeEntry
-	ackCond     *sync.Cond
-	archivedLSN atomic.Uint64
-	lastSweep   time.Time
+	mu              sync.Mutex
+	replicas        map[string]*replicaSession
+	lsnTimes        [lsnTimeRingSize]lsnTimeEntry
+	ackCond         *sync.Cond
+	archivedLSN     atomic.Uint64
+	lastSweep       time.Time
+	closing         bool
+	pruneRunning    bool
+	prunePendingLSN uint64
+	prunePendingHW  uint64
 
 	archiverStarted atomic.Bool
 	archiverNotify  chan struct{}
@@ -238,22 +269,24 @@ func (m *Manager) recordLSNTimestamp(lsn uint64, tsNano int64) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) lookupLagMsLocked(eng *store.Engine, appliedLSN, primaryLSN uint64, lastAckNano, nowNano int64) float64 {
+func (m *Manager) lookupLagMsRingLocked(appliedLSN, primaryLSN uint64, lastAckNano, nowNano int64) (float64, bool) {
 	if primaryLSN <= appliedLSN {
-		return 0
+		return 0, true
 	}
 	nextLSN := appliedLSN + 1
 	slot := m.lsnTimes[nextLSN%lsnTimeRingSize]
 	if slot.lsn == nextLSN && slot.tsNano > 0 && nowNano >= slot.tsNano {
-		return float64(nowNano-slot.tsNano) / float64(time.Millisecond)
+		return float64(nowNano-slot.tsNano) / float64(time.Millisecond), true
 	}
-	if eng != nil {
-		if st, err := eng.Storage(); err == nil {
-			if raw, found, gErr := st.Get(context.Background(), storage.EncodeReplKey(nextLSN)); gErr == nil && found && len(raw) >= 29 {
-				tsNano := int64(binary.LittleEndian.Uint64(raw[21:29]))
-				if tsNano > 0 && nowNano >= tsNano {
-					return float64(nowNano-tsNano) / float64(time.Millisecond)
-				}
+	return 0, false
+}
+
+func computeFallbackLagMs(st storage.StorageEngine, appliedLSN, lastAckNano, nowNano int64) float64 {
+	if st != nil {
+		if raw, found, gErr := st.Get(context.Background(), storage.EncodeReplKey(uint64(appliedLSN)+1)); gErr == nil && found && len(raw) >= 29 {
+			tsNano := int64(binary.LittleEndian.Uint64(raw[21:29]))
+			if tsNano > 0 && nowNano >= tsNano {
+				return float64(nowNano-tsNano) / float64(time.Millisecond)
 			}
 		}
 	}
@@ -285,6 +318,13 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 	now := time.Now().UTC()
 	nowNano := now.UnixNano()
 
+	type pendingLagLookup struct {
+		idx         int
+		appliedLSN  uint64
+		lastAckNano int64
+	}
+	var fallbacks []pendingLagLookup
+
 	m.mu.Lock()
 	mode := m.syncMode
 	minSync := m.minSyncReplicas
@@ -302,7 +342,14 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 		if primaryLSN > applied {
 			lagLSN = primaryLSN - applied
 		}
-		lagMs := m.lookupLagMsLocked(eng, applied, primaryLSN, lastAckNano, nowNano)
+		lagMs, resolved := m.lookupLagMsRingLocked(applied, primaryLSN, lastAckNano, nowNano)
+		if !resolved {
+			fallbacks = append(fallbacks, pendingLagLookup{
+				idx:         len(reps),
+				appliedLSN:  applied,
+				lastAckNano: lastAckNano,
+			})
+		}
 		inSync := m.isReplicaEligibleLocked(s, nowNano, window)
 		if inSync {
 			inSyncCount++
@@ -310,7 +357,7 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 		if lagLSN > maxLagLSN {
 			maxLagLSN = lagLSN
 		}
-		if lagMs > maxLagMs {
+		if resolved && lagMs > maxLagMs {
 			maxLagMs = lagMs
 		}
 		var lastAckStr string
@@ -329,6 +376,22 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 		})
 	}
 	m.mu.Unlock()
+
+	if len(fallbacks) > 0 {
+		var st storage.StorageEngine
+		if eng != nil {
+			if gotSt, err := eng.Storage(); err == nil {
+				st = gotSt
+			}
+		}
+		for _, fb := range fallbacks {
+			lagMs := computeFallbackLagMs(st, int64(fb.appliedLSN), fb.lastAckNano, nowNano)
+			reps[fb.idx].LagMs = lagMs
+			if lagMs > maxLagMs {
+				maxLagMs = lagMs
+			}
+		}
+	}
 
 	sort.Slice(reps, func(i, j int) bool { return reps[i].ReplicaID < reps[j].ReplicaID })
 	quorumHealthy := mode != "strict_sync" || inSyncCount >= minSync
@@ -465,8 +528,6 @@ func (m *Manager) OnCommitHook(lsn uint64, recBytes []byte) error {
 
 	m.mu.Lock()
 	mode := m.syncMode
-	required := m.minSyncReplicas
-	timeout := m.syncTimeout
 	hasReplicas := len(m.replicas) > 0
 	for _, s := range m.replicas {
 		select {
@@ -495,88 +556,103 @@ func (m *Manager) OnCommitHook(lsn uint64, recBytes []byte) error {
 			hw = 2048
 		}
 		if lsn > uint64(hw) {
-			go m.pruneNSReplUpTo(lsn, uint64(hw))
+			m.schedulePrune(lsn, uint64(hw))
 		}
 	}
 
-	if mode == "strict_sync" && m.strictSyncArmed.Load() {
-		deadline := time.Now().Add(timeout)
-		timer := time.AfterFunc(timeout, func() {
-			m.mu.Lock()
-			m.ackCond.Broadcast()
-			m.mu.Unlock()
-		})
-		defer timer.Stop()
+	if (mode == "strict_sync" && m.strictSyncArmed.Load()) || (mode == "semi_sync" && hasReplicas) {
+		waitStart := time.Now()
+		var timer *time.Timer
+		var lastTimeout time.Duration
+		scheduleTimer := func(d time.Duration) {
+			if timer != nil {
+				timer.Stop()
+			}
+			timer = time.AfterFunc(d, func() {
+				m.mu.Lock()
+				m.ackCond.Broadcast()
+				m.mu.Unlock()
+			})
+		}
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 
 		m.mu.Lock()
-		window := m.eligibleWindow(timeout)
 		for {
-			ackedCount := 0
-			eligibleCount := 0
+			curMode := m.syncMode
+			required := m.minSyncReplicas
+			curTimeout := m.syncTimeout
+			armed := m.strictSyncArmed.Load()
+
+			if curMode == "async" || (curMode == "strict_sync" && !armed) {
+				m.mu.Unlock()
+				return nil
+			}
+			deadline := waitStart.Add(curTimeout)
+			if curTimeout != lastTimeout {
+				lastTimeout = curTimeout
+				if rem := time.Until(deadline); rem > 0 {
+					scheduleTimer(rem)
+				}
+			}
+			window := m.eligibleWindow(curTimeout)
 			nowNano := time.Now().UTC().UnixNano()
-			for _, s := range m.replicas {
-				if m.isReplicaEligibleLocked(s, nowNano, window) {
-					eligibleCount++
+
+			if curMode == "strict_sync" {
+				ackedCount := 0
+				eligibleCount := 0
+				for _, s := range m.replicas {
+					if m.isReplicaEligibleLocked(s, nowNano, window) {
+						eligibleCount++
+						if s.appliedLSN.Load() >= lsn {
+							ackedCount++
+						}
+					}
 				}
-				if s.appliedLSN.Load() >= lsn {
-					ackedCount++
+				if ackedCount >= required {
+					m.mu.Unlock()
+					return nil
+				}
+				if eligibleCount < required {
+					m.mu.Unlock()
+					return fmt.Errorf("%w: quorum dropped during commit lsn=%d (need %d, eligible %d, acked %d)", store.ErrSyncQuorumUnavailable, lsn, required, eligibleCount, ackedCount)
+				}
+				if !time.Now().Before(deadline) {
+					m.mu.Unlock()
+					return fmt.Errorf("%w: timed out waiting for %d replica ACK(s) at lsn=%d (acked %d)", store.ErrSyncQuorumUnavailable, required, lsn, ackedCount)
+				}
+			} else if curMode == "semi_sync" {
+				ackedCount := 0
+				for _, s := range m.replicas {
+					if m.isReplicaEligibleLocked(s, nowNano, window) && s.appliedLSN.Load() >= lsn {
+						ackedCount++
+					}
+				}
+				if ackedCount >= required || len(m.replicas) == 0 {
+					m.mu.Unlock()
+					return nil
+				}
+				if !time.Now().Before(deadline) {
+					slog.Warn("Semi-sync replication ACK timeout; continuing asynchronously", "lsn", lsn, "acked", ackedCount, "required", required, "timeout", curTimeout)
+					m.mu.Unlock()
+					return nil
 				}
 			}
-			if ackedCount >= required {
-				m.mu.Unlock()
-				return nil
-			}
-			if eligibleCount < required {
-				m.mu.Unlock()
-				return fmt.Errorf("%w: quorum dropped during commit lsn=%d (need %d, eligible %d, acked %d)", store.ErrSyncQuorumUnavailable, lsn, required, eligibleCount, ackedCount)
-			}
-			if time.Now().After(deadline) {
-				m.mu.Unlock()
-				return fmt.Errorf("%w: timed out waiting for %d replica ACK(s) at lsn=%d (acked %d)", store.ErrSyncQuorumUnavailable, required, lsn, ackedCount)
-			}
+
 			select {
 			case <-m.quit:
 				m.mu.Unlock()
-				return store.ErrEngineClosed
-			default:
-			}
-			m.ackCond.Wait()
-		}
-	}
-
-	if mode == "semi_sync" && hasReplicas {
-		deadline := time.Now().Add(timeout)
-		timer := time.AfterFunc(timeout, func() {
-			m.mu.Lock()
-			m.ackCond.Broadcast()
-			m.mu.Unlock()
-		})
-		defer timer.Stop()
-
-		m.mu.Lock()
-		for {
-			acked := false
-			for _, s := range m.replicas {
-				if s.appliedLSN.Load() >= lsn {
-					acked = true
-					break
+				if curMode == "strict_sync" {
+					return store.ErrEngineClosed
 				}
-			}
-			if acked || len(m.replicas) == 0 || time.Now().After(deadline) {
-				if !acked && len(m.replicas) > 0 {
-					slog.Warn("Semi-sync replication ACK timeout; continuing asynchronously", "lsn", lsn, "timeout", timeout)
-				}
-				break
-			}
-			select {
-			case <-m.quit:
-				m.mu.Unlock()
 				return nil
 			default:
 			}
 			m.ackCond.Wait()
 		}
-		m.mu.Unlock()
 	}
 	return nil
 }
@@ -587,11 +663,33 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	if eng == nil {
 		return store.ErrEngineClosed
 	}
+	if eng.IsReplica() {
+		return nil
+	}
 	if replicaID == "" {
 		replicaID = conn.RemoteAddr().String()
 	}
 	// Ensure replication logging is enabled on the primary so future commits record to NSRepl!
 	eng.SetReplicationEnabled(true)
+
+	cursorLSN := fromLSN
+	lastLSN := eng.LastLSN()
+
+	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap (or forced timeline resync)
+	// BEFORE inserting sess into m.replicas so strict_sync never observes a half-initialized replica.
+	needsSnapshot := false
+	if fromLSN == protocol.ReplForceSnapshotLSN || fromLSN > lastLSN {
+		needsSnapshot = true
+	} else if lastLSN > 0 {
+		if fromLSN == 0 {
+			needsSnapshot = true
+		} else if fromLSN < lastLSN {
+			firstAvail, hasAny := firstAvailableReplLSN(eng)
+			if !hasAny || firstAvail > fromLSN+1 {
+				needsSnapshot = true
+			}
+		}
+	}
 
 	now := time.Now().UTC()
 	remoteAddr := ""
@@ -601,13 +699,24 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	sess := &replicaSession{
 		id:          replicaID,
 		remoteAddr:  remoteAddr,
+		conn:        conn,
 		connectedAt: now,
 		notifyCh:    make(chan struct{}, 1),
 	}
-	sess.appliedLSN.Store(fromLSN)
-	sess.lastAckAt.Store(now.UnixNano())
+	if needsSnapshot {
+		sess.appliedLSN.Store(0)
+		sess.lastAckAt.Store(0)
+		sess.bootstrapping.Store(true)
+	} else {
+		sess.appliedLSN.Store(fromLSN)
+		sess.lastAckAt.Store(now.UnixNano())
+	}
 
 	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return nil
+	}
 	m.replicas[replicaID] = sess
 	m.mu.Unlock()
 	defer func() {
@@ -622,9 +731,9 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 
 	slog.Info("Replica connected for WAL streaming", "replica_id", replicaID, "from_lsn", fromLSN)
 
-	// Clear read/write deadlines for long-lived replication stream (heartbeats keep it alive).
+	// Sliding per-operation read/write deadlines keep stalled sockets bounded while respecting heartbeats.
 	_ = conn.SetDeadline(time.Time{})
-	bw := bufio.NewWriterSize(conn, 64*1024)
+	bw := bufio.NewWriterSize(replDeadlineWriter{conn: conn, timeout: replWriteTimeout}, 64*1024)
 
 	// Background ACK reader
 	ackClosed := make(chan struct{})
@@ -632,19 +741,41 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 		defer close(ackClosed)
 		var hdr [9]byte
 		for {
+			_ = conn.SetReadDeadline(time.Now().Add(replReadTimeout))
 			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 				return
 			}
 			if hdr[0] == protocol.ReplAckApplied {
 				ackLSN := binary.LittleEndian.Uint64(hdr[1:9])
-				sess.lastAckAt.Store(time.Now().UTC().UnixNano())
-				for {
-					prev := sess.appliedLSN.Load()
-					if ackLSN <= prev {
-						break
+				if sess.bootstrapping.Load() {
+					if !sess.snapshotSent.Load() {
+						continue
 					}
-					if sess.appliedLSN.CompareAndSwap(prev, ackLSN) {
-						break
+					snapTarget := sess.snapshotTargetLSN.Load()
+					if ackLSN < snapTarget {
+						continue
+					}
+					sess.lastAckAt.Store(time.Now().UTC().UnixNano())
+					for {
+						prev := sess.appliedLSN.Load()
+						if ackLSN <= prev {
+							break
+						}
+						if sess.appliedLSN.CompareAndSwap(prev, ackLSN) {
+							break
+						}
+					}
+					sess.bootstrapping.Store(false)
+				} else {
+					sess.lastAckAt.Store(time.Now().UTC().UnixNano())
+					for {
+						prev := sess.appliedLSN.Load()
+						if ackLSN <= prev {
+							break
+						}
+						if sess.appliedLSN.CompareAndSwap(prev, ackLSN) {
+							break
+						}
 					}
 				}
 				m.mu.Lock()
@@ -654,43 +785,37 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 		}
 	}()
 
-	cursorLSN := fromLSN
-	lastLSN := eng.LastLSN()
-
-	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap (or forced timeline resync).
-	needsSnapshot := false
-	if fromLSN == protocol.ReplForceSnapshotLSN {
-		needsSnapshot = true
-	} else if lastLSN > 0 {
-		if fromLSN == 0 || fromLSN > lastLSN {
-			needsSnapshot = true
-		} else if fromLSN < lastLSN {
-			firstAvail, hasAny := firstAvailableReplLSN(eng)
-			if !hasAny || firstAvail > fromLSN+1 {
-				needsSnapshot = true
-			}
-		}
-	}
-
 	if needsSnapshot {
-		sess.bootstrapping.Store(true)
 		snapLSN, err := sendSnapshotFrame(bw, eng)
-		sess.bootstrapping.Store(false)
 		if err != nil {
 			return fmt.Errorf("failed to stream base snapshot to replica %s: %w", replicaID, err)
 		}
 		if err := bw.Flush(); err != nil {
 			return err
 		}
+		sess.snapshotTargetLSN.Store(snapLSN)
+		sess.snapshotSent.Store(true)
 		cursorLSN = snapLSN
-		sess.lastAckAt.Store(time.Now().UTC().UnixNano())
 		slog.Info("Streamed base snapshot checkpoint to replica", "replica_id", replicaID, "base_lsn", snapLSN)
 	}
 
 	heartbeat := time.NewTicker(3 * time.Second)
 	defer heartbeat.Stop()
 
+	sendHeartbeat := func() error {
+		var hb [9]byte
+		hb[0] = protocol.ReplFrameHeartbeat
+		binary.LittleEndian.PutUint64(hb[1:9], eng.LastLSN())
+		if _, err := bw.Write(hb[:]); err != nil {
+			return err
+		}
+		return bw.Flush()
+	}
+
 	for {
+		if eng.IsReplica() {
+			return nil
+		}
 		// Drain all available WAL records > cursorLSN in NSRepl
 		sentAny, newCursor, err := streamPendingReplRecords(bw, eng, cursorLSN)
 		if err != nil {
@@ -701,19 +826,24 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 				return err
 			}
 			cursorLSN = newCursor
+			select {
+			case <-heartbeat.C:
+				if err := sendHeartbeat(); err != nil {
+					return err
+				}
+			case <-ackClosed:
+				return nil
+			case <-m.quit:
+				return nil
+			default:
+			}
 			continue
 		}
 
 		select {
 		case <-sess.notifyCh:
 		case <-heartbeat.C:
-			var hb [9]byte
-			hb[0] = protocol.ReplFrameHeartbeat
-			binary.LittleEndian.PutUint64(hb[1:9], eng.LastLSN())
-			if _, err := bw.Write(hb[:]); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
+			if err := sendHeartbeat(); err != nil {
 				return err
 			}
 		case <-ackClosed:
@@ -1016,12 +1146,50 @@ func (m *Manager) ArchiveOnce() {
 		hw = 2048
 	}
 
-	// Retain a bounded hot window (hotWindowRecords, capped at <= 32 MiB) for brief replica/CDC reconnects,
-	// and persist monotonic MetaRepl/last_lsn so startup recovery never regresses after pruning.
-	m.pruneNSReplWithWatermark(st, safePruneLSN, lastArchived, uint64(hw))
+	// Retain a bounded hot window (hotWindowRecords, capped at <= 32 MiB) for brief replica/CDC reconnects.
+	// Store commits already persist monotonic MetaRepl/last_lsn atomically, so pruners never overwrite it.
+	m.pruneNSReplWithWatermark(st, safePruneLSN, uint64(hw))
 }
 
 const maxHotWindowBytes = 32 << 20 // 32 MiB hard ceiling on retained NSRepl window
+
+func (m *Manager) schedulePrune(safePruneLSN, hotWindow uint64) {
+	m.mu.Lock()
+	if m.closing {
+		m.mu.Unlock()
+		return
+	}
+	if safePruneLSN > m.prunePendingLSN {
+		m.prunePendingLSN = safePruneLSN
+	}
+	m.prunePendingHW = hotWindow
+	if m.pruneRunning {
+		m.mu.Unlock()
+		return
+	}
+	m.pruneRunning = true
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		for {
+			m.mu.Lock()
+			if m.closing || m.prunePendingLSN == 0 {
+				m.prunePendingLSN = 0
+				m.pruneRunning = false
+				m.mu.Unlock()
+				return
+			}
+			targetLSN := m.prunePendingLSN
+			hw := m.prunePendingHW
+			m.prunePendingLSN = 0
+			m.mu.Unlock()
+
+			m.pruneNSReplUpTo(targetLSN, hw)
+		}
+	}()
+}
 
 func (m *Manager) pruneNSReplUpTo(safePruneLSN, hotWindow uint64) {
 	eng := store.GetEngine()
@@ -1039,10 +1207,10 @@ func (m *Manager) pruneNSReplUpTo(safePruneLSN, hotWindow uint64) {
 		}
 	}
 	m.mu.Unlock()
-	m.pruneNSReplWithWatermark(st, safePruneLSN, eng.LastLSN(), hotWindow)
+	m.pruneNSReplWithWatermark(st, safePruneLSN, hotWindow)
 }
 
-func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLSN, persistedWatermark, hotWindow uint64) {
+func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLSN, hotWindow uint64) {
 	if safePruneLSN == 0 {
 		return
 	}
@@ -1073,16 +1241,13 @@ func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLS
 	if pruneEnd == 0 {
 		return
 	}
-	var lsnBuf [8]byte
-	binary.BigEndian.PutUint64(lsnBuf[:], persistedWatermark)
 	b := st.NewBatch(false)
-	_ = b.Set(storage.EncodeMetaKey(storage.MetaRepl, []byte("last_lsn")), lsnBuf[:])
 	_ = b.DeleteRange(storage.EncodeReplKey(0), storage.EncodeReplKey(pruneEnd+1))
 	_ = b.Commit(context.Background(), storage.SyncNoSync)
 	_ = b.Close()
 }
 
-// Close shuts down the replication manager and background archiver cleanly.
+// Close shuts down the replication manager, unblocks active stream sessions, and waits for background workers.
 func (m *Manager) Close() {
 	if m == nil {
 		return
@@ -1090,8 +1255,18 @@ func (m *Manager) Close() {
 	m.stopOnce.Do(func() {
 		close(m.quit)
 		m.mu.Lock()
+		m.closing = true
 		m.ackCond.Broadcast()
+		conns := make([]net.Conn, 0, len(m.replicas))
+		for _, s := range m.replicas {
+			if s.conn != nil {
+				conns = append(conns, s.conn)
+			}
+		}
 		m.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
 	})
 	m.wg.Wait()
 }

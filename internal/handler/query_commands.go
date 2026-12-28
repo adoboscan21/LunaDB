@@ -387,7 +387,8 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 		}
 	}
 
-	if !h.CollectionManager.CollectionExists(collectionName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist for query", collectionName), nil)
 		return
 	}
@@ -417,7 +418,7 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 	}
 
 	queryStart := time.Now()
-	results, nextCursor, err := h.processCollectionQueryEx(collectionName, query)
+	results, nextCursor, err := h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
 	logSlowQuery(collectionName, time.Since(queryStart), query)
 	if err != nil {
 		if errors.Is(err, errQueryUnauthorized) {
@@ -465,7 +466,19 @@ func (h *ConnectionHandler) handleCollectionQuery(r io.Reader, conn net.Conn) {
 	h.writeResponse(conn, protocol.StatusOk, fmt.Sprintf("OK: Query executed on collection '%s'", collectionName), responseBytes)
 }
 
+func validateReadPreference(rp string) error {
+	switch rp {
+	case "", "primary", "secondaryPreferred", "secondary_preferred":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid read_preference '%s'", errQueryBadRequest, rp)
+	}
+}
+
 func (h *ConnectionHandler) validateAndAuthorizeQuery(query *Query) error {
+	if err := validateReadPreference(query.ReadPreference); err != nil {
+		return err
+	}
 	if query.Offset < 0 {
 		return fmt.Errorf("%w: offset cannot be negative (%d)", errQueryBadRequest, query.Offset)
 	}
@@ -600,7 +613,10 @@ func applyAggregatedPostProcessing(rows []bson.M, query *Query) []bson.M {
 }
 
 func (h *ConnectionHandler) processCollectionQueryEx(collectionName string, query *Query) (any, string, error) {
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		return nil, "", fmt.Errorf("%w: collection '%s' does not exist", store.ErrKeyNotFound, collectionName)
+	}
 	return h.processCollectionQueryWithStoreEx(collectionName, colStore, query)
 }
 
@@ -625,6 +641,23 @@ func (h *ConnectionHandler) processCollectionQueryWithContextEx(parentCtx contex
 	// 1. INDEX-ONLY SCAN: DISTINCT sin filtro
 	if query.Distinct != "" && len(query.Filter) == 0 {
 		if distinctVals, ok := colStore.GetDistinctValues(query.Distinct); ok {
+			for i, v := range distinctVals {
+				if i&255 == 0 {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, "", err
+					}
+					if i > 0 {
+						runtime.Gosched()
+					}
+				}
+				est := int64(64)
+				if s, isStr := v.(string); isStr {
+					est += int64(len(s))
+				}
+				if err := budget.AddMem(est); err != nil {
+					return nil, "", err
+				}
+			}
 			return applyDistinctPostProcessing(distinctVals, query), "", nil
 		}
 	}
@@ -1497,7 +1530,7 @@ func (h *ConnectionHandler) findCandidateKeysFromFilterContext(
 ) (keys []string, usedIndex bool, remainingFilter map[string]any, err error) {
 	if ctx != nil {
 		if cErr := ctx.Err(); cErr != nil {
-			return nil, false, filter, cErr
+			return nil, false, filter, fmt.Errorf("%w: %v", store.ErrTimeout, cErr)
 		}
 	}
 	if len(filter) == 0 {
@@ -1521,6 +1554,11 @@ func (h *ConnectionHandler) findCandidateKeysFromFilterContext(
 			hasAnyRemainingFilter := hasExtraTopKeys(globalconst.OpOr)
 
 			for i, cond := range orConditions {
+				if ctx != nil {
+					if cErr := ctx.Err(); cErr != nil {
+						return nil, false, filter, fmt.Errorf("%w: %v", store.ErrTimeout, cErr)
+					}
+				}
 				condMap, isMap := asMap(cond)
 				if !isMap {
 					allConditionsAreIndexable = false
@@ -1635,7 +1673,12 @@ func (h *ConnectionHandler) findCandidateKeysFromFilterContext(
 			if values != nil {
 				unionKeys := make(map[string]struct{})
 				allLookupable := true
-				for _, v := range values {
+				for idxIn, v := range values {
+					if idxIn&255 == 0 && ctx != nil {
+						if cErr := ctx.Err(); cErr != nil {
+							return nil, false, filter, fmt.Errorf("%w: %v", store.ErrTimeout, cErr)
+						}
+					}
 					var lookupKeys []string
 					var ok bool
 					if v == nil {
@@ -2570,7 +2613,10 @@ func (h *ConnectionHandler) streamMatchingKeys(
 		return nil
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		return nil
+	}
 	cardCache := make(map[uintptr]int)
 	candidateKeys, usedIndex, remainingFilter := h.findCandidateKeysFromFilter(colStore, query.Filter, cardCache)
 	compiledEvaluator := h.compileFilter(remainingFilter)
@@ -2655,19 +2701,34 @@ func (h *ConnectionHandler) executeQueryForKeys(collectionName string, query *Qu
 		return nil, err
 	}
 
-	colStore := h.CollectionManager.GetCollection(collectionName)
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(collectionName)
+	if !exists {
+		return nil, nil
+	}
+	budget := newQueryBudget(context.Background(), query)
+	defer budget.Close()
 	var matchKeys []string
 
 	cardCache := make(map[uintptr]int)
-	candidateKeys, usedIndex, remainingFilter := h.findCandidateKeysFromFilter(colStore, query.Filter, cardCache)
+	candidateKeys, usedIndex, remainingFilter, candErr := h.findCandidateKeysFromFilterContext(budget.ctx, colStore, query.Filter, cardCache)
+	if candErr != nil {
+		if errors.Is(candErr, context.DeadlineExceeded) || errors.Is(candErr, context.Canceled) {
+			return nil, fmt.Errorf("%w: %v", store.ErrTimeout, candErr)
+		}
+		return nil, candErr
+	}
 	compiledEvaluator := h.compileFilter(remainingFilter)
 
 	if len(query.OrderBy) > 0 {
 		// Si hay ORDER BY explícito con Offset/Limit en UPDATE_WHERE/DELETE_WHERE, ordenar primero.
 		var matchingRaw []SortItem
-		var mu sync.Mutex
+		var memErr error
 
-		collectItem := func(k string, vBytes []byte) {
+		collectItem := func(k string, vBytes []byte) bool {
+			if err := budget.AddMem(int64(len(vBytes) + len(k) + 64)); err != nil {
+				memErr = err
+				return false
+			}
 			vals := make([]any, len(query.OrderBy)+1)
 			for i, ob := range query.OrderBy {
 				if val, ok := getRawValue(bson.Raw(vBytes), ob.Field); ok {
@@ -2678,32 +2739,53 @@ func (h *ConnectionHandler) executeQueryForKeys(collectionName string, query *Qu
 			rawCopy := make([]byte, len(vBytes))
 			copy(rawCopy, vBytes)
 			vals[len(query.OrderBy)] = k
-			mu.Lock()
 			matchingRaw = append(matchingRaw, SortItem{Raw: bson.Raw(rawCopy), Values: vals})
-			mu.Unlock()
+			return true
 		}
 
 		if usedIndex {
 			uniqueKeys := make(map[string]struct{}, len(candidateKeys))
 			needFilter := len(remainingFilter) > 0
-			for _, k := range candidateKeys {
+			for i, k := range candidateKeys {
+				if i&255 == 0 {
+					if err := budget.CheckCtx(); err != nil {
+						return nil, err
+					}
+					if i > 0 {
+						runtime.Gosched()
+					}
+				}
 				if _, seen := uniqueKeys[k]; seen {
 					continue
+				}
+				if err := budget.AddMem(int64(len(k) + 32)); err != nil {
+					return nil, err
 				}
 				uniqueKeys[k] = struct{}{}
 				if vBytes, found := colStore.Get(k); found {
 					if !needFilter || compiledEvaluator(bson.Raw(vBytes)) {
-						collectItem(k, vBytes)
+						if !collectItem(k, vBytes) {
+							return nil, memErr
+						}
 					}
 				}
 			}
 		} else {
-			colStore.StreamAll(func(k string, vBytes []byte) bool {
+			scanErr := colStore.StreamAllContext(budget.ctx, func(k string, vBytes []byte) bool {
 				if compiledEvaluator(bson.Raw(vBytes)) {
-					collectItem(k, vBytes)
+					return collectItem(k, vBytes)
 				}
 				return true
 			})
+			if memErr != nil {
+				return nil, memErr
+			}
+			if scanErr != nil {
+				if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+					return nil, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+				}
+				return nil, scanErr
+			}
 		}
 
 		sortRawResults(matchingRaw, query.OrderBy)
@@ -2714,8 +2796,19 @@ func (h *ConnectionHandler) executeQueryForKeys(collectionName string, query *Qu
 	} else if usedIndex {
 		uniqueKeys := make(map[string]struct{}, len(candidateKeys))
 		needFilter := len(remainingFilter) > 0
-		for _, k := range candidateKeys {
+		for i, k := range candidateKeys {
+			if i&255 == 0 {
+				if err := budget.CheckCtx(); err != nil {
+					return nil, err
+				}
+				if i > 0 {
+					runtime.Gosched()
+				}
+			}
 			if _, exists := uniqueKeys[k]; !exists {
+				if err := budget.AddMem(int64(len(k) + 32)); err != nil {
+					return nil, err
+				}
 				uniqueKeys[k] = struct{}{}
 				if !needFilter {
 					matchKeys = append(matchKeys, k)
@@ -2725,15 +2818,26 @@ func (h *ConnectionHandler) executeQueryForKeys(collectionName string, query *Qu
 			}
 		}
 	} else {
-		var mu sync.Mutex
-		colStore.StreamAll(func(k string, vBytes []byte) bool {
+		var memErr error
+		scanErr := colStore.StreamAllContext(budget.ctx, func(k string, vBytes []byte) bool {
 			if compiledEvaluator(bson.Raw(vBytes)) {
-				mu.Lock()
+				if err := budget.AddMem(int64(len(k) + 32)); err != nil {
+					memErr = err
+					return false
+				}
 				matchKeys = append(matchKeys, k)
-				mu.Unlock()
 			}
 			return true
 		})
+		if memErr != nil {
+			return nil, memErr
+		}
+		if scanErr != nil {
+			if errors.Is(scanErr, context.DeadlineExceeded) || errors.Is(scanErr, context.Canceled) {
+				return nil, fmt.Errorf("%w: %v", store.ErrTimeout, scanErr)
+			}
+			return nil, scanErr
+		}
 	}
 
 	offset := min(max(query.Offset, 0), len(matchKeys))

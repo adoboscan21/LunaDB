@@ -67,10 +67,12 @@ type Gateway struct {
 	cfg      GatewayConfig
 	pool     *UpstreamPool        // Non-nil in static single-upstream mode
 	resolver *MultiTenantResolver // Non-nil in dynamic Open Core resolver mode
-	srv      *http.Server
-	listener net.Listener
-	corsAll  bool
-	corsSet  map[string]struct{}
+	srv         *http.Server
+	listener    net.Listener
+	corsAll     bool
+	corsSet     map[string]struct{}
+	watchCtx    context.Context
+	cancelWatch context.CancelFunc
 
 	staticBytesIn  atomic.Uint64
 	staticBytesOut atomic.Uint64
@@ -143,13 +145,16 @@ func StartGateway(cfg GatewayConfig) (*Gateway, error) {
 		return nil, fmt.Errorf("failed to bind HTTP/2 Edge gateway on %s: %w", cfg.ListenAddr, err)
 	}
 
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	g := &Gateway{
-		cfg:      cfg,
-		pool:     pool,
-		resolver: resolver,
-		listener: ln,
-		corsSet:  make(map[string]struct{}, len(cfg.CORSOrigins)),
-		authByIP: make(map[string]*httpClientAuthBucket),
+		cfg:         cfg,
+		pool:        pool,
+		resolver:    resolver,
+		listener:    ln,
+		corsSet:     make(map[string]struct{}, len(cfg.CORSOrigins)),
+		authByIP:    make(map[string]*httpClientAuthBucket),
+		watchCtx:    watchCtx,
+		cancelWatch: cancelWatch,
 	}
 	for _, o := range cfg.CORSOrigins {
 		o = strings.TrimSpace(o)
@@ -248,6 +253,9 @@ func (g *Gateway) UpstreamPool() *UpstreamPool {
 func (g *Gateway) Close() error {
 	if g == nil {
 		return nil
+	}
+	if g.cancelWatch != nil {
+		g.cancelWatch()
 	}
 	var srvErr error
 	if g.srv != nil {
@@ -429,10 +437,21 @@ func (g *Gateway) acquireReadPools(w http.ResponseWriter, r *http.Request, prefe
 
 func extractHTTPClientIP(r *http.Request, trustForwarded bool) string {
 	if trustForwarded {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				return first
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			parts := strings.Split(strings.Join(vals, ","), ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				if ip := net.ParseIP(cand); ip != nil {
+					return ip.String()
+				}
+				if host, _, err := net.SplitHostPort(cand); err == nil {
+					if ip := net.ParseIP(host); ip != nil {
+						return ip.String()
+					}
+				}
 			}
 		}
 	}
@@ -786,6 +805,9 @@ func writeUpstreamStatusHTTP(w http.ResponseWriter, resp UpstreamResponse) {
 			w.Header().Set("Retry-After", "1")
 			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
 		case protocol.ErrCodeReplicaLagExceeded:
+			w.Header().Set("Retry-After", "1")
+			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
+		case protocol.ErrCodeSyncQuorumUnavailable:
 			w.Header().Set("Retry-After", "1")
 			writeErrorJSON(w, http.StatusServiceUnavailable, code, msg, true)
 		case protocol.ErrCodeResourceExhausted:
@@ -1169,46 +1191,57 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "get":
+		execCausalGet := func(targetPool *UpstreamPool) (UpstreamResponse, error) {
+			one := 1
+			qBytes, mErr := bson.Marshal(bson.M{
+				"filter":  bson.M{"field": globalconst.ID, "op": "=", "value": req.Key},
+				"limit":   one,
+				"min_lsn": minLSN,
+			})
+			if mErr != nil {
+				return UpstreamResponse{}, mErr
+			}
+			return g.execUpstream(r, targetPool, creds, func(wr io.Writer) error {
+				return protocol.WriteCollectionQueryCommand(wr, req.Collection, qBytes)
+			})
+		}
+		writeCausalGetResp := func(qResp UpstreamResponse, readSource string) {
+			if qResp.Status == protocol.StatusNotFound {
+				if readSource != "" {
+					w.Header().Set("X-LunaDB-Read-Source", readSource)
+				}
+				writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+				return
+			}
+			if qResp.Status != protocol.StatusOk {
+				writeUpstreamStatusHTTP(w, qResp)
+				return
+			}
+			var env struct {
+				Results []bson.M `bson:"results"`
+			}
+			if len(qResp.Data) > 0 {
+				_ = bson.Unmarshal(qResp.Data, &env)
+			}
+			if readSource != "" {
+				w.Header().Set("X-LunaDB-Read-Source", readSource)
+			}
+			if len(env.Results) == 0 {
+				writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
+				return
+			}
+			writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": env.Results[0]})
+		}
 		if preferRep && repPool != nil {
 			if minLSN > 0 {
-				one := 1
-				qBytes, mErr := bson.Marshal(bson.M{
-					"filter":  bson.M{"field": globalconst.ID, "op": "=", "value": req.Key},
-					"limit":   one,
-					"min_lsn": minLSN,
-				})
-				if mErr == nil {
-					qResp, qErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
-						return protocol.WriteCollectionQueryCommand(wr, req.Collection, qBytes)
-					})
-					if !shouldFallbackReplicaReadToPrimary(qResp, qErr) {
-						if qErr != nil {
-							writeTransportErrHTTP(w, qErr)
-							return
-						}
-						if qResp.Status == protocol.StatusNotFound {
-							w.Header().Set("X-LunaDB-Read-Source", "replica")
-							writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
-							return
-						}
-						if qResp.Status != protocol.StatusOk {
-							writeUpstreamStatusHTTP(w, qResp)
-							return
-						}
-						var env struct {
-							Results []bson.M `bson:"results"`
-						}
-						if len(qResp.Data) > 0 {
-							_ = bson.Unmarshal(qResp.Data, &env)
-						}
-						w.Header().Set("X-LunaDB-Read-Source", "replica")
-						if len(env.Results) == 0 {
-							writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": false})
-							return
-						}
-						writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "found": true, "value": env.Results[0]})
+				qResp, qErr := execCausalGet(repPool)
+				if !shouldFallbackReplicaReadToPrimary(qResp, qErr) {
+					if qErr != nil {
+						writeTransportErrHTTP(w, qErr)
 						return
 					}
+					writeCausalGetResp(qResp, "replica")
+					return
 				}
 			} else {
 				repResp, repErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
@@ -1249,6 +1282,19 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			if primEpID != "" {
 				setMeteredEndpointID(w, primEpID)
 			}
+		}
+		if minLSN > 0 {
+			resp, err := execCausalGet(pool)
+			if err != nil {
+				writeTransportErrHTTP(w, err)
+				return
+			}
+			src := ""
+			if preferRep {
+				src = "primary"
+			}
+			writeCausalGetResp(resp, src)
+			return
 		}
 		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
@@ -1966,7 +2012,12 @@ func (g *Gateway) handleCollectionMGet(w http.ResponseWriter, r *http.Request, c
 //   - POST   /v1/collections/{collection}/rollups/{name}/query
 //   - PATCH  /v1/collections/{collection}/documents/{key} (and .../documents when upsert=true)
 func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/v1/collections/")
+	escapedPath := r.URL.EscapedPath()
+	if !strings.HasPrefix(escapedPath, "/v1/collections/") {
+		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "expected PATCH /v1/collections/{collection}/documents/{key} or POST /v1/collections/{collection}/mget", false)
+		return
+	}
+	rel := strings.TrimPrefix(escapedPath, "/v1/collections/")
 	parts := strings.SplitN(rel, "/", 4)
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "mget" {
 		colName, cErr := url.PathUnescape(parts[0])
@@ -2006,7 +2057,7 @@ func (g *Gateway) handleCollectionsREST(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Expected path: /v1/collections/{collection}/documents/{key} or /v1/collections/{collection}/documents
-	if len(parts) < 2 || parts[0] == "" || parts[1] != "documents" {
+	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] != "documents" {
 		writeErrorJSON(w, http.StatusNotFound, "ERR_NOT_FOUND", "expected PATCH /v1/collections/{collection}/documents/{key} or POST /v1/collections/{collection}/mget", false)
 		return
 	}
@@ -2171,7 +2222,7 @@ func (g *Gateway) handleCollectionRollupsREST(w http.ResponseWriter, r *http.Req
 		}
 		var qMap map[string]any
 		if r.Body != nil && r.ContentLength != 0 {
-			if dErr := g.decodeBody(r, &qMap); dErr != nil {
+			if dErr := g.decodeBody(r, &qMap); dErr != nil && !errors.Is(dErr, io.EOF) {
 				writeDecodeError(w, dErr, "invalid rollup query payload")
 				return
 			}

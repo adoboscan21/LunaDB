@@ -540,7 +540,10 @@ func planCompositeIndexScan(
 	var best *compositeIndexPlan
 
 	for _, spec := range specs {
-		if spec.State != store.IndexStateReady || len(spec.Fields) == 0 {
+		if spec.EffectiveType() != store.IndexTypeBTree {
+			continue
+		}
+		if (spec.State != "" && spec.State != store.IndexStateReady) || len(spec.Fields) == 0 {
 			continue
 		}
 		if forcedIndexName != "" && spec.Name != forcedIndexName {
@@ -959,6 +962,9 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 		}
 		s, nErr := engStorage.NewSnapshot(budget.ctx)
 		if nErr != nil {
+			if errors.Is(nErr, context.DeadlineExceeded) || errors.Is(nErr, context.Canceled) {
+				return nil, "", true, fmt.Errorf("%w: %v", store.ErrTimeout, nErr)
+			}
 			return nil, "", true, nErr
 		}
 		resSnap = s
@@ -980,7 +986,11 @@ func (h *ConnectionHandler) executeCompositeIndexPlan(
 			fetched[k] = cp
 			return nil
 		}); gErr != nil {
-			memErr = gErr
+			if errors.Is(gErr, context.DeadlineExceeded) || errors.Is(gErr, context.Canceled) {
+				memErr = fmt.Errorf("%w: %v", store.ErrTimeout, gErr)
+			} else {
+				memErr = gErr
+			}
 			done = true
 			pending = pending[:0]
 			return false

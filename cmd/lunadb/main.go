@@ -93,7 +93,7 @@ Data & Schema Commands (L4 TLS --uri or HTTP/2 Edge --edge-url):
   schema   pull|diff|apply           Declarative schema & B-Tree/BM25/HNSW index migrations (lunadb.schema.json)
   query                              Execute JSON/Hybrid BM25+Vector query (--read-preference, --min-lsn)
   mutate                             Apply atomic in-place update operators with optional CAS condition/upsert
-  mget                               Batch-fetch multiple documents by _id over a single snapshot
+  mget                               Batch-fetch multiple documents by _id (--read-preference, --min-lsn)
   rollup   create|list|delete|query  Manage native incremental materialized rollups
   explain                            Inspect cost-based & hybrid query execution plan
   watch                              Stream real-time Change Streams CDC events as NDJSON
@@ -106,7 +106,10 @@ func runMGetCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("mget", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var dbOpts dbConnectOptions
+	var readPref string
+	var minLSN uint64
 	bindDBFlags(fs, &dbOpts)
+	bindCausalReadFlags(fs, &readPref, &minLSN)
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -121,7 +124,7 @@ func runMGetCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 		return 1
 	}
 	defer db.Close()
-	docs, missing, err := db.GetMany(ctx, pos[0], pos[1:])
+	docs, missing, err := db.GetMany(ctx, pos[0], pos[1:], strings.TrimSpace(readPref), minLSN)
 	if err != nil {
 		fmt.Fprintf(stderr, "mget failed: %v\n", err)
 		return 1

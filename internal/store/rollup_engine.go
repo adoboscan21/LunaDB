@@ -429,10 +429,9 @@ func extractRollupGroupTuple(colID uint32, docID string, rawDoc []byte, groupBy 
 	for i, gf := range groupBy {
 		fVals, _, err := extractFieldValues(docID, raw, gf, false)
 		if err != nil || len(fVals) == 0 {
-			vals[i] = storage.IndexNull()
-		} else {
-			vals[i] = fVals[0]
+			return nil, false
 		}
+		vals[i] = fVals[0]
 	}
 	tup, _, ok := storage.EncodeCompositeTuple(vals, descFlags)
 	return tup, ok
@@ -720,12 +719,48 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 	// Phase 1: Register BUILDING rollup atomically in catalog & capture Snapshot.
 	unlockPhase1 := s.engine.LockAllStripes()
 	s.metaMu.Lock()
+	if s.dropped.Load() {
+		s.metaMu.Unlock()
+		unlockPhase1()
+		return RollupSpec{}, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 	for _, ex := range s.rollups {
 		if ex.Name == spec.Name {
 			s.metaMu.Unlock()
 			unlockPhase1()
 			cleanupOwnedIndexes()
 			return RollupSpec{}, fmt.Errorf("%w: rollup '%s' already exists on collection '%s'", ErrInvalidIndexField, spec.Name, s.colName)
+		}
+	}
+	// Re-verify all SupportIndexIDs still exist and are READY under metaMu, and claim unreferenced _rollup_<name>_* ownership.
+	if len(spec.SupportIndexIDs) > 0 {
+		supPrefix := fmt.Sprintf("_rollup_%s_", spec.Name)
+		ownedSet := make(map[string]struct{}, len(spec.OwnedSupportIndexes))
+		for _, own := range spec.OwnedSupportIndexes {
+			ownedSet[own] = struct{}{}
+		}
+		for field, supID := range spec.SupportIndexIDs {
+			var foundIdx *IndexSpec
+			for i := range s.indexes {
+				if s.indexes[i].ID == supID {
+					foundIdx = &s.indexes[i]
+					break
+				}
+			}
+			if foundIdx == nil || (foundIdx.State != "" && foundIdx.State != IndexStateReady) {
+				s.metaMu.Unlock()
+				unlockPhase1()
+				cleanupOwnedIndexes()
+				return RollupSpec{}, fmt.Errorf("%w: rollup support index for field '%s' (id %d) missing or not ready", ErrInvalidIndexField, field, supID)
+			}
+			if strings.HasPrefix(foundIdx.Name, supPrefix) {
+				if _, alreadyOwned := ownedSet[foundIdx.Name]; !alreadyOwned {
+					if _, inUse := s.hasSupportIndexRefLocked(foundIdx.ID); !inUse {
+						ownedSet[foundIdx.Name] = struct{}{}
+						spec.OwnedSupportIndexes = append(spec.OwnedSupportIndexes, foundIdx.Name)
+					}
+				}
+			}
 		}
 	}
 	if s.nextRollupID == 0 {
@@ -753,13 +788,19 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 		cleanupOwnedIndexes()
 		return RollupSpec{}, err
 	}
-	if err := tb1.Commit(ctx); err != nil {
+	if commitErr := tb1.Commit(ctx); commitErr != nil {
+		committed := tb1.CommittedLocally()
 		_ = tb1.Close()
-		s.rollups = s.rollups[:len(s.rollups)-1]
+		if !committed {
+			s.rollups = s.rollups[:len(s.rollups)-1]
+			s.metaMu.Unlock()
+			unlockPhase1()
+			cleanupOwnedIndexes()
+			return RollupSpec{}, commitErr
+		}
 		s.metaMu.Unlock()
 		unlockPhase1()
-		cleanupOwnedIndexes()
-		return RollupSpec{}, err
+		return RollupSpec{}, commitErr
 	}
 	_ = tb1.Close()
 	snap, snapErr := engStorage.NewSnapshot(ctx)
@@ -769,6 +810,11 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 	rollbackBuilding := func() {
 		unlockRoll := s.engine.LockAllStripes()
 		s.metaMu.Lock()
+		if s.dropped.Load() {
+			s.metaMu.Unlock()
+			unlockRoll()
+			return
+		}
 		filtered := make([]RollupSpec, 0, len(s.rollups))
 		for _, r := range s.rollups {
 			if r.ID != spec.ID {
@@ -820,6 +866,10 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 			docKeys[i] = storage.EncodeDocKey(s.colID, id)
 		}
 		unlock := s.engine.LockKeys(docKeys)
+		if s.dropped.Load() {
+			unlock()
+			return fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+		}
 		tb, bErr := s.engine.NewTrackedBatch(false)
 		if bErr != nil {
 			unlock()
@@ -905,6 +955,11 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 	// Phase 3: Remove temporary 'b' markers and mark rollup READY atomically.
 	unlockPhase3 := s.engine.LockAllStripes()
 	s.metaMu.Lock()
+	if s.dropped.Load() {
+		s.metaMu.Unlock()
+		unlockPhase3()
+		return RollupSpec{}, fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 	targetPos := -1
 	for i := range s.rollups {
 		if s.rollups[i].ID == spec.ID {
@@ -947,19 +1002,20 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 		rollbackBuilding()
 		return RollupSpec{}, err
 	}
-	if err := tb3.Commit(ctx); err != nil {
-		_ = tb3.Close()
+	commitErr := tb3.Commit(ctx)
+	committedLocally := tb3.CommittedLocally()
+	_ = tb3.Close()
+	if commitErr != nil && !committedLocally {
 		s.rollups[targetPos].State = prevState
 		s.metaMu.Unlock()
 		unlockPhase3()
 		rollbackBuilding()
-		return RollupSpec{}, err
+		return RollupSpec{}, commitErr
 	}
-	_ = tb3.Close()
 	s.metaMu.Unlock()
 	unlockPhase3()
 	s.engine.RefreshDiskBytes()
-	return spec, nil
+	return spec, commitErr
 }
 
 func (s *PebbleStore) DeleteRollup(name string) error {
@@ -974,6 +1030,11 @@ func (s *PebbleStore) DeleteRollup(name string) error {
 	ctx := context.Background()
 	unlockStripes := s.engine.LockAllStripes()
 	s.metaMu.Lock()
+	if s.dropped.Load() {
+		s.metaMu.Unlock()
+		unlockStripes()
+		return fmt.Errorf("%w: collection '%s' was dropped", ErrKeyNotFound, s.colName)
+	}
 
 	targetIdx := -1
 	for i, r := range s.rollups {
@@ -1063,13 +1124,14 @@ func (s *PebbleStore) DeleteRollup(name string) error {
 		unlockStripes()
 		return err
 	}
-	if err := tb.Commit(ctx); err != nil {
+	commitErr := tb.Commit(ctx)
+	if commitErr != nil && !tb.CommittedLocally() {
 		s.rollups = prevRollups
 		s.indexes = prevIndexes
 		_ = tb.Close()
 		s.metaMu.Unlock()
 		unlockStripes()
-		return err
+		return commitErr
 	}
 	for _, id := range droppedIdxIDs {
 		delete(s.statsByIdx, id)
@@ -1079,7 +1141,7 @@ func (s *PebbleStore) DeleteRollup(name string) error {
 	unlockStripes()
 
 	s.engine.RefreshDiskBytes()
-	return nil
+	return commitErr
 }
 
 func (s *PebbleStore) QueryRollup(ctx context.Context, name string) ([]bson.M, RollupSpec, error) {

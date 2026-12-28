@@ -61,6 +61,10 @@ func ParseDocumentBytes(raw []byte, opts Options) (map[string]any, string, error
 	if err := dec.Decode(&top); err != nil {
 		return nil, "", err
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, "", errors.New("extjson: unexpected trailing data after JSON document")
+	}
 	obj, ok := top.(map[string]any)
 	if !ok {
 		return nil, "", ErrInvalidDocument
@@ -89,7 +93,11 @@ func NormalizeDocumentMap(obj map[string]any, opts Options) (map[string]any, str
 		case int64:
 			docID = strconv.FormatInt(v, 10)
 		case float64:
-			if !math.IsNaN(v) && !math.IsInf(v, 0) && v == math.Trunc(v) {
+			const (
+				minInt64Float = -9223372036854775808.0 // -2^63 exact in float64
+				maxInt64Float = 9223372036854775808.0  // +2^63 exact in float64 (exclusive)
+			)
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v == math.Trunc(v) && v >= minInt64Float && v < maxInt64Float {
 				docID = strconv.FormatInt(int64(v), 10)
 			} else {
 				docID = strconv.FormatFloat(v, 'f', -1, 64)
@@ -251,7 +259,7 @@ func tryConvertExtJSONWrapper(m map[string]any, opts Options) (any, bool, error)
 			}
 			tVal, err1 := coerceInt64Value(tsMap["t"])
 			iVal, err2 := coerceInt64Value(tsMap["i"])
-			if err1 != nil || err2 != nil {
+			if err1 != nil || err2 != nil || tVal < 0 || tVal > math.MaxUint32 || iVal < 0 || iVal > math.MaxUint32 {
 				return nil, true, errors.New("extjson: invalid $timestamp fields")
 			}
 			return primitive.Timestamp{T: uint32(tVal), I: uint32(iVal)}, true, nil
@@ -472,27 +480,51 @@ func streamNDJSONLines(br *bufio.Reader, maxBytes int, opts Options, onDoc func(
 }
 
 func streamJSONArray(br *bufio.Reader, maxBytes int, opts Options, onDoc func(doc map[string]any, docID string) error) error {
-	dec := json.NewDecoder(br)
-	dec.UseNumber()
-	tok, err := dec.Token()
+	first, err := readNextNonSpaceByte(br)
 	if err != nil {
 		return err
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '[' {
+	if first != '[' {
 		return errors.New("extjson: expected '[' at start of json-array")
 	}
+
+	var elemBuf []byte
 	idx := 0
-	for dec.More() {
+	expectElem := false
+	for {
+		b, err := readNextNonSpaceByte(br)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("extjson: expected closing ']' at end of json-array")
+			}
+			return err
+		}
+		if b == ']' {
+			if expectElem {
+				return errors.New("extjson: trailing comma before ']' in json-array")
+			}
+			return nil
+		}
+		if idx > 0 && !expectElem {
+			if b != ',' {
+				return errors.New("extjson: expected ',' or ']' in json-array")
+			}
+			expectElem = true
+			continue
+		}
+		if err := br.UnreadByte(); err != nil {
+			return err
+		}
+		expectElem = false
 		idx++
-		var rawElem json.RawMessage
-		if err := dec.Decode(&rawElem); err != nil {
+		elemBuf, err = readBoundedJSONValue(br, elemBuf[:0], maxBytes)
+		if err != nil {
+			if errors.Is(err, ErrDocumentTooLarge) {
+				return fmt.Errorf("%w at array element %d (limit %d bytes)", ErrDocumentTooLarge, idx, maxBytes)
+			}
 			return fmt.Errorf("array element %d: %w", idx, err)
 		}
-		if len(rawElem) > maxBytes {
-			return fmt.Errorf("%w at array element %d (%d > %d bytes)", ErrDocumentTooLarge, idx, len(rawElem), maxBytes)
-		}
-		doc, docID, pErr := ParseDocumentBytes(rawElem, opts)
+		doc, docID, pErr := ParseDocumentBytes(elemBuf, opts)
 		if pErr != nil {
 			return fmt.Errorf("array element %d: %w", idx, pErr)
 		}
@@ -500,12 +532,111 @@ func streamJSONArray(br *bufio.Reader, maxBytes int, opts Options, onDoc func(do
 			return err
 		}
 	}
-	endTok, err := dec.Token()
+}
+
+func readNextNonSpaceByte(br *bufio.Reader) (byte, error) {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return b, nil
+		}
+	}
+}
+
+func readBoundedJSONValue(br *bufio.Reader, dst []byte, maxBytes int) ([]byte, error) {
+	appendBounded := func(b byte) error {
+		if len(dst) >= maxBytes {
+			return ErrDocumentTooLarge
+		}
+		dst = append(dst, b)
+		return nil
+	}
+	first, err := br.ReadByte()
 	if err != nil {
-		return err
+		return dst, err
 	}
-	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
-		return errors.New("extjson: expected closing ']' at end of json-array")
+	if first == ',' || first == ']' {
+		return dst, fmt.Errorf("unexpected '%c'", first)
 	}
-	return nil
+	if err := appendBounded(first); err != nil {
+		return dst, err
+	}
+
+	switch first {
+	case '{', '[':
+		depth := 1
+		inString := false
+		escaped := false
+		for depth > 0 {
+			b, err := br.ReadByte()
+			if err != nil {
+				return dst, err
+			}
+			if err := appendBounded(b); err != nil {
+				return dst, err
+			}
+			if inString {
+				if escaped {
+					escaped = false
+				} else if b == '\\' {
+					escaped = true
+				} else if b == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch b {
+			case '"':
+				inString = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+		return dst, nil
+
+	case '"':
+		escaped := false
+		for {
+			b, err := br.ReadByte()
+			if err != nil {
+				return dst, err
+			}
+			if err := appendBounded(b); err != nil {
+				return dst, err
+			}
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				return dst, nil
+			}
+		}
+
+	default:
+		for {
+			b, err := br.ReadByte()
+			if errors.Is(err, io.EOF) {
+				return dst, nil
+			}
+			if err != nil {
+				return dst, err
+			}
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ']' {
+				_ = br.UnreadByte()
+				return dst, nil
+			}
+			if err := appendBounded(b); err != nil {
+				return dst, err
+			}
+		}
+	}
 }

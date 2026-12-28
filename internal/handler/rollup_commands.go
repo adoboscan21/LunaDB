@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -57,11 +58,11 @@ func (h *ConnectionHandler) HandleRollupCreate(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", colName), nil)
 		return
 	}
-	colStore := h.CollectionManager.GetCollection(colName)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	created, cErr := colStore.CreateRollup(ctx, spec)
@@ -96,11 +97,12 @@ func (h *ConnectionHandler) handleRollupList(r io.Reader, conn net.Conn) {
 		h.writeResponse(conn, protocol.StatusUnauthorized, fmt.Sprintf("UNAUTHORIZED: You do not have read permission for collection '%s'", colName), nil)
 		return
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", colName), nil)
 		return
 	}
-	rollups := h.CollectionManager.GetCollection(colName).ListRollups()
+	rollups := colStore.ListRollups()
 	if rollups == nil {
 		rollups = []store.RollupSpec{}
 	}
@@ -137,11 +139,12 @@ func (h *ConnectionHandler) HandleRollupDelete(r io.Reader, conn net.Conn) {
 			return
 		}
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", colName), nil)
 		return
 	}
-	if err := h.CollectionManager.GetCollection(colName).DeleteRollup(rollupName); err != nil {
+	if err := colStore.DeleteRollup(rollupName); err != nil {
 		h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: Failed to delete rollup: %v", err), err)
 		return
 	}
@@ -173,6 +176,10 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 			h.writeResponse(conn, protocol.StatusBadRequest, fmt.Sprintf("Invalid rollup query BSON: %v", err), nil)
 			return
 		}
+	}
+	if err := validateReadPreference(req.ReadPreference); err != nil {
+		h.writeResponse(conn, protocol.StatusBadRequest, err.Error(), nil)
+		return
 	}
 	if req.Offset < 0 || (req.Limit != nil && *req.Limit < 0) {
 		h.writeResponse(conn, protocol.StatusBadRequest, "BAD REQUEST: offset and limit must be non-negative", nil)
@@ -215,18 +222,17 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 			}
 		}
 	}
-	if !h.CollectionManager.CollectionExists(colName) {
+	colStore, exists := h.CollectionManager.GetCollectionIfExists(colName)
+	if !exists {
 		h.writeResponse(conn, protocol.StatusNotFound, fmt.Sprintf("NOT FOUND: Collection '%s' does not exist", colName), nil)
 		return
 	}
-
-	colStore := h.CollectionManager.GetCollection(colName)
 	rows, _, qErr := colStore.QueryRollup(budget.ctx, rollupName)
 	if qErr != nil && req.MinLSN > 0 && errors.Is(qErr, store.ErrKeyNotFound) {
 		if eng := store.GetEngine(); eng != nil && eng.IsReplica() {
 			_ = h.CollectionManager.InitializeFromDisk()
-			if h.CollectionManager.CollectionExists(colName) {
-				colStore = h.CollectionManager.GetCollection(colName)
+			if cs, ok := h.CollectionManager.GetCollectionIfExists(colName); ok {
+				colStore = cs
 				rows, _, qErr = colStore.QueryRollup(budget.ctx, rollupName)
 			}
 		}
@@ -243,7 +249,16 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 		h.writeMappedStoreError(conn, status, fmt.Sprintf("ERROR: %v", qErr), qErr)
 		return
 	}
-	for _, row := range rows {
+	for i, row := range rows {
+		if i&255 == 0 {
+			if cErr := budget.CheckCtx(); cErr != nil {
+				h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", cErr), cErr)
+				return
+			}
+			if i > 0 {
+				runtime.Gosched()
+			}
+		}
 		if mErr := budget.AddMem(int64(64 + len(row)*48)); mErr != nil {
 			h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", mErr), mErr)
 			return
@@ -253,7 +268,16 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 	if len(req.Filter) > 0 {
 		filterEval := h.compileFilter(req.Filter)
 		filtered := make([]bson.M, 0, len(rows))
-		for _, row := range rows {
+		for i, row := range rows {
+			if i&255 == 0 {
+				if cErr := budget.CheckCtx(); cErr != nil {
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", cErr), cErr)
+					return
+				}
+				if i > 0 {
+					runtime.Gosched()
+				}
+			}
 			okF, fErr := evalHavingOnRow(filterEval, row)
 			if fErr != nil {
 				h.writeResponse(conn, protocol.StatusError, "Failed to filter rollup rows", nil)
@@ -268,7 +292,16 @@ func (h *ConnectionHandler) handleRollupQuery(r io.Reader, conn net.Conn) {
 	if len(req.Having) > 0 {
 		havingEval := h.compileFilter(req.Having)
 		filtered := make([]bson.M, 0, len(rows))
-		for _, row := range rows {
+		for i, row := range rows {
+			if i&255 == 0 {
+				if cErr := budget.CheckCtx(); cErr != nil {
+					h.writeMappedStoreError(conn, protocol.StatusError, fmt.Sprintf("ERROR: %v", cErr), cErr)
+					return
+				}
+				if i > 0 {
+					runtime.Gosched()
+				}
+			}
 			okH, hErr := evalHavingOnRow(havingEval, row)
 			if hErr != nil {
 				h.writeResponse(conn, protocol.StatusError, "Failed to evaluate rollup having", nil)

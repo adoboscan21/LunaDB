@@ -527,7 +527,18 @@ func (e *Engine) IsReplica() bool {
 }
 
 func (e *Engine) SetRole(role NodeRole) {
+	e.mu.Lock()
+	e.opts.Role = role
+	e.mu.Unlock()
 	e.role.Store(role)
+}
+
+// Options returns a snapshot copy of the Engine's configuration options safely under e.mu.
+func (e *Engine) Options() EngineOptions {
+	e.mu.RLock()
+	cp := e.opts
+	e.mu.RUnlock()
+	return cp
 }
 
 func (e *Engine) LastLSN() uint64 {
@@ -774,6 +785,9 @@ func (e *Engine) Term() uint64 {
 
 // SetLeaseRequired enables or disables mandatory HA primary lease verification.
 func (e *Engine) SetLeaseRequired(req bool) {
+	e.mu.Lock()
+	e.opts.LeaseRequired = req
+	e.mu.Unlock()
 	e.leaseRequired.Store(req)
 }
 
@@ -801,6 +815,8 @@ func (e *Engine) RenewLease(term uint64, leaseID string, ttl time.Duration) erro
 	if !e.open.Load() {
 		return ErrEngineClosed
 	}
+	e.leaseMu.Lock()
+	defer e.leaseMu.Unlock()
 	curTerm := e.Term()
 	if term < curTerm {
 		return fmt.Errorf("stale lease term %d < current term %d", term, curTerm)
@@ -815,13 +831,11 @@ func (e *Engine) RenewLease(term uint64, leaseID string, ttl time.Duration) erro
 		}
 	}
 	effTTL := effectivePrimaryLeaseTTL(ttl)
-	e.leaseMu.Lock()
 	e.lease = leaseState{
 		term:      term,
 		leaseID:   leaseID,
 		expiresAt: time.Now().Add(effTTL),
 	}
-	e.leaseMu.Unlock()
 	e.hadValidLease.Store(true)
 	e.fenceSweepDone.Store(false)
 	return nil
@@ -833,19 +847,22 @@ func (e *Engine) Promote(newTerm uint64, leaseID string, leaseTTL time.Duration)
 	if !e.open.Load() {
 		return ErrEngineClosed
 	}
+	e.leaseMu.Lock()
 	curTerm := e.Term()
 	if newTerm <= curTerm {
+		e.leaseMu.Unlock()
 		return fmt.Errorf("promote requires new_term (%d) > current term (%d)", newTerm, curTerm)
 	}
 	s, err := e.Storage()
 	if err != nil {
+		e.leaseMu.Unlock()
 		return err
 	}
 	if err := s.UpdateTerm(newTerm); err != nil {
+		e.leaseMu.Unlock()
 		return err
 	}
 	effTTL := effectivePrimaryLeaseTTL(leaseTTL)
-	e.leaseMu.Lock()
 	e.lease = leaseState{
 		term:      newTerm,
 		leaseID:   leaseID,
@@ -1399,9 +1416,10 @@ func (e *Engine) CommitLogSize() int64 {
 type TrackedBatch struct {
 	engine        *Engine
 	batch         storage.WriteBatch
-	track         bool
-	skipFencing   bool
-	replOps       []ReplOp
+	track               bool
+	skipFencing         bool
+	committedLocally    bool
+	replOps             []ReplOp
 	assignedLSN   uint64
 	pendingMerges       map[string][]int64
 	pendingRollupMerges map[string]*rollupMergeState
@@ -1763,6 +1781,10 @@ func (tb *TrackedBatch) RecordCDCMeta(docKey []byte, isUpdate bool, diff *Update
 // AssignedLSN returns the durable replication LSN assigned when this batch committed (or engine LastLSN if non-tracked).
 func (tb *TrackedBatch) AssignedLSN() uint64 { return tb.assignedLSN }
 
+// CommittedLocally reports whether this batch was durably committed to local Pebble storage,
+// even if a post-commit replication hook subsequently returned an error.
+func (tb *TrackedBatch) CommittedLocally() bool { return tb != nil && tb.committedLocally }
+
 // Commit commits the batch atomically with Pebble SyncDurable.
 // When replication/PITR is enabled, LSN + PrevCRC32C assignment and durable Pebble commit are serialized
 // so failed commits never advance lastLSN, corrupt PrevCRC32C, or leave LSN gaps.
@@ -1815,6 +1837,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		curLSN := tb.engine.lastLSN.Load()
 		tb.engine.ckptMu.RUnlock()
 		tb.assignedLSN = curLSN
+		tb.committedLocally = true
 		tb.engine.addLiveWriteDelta(estBytes)
 		return nil
 	}
@@ -1886,6 +1909,7 @@ func (tb *TrackedBatch) Commit(ctx context.Context) error {
 		tb.engine.ckptMu.RUnlock()
 		return err
 	}
+	tb.committedLocally = true
 	for {
 		cur := tb.engine.lastLSN.Load()
 		if lsn <= cur || tb.engine.lastLSN.CompareAndSwap(cur, lsn) {

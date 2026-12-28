@@ -798,6 +798,17 @@ func ScrubEngineBijectiveIntegrity(ctx context.Context, eng *Engine) (*ScrubRepo
 				rep.addViolation("HNSW nodeID %d >= nextNodeID %d colID=%d idxID=%d", nodeID, vp.meta.nextNodeID, pair.colID, pair.idxID)
 			}
 		}
+		if vp.hasMeta {
+			if vp.meta.activeCount > 0 {
+				if vp.meta.entryNodeID == 0 {
+					rep.addViolation("HNSW meta entryNodeID is 0 with activeCount=%d colID=%d idxID=%d", vp.meta.activeCount, pair.colID, pair.idxID)
+				} else if _, live := vp.nodeToDoc[vp.meta.entryNodeID]; !live {
+					rep.addViolation("HNSW meta entryNodeID=%d is not live in nodeToDoc colID=%d idxID=%d", vp.meta.entryNodeID, pair.colID, pair.idxID)
+				}
+			} else if vp.meta.entryNodeID != 0 {
+				rep.addViolation("HNSW meta entryNodeID=%d must be 0 when activeCount=0 colID=%d idxID=%d", vp.meta.entryNodeID, pair.colID, pair.idxID)
+			}
+		}
 		for nodeID, layers := range vp.graphLayers {
 			docID, active := vp.nodeToDoc[nodeID]
 			if !active {

@@ -236,12 +236,17 @@ func (c *vecPageCache) Put(key, val []byte, commitSeq uint64) {
 }
 
 func (c *vecPageCache) PutOwnedString(keyStr string, ownedVal []byte, commitSeq uint64) {
-	c.putOwnedStringInternal(keyStr, ownedVal, commitSeq, false, 0)
+	c.putOwnedStringInternal(keyStr, ownedVal, commitSeq, false, 0, false, 0)
 }
 
 // PutIfGen inserts ownedVal iff the shard's invalidation generation still equals expectedGen.
 func (c *vecPageCache) PutIfGen(keyStr string, ownedVal []byte, commitSeq, expectedGen uint64) {
-	c.putOwnedStringInternal(keyStr, ownedVal, commitSeq, true, expectedGen)
+	c.putOwnedStringInternal(keyStr, ownedVal, commitSeq, true, expectedGen, false, 0)
+}
+
+// PutIfGlobalGen inserts ownedVal iff no vector cache writes are in flight and globalWriteGen still equals expectedGlobalGen.
+func (c *vecPageCache) PutIfGlobalGen(keyStr string, ownedVal []byte, commitSeq, expectedGlobalGen uint64) {
+	c.putOwnedStringInternal(keyStr, ownedVal, commitSeq, false, 0, true, expectedGlobalGen)
 }
 
 func (c *vecPageCache) subtractEntryLocked(sh *vecCacheShard, key string, e vecCacheEntry) {
@@ -279,7 +284,7 @@ func (c *vecPageCache) evictByTagLocked(sh *vecCacheShard, tag byte, limitBytes 
 	}
 }
 
-func (c *vecPageCache) putOwnedStringInternal(keyStr string, ownedVal []byte, commitSeq uint64, checkGen bool, expectedGen uint64) {
+func (c *vecPageCache) putOwnedStringInternal(keyStr string, ownedVal []byte, commitSeq uint64, checkGen bool, expectedGen uint64, checkGlobalGen bool, expectedGlobalGen uint64) {
 	if c == nil || c.closed.Load() || !isCacheableVecTagStr(keyStr) {
 		return
 	}
@@ -304,7 +309,9 @@ func (c *vecPageCache) putOwnedStringInternal(keyStr string, ownedVal []byte, co
 	idxID := binary.BigEndian.Uint32([]byte{keyStr[5], keyStr[6], keyStr[7], keyStr[8]})
 
 	sh.mu.Lock()
-	if c.closed.Load() || (checkGen && sh.gen.Load() != expectedGen) {
+	if c.closed.Load() ||
+		(checkGen && sh.gen.Load() != expectedGen) ||
+		(checkGlobalGen && (c.inFlightWrites.Load() != 0 || c.globalWriteGen.Load() != expectedGlobalGen)) {
 		sh.mu.Unlock()
 		return
 	}
@@ -498,21 +505,23 @@ func parseExactVectorCollectionRange(start, end []byte) (colID uint32, ok bool) 
 
 // vecSnapCachedView wraps a point-in-time Pebble Snapshot with MVCC-safe reads from vecPageCache (commitSeq <= readSeq).
 type vecSnapCachedView struct {
-	store   *PebbleStore
-	snap    storage.Snapshot
-	cache   *vecPageCache
-	readSeq uint64
+	store         *PebbleStore
+	snap          storage.Snapshot
+	cache         *vecPageCache
+	readSeq       uint64
+	snapGlobalGen uint64
 }
 
-func (s *PebbleStore) newVecSnapView(snap storage.Snapshot, readSeq uint64, bypassCache bool) vecViewSource {
+func (s *PebbleStore) newVecSnapView(snap storage.Snapshot, readSeq uint64, bypassCache bool, snapGlobalGen uint64) vecViewSource {
 	if bypassCache || s == nil || s.engine == nil || s.engine.vecCache == nil {
 		return snap
 	}
 	return &vecSnapCachedView{
-		store:   s,
-		snap:    snap,
-		cache:   s.engine.vecCache,
-		readSeq: readSeq,
+		store:         s,
+		snap:          snap,
+		cache:         s.engine.vecCache,
+		readSeq:       readSeq,
+		snapGlobalGen: snapGlobalGen,
 	}
 }
 
@@ -522,12 +531,10 @@ func (v *vecSnapCachedView) View(ctx context.Context, key []byte, fn func(val []
 	}
 	var maxVal int
 	var canFill bool
-	var genBefore uint64
 	if isCacheableVecTag(key) {
 		maxVal = maxVecValBytesForTag(key[9])
-		if maxVal > 0 && v.readSeq > 0 && v.cache.InFlightWrites() == 0 {
+		if maxVal > 0 && v.readSeq > 0 && v.cache.InFlightWrites() == 0 && v.cache.GlobalWriteGen() == v.snapGlobalGen {
 			canFill = true
-			genBefore = v.cache.ShardGen(key)
 		}
 	}
 	var fillCopy []byte
@@ -543,10 +550,10 @@ func (v *vecSnapCachedView) View(ctx context.Context, key []byte, fn func(val []
 	if err != nil || !found {
 		return false, err
 	}
-	// Populate cache strictly via generation check + InFlightWrites == 0 + no newer sequence published
-	// so concurrent mutations or older MVCC snapshots can never poison committed entries.
-	if fillCopy != nil && v.cache.InFlightWrites() == 0 && v.readSeq+1 >= v.store.engine.nextSeq.Load() {
-		v.cache.PutIfGen(string(key), fillCopy, v.readSeq, genBefore)
+	// Populate cache strictly via globalWriteGen check + InFlightWrites == 0 + no newer sequence published
+	// so concurrent mutations, replica applies, drops, or older MVCC snapshots can never poison committed entries.
+	if fillCopy != nil && v.cache.InFlightWrites() == 0 && v.readSeq >= v.store.engine.nextSeq.Load() {
+		v.cache.PutIfGlobalGen(string(key), fillCopy, v.readSeq, v.snapGlobalGen)
 	}
 	return true, fnErr
 }

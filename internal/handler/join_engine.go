@@ -276,14 +276,13 @@ func (h *ConnectionHandler) executeLookupsDepth(
 		if len(parentDocs) == 0 {
 			continue
 		}
-		if !h.CollectionManager.CollectionExists(lookupSpec.FromCollection) {
+		foreignColStore, exists := h.CollectionManager.GetCollectionIfExists(lookupSpec.FromCollection)
+		if !exists {
 			for i := range parentDocs {
 				parentDocs[i][lookupSpec.As] = []bson.M{}
 			}
 			continue
 		}
-
-		foreignColStore := h.CollectionManager.GetCollection(lookupSpec.FromCollection)
 		tokenToSampleVal := make(map[string]any)
 		docTokens := make([][]string, len(parentDocs))
 
@@ -396,7 +395,18 @@ func (h *ConnectionHandler) executeLookupsDepth(
 			}
 
 			joined := make([]bson.M, 0, len(matchedRaw))
-			for _, rawDoc := range matchedRaw {
+			for j, rawDoc := range matchedRaw {
+				if j&255 == 0 {
+					if err := budget.CheckCtx(); err != nil {
+						return err
+					}
+					if j > 0 {
+						runtime.Gosched()
+					}
+				}
+				if err := budget.AddMem(int64(len(rawDoc)*2 + 128)); err != nil {
+					return err
+				}
 				if !hasNested && len(lookupSpec.Projection) > 0 {
 					joined = append(joined, projectRawDocToMap(rawDoc, lookupSpec.Projection, parsedProj, extractRawDocID(rawDoc)))
 					continue
@@ -817,12 +827,13 @@ func (h *ConnectionHandler) buildJoinExplainPlans(lookups []LookupClause, depth 
 		if lk.ForeignField == globalconst.ID {
 			strategy = "Batched Index Join"
 			indexUsed = globalconst.ID
-		} else if h.CollectionManager != nil && h.CollectionManager.CollectionExists(lk.FromCollection) {
-			foreignCol := h.CollectionManager.GetCollection(lk.FromCollection)
-			if spec, ok := foreignCol.GetIndexByField(lk.ForeignField); ok && len(spec.PartialFilter) == 0 {
-				strategy = "Batched Index Join"
-				indexUsed = spec.Name
-				covering = isLookupCoveringIndex(h, foreignCol, spec, lk)
+		} else if h.CollectionManager != nil {
+			if foreignCol, exists := h.CollectionManager.GetCollectionIfExists(lk.FromCollection); exists {
+				if spec, ok := foreignCol.GetIndexByField(lk.ForeignField); ok && len(spec.PartialFilter) == 0 {
+					strategy = "Batched Index Join"
+					indexUsed = spec.Name
+					covering = isLookupCoveringIndex(h, foreignCol, spec, lk)
+				}
 			}
 		}
 
