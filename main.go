@@ -154,16 +154,19 @@ type Server struct {
 	tm             *store.TransactionManager
 	replMu         sync.RWMutex
 	replStreamer   func(conn net.Conn, fromLSN uint64, replicaID string) error
-	listener       net.Listener
-	tlsConfig      *tls.Config
-	trustedProxies []*net.IPNet
-	sem            chan struct{}
-	connsMu        sync.Mutex
-	activeConn     map[net.Conn]struct{}
-	replConn       map[net.Conn]struct{}
-	connWG         sync.WaitGroup
-	closing        atomic.Bool
-	acceptDone     chan struct{}
+	listener        net.Listener
+	proxyListener   net.Listener
+	proxySocketPath string
+	tlsConfig       *tls.Config
+	trustedProxies  []*net.IPNet
+	sem             chan struct{}
+	connsMu         sync.Mutex
+	activeConn      map[net.Conn]struct{}
+	replConn        map[net.Conn]struct{}
+	connWG          sync.WaitGroup
+	closing         atomic.Bool
+	acceptDone      chan struct{}
+	proxyAcceptDone chan struct{}
 }
 
 // NewServer creates a bounded TCP/TLS server with active connection tracking and non-blocking admission.
@@ -205,73 +208,88 @@ func (s *Server) getReplStreamer() func(conn net.Conn, fromLSN uint64, replicaID
 	return fn
 }
 
-// Start runs the resilient accept loop with zero head-of-line blocking under saturation.
-func (s *Server) Start() {
-	go func() {
-		defer close(s.acceptDone)
-		var tempDelay time.Duration
-
-		for {
-			conn, err := s.listener.Accept()
-			if err != nil {
-				if s.closing.Load() || errors.Is(err, net.ErrClosed) {
-					slog.Info("Network listener closed, stopping connection acceptance.")
-					return
-				}
-				if tempDelay == 0 {
-					tempDelay = 5 * time.Millisecond
-				} else {
-					tempDelay *= 2
-					if tempDelay > 500*time.Millisecond {
-						tempDelay = 500 * time.Millisecond
-					}
-				}
-				slog.Warn("Transient error accepting connection, retrying...", "error", err, "retry_in", tempDelay)
-				time.Sleep(tempDelay)
-				continue
-			}
-			tempDelay = 0
-
-			// Dynamic runtime MaxConns quota admission check (hot-reloadable via /admin/quota).
-			if eng := store.GetEngine(); eng != nil {
-				if q := eng.GetQuota(); q.MaxConns > 0 {
-					s.connsMu.Lock()
-					curConns := len(s.activeConn)
-					s.connsMu.Unlock()
-					if curConns >= q.MaxConns {
-						slog.Warn("Rejecting connection: dynamic /admin/quota max_conns reached", "max_conns", q.MaxConns, "remote_addr", conn.RemoteAddr())
-						_ = conn.Close()
-						continue
-					}
-				}
-			}
-
-			// Non-blocking concurrency admission: reject overflow immediately instead of stalling Accept()!
-			select {
-			case s.sem <- struct{}{}:
-			default:
-				slog.Warn("Rejecting connection: max concurrent connections reached", "remote_addr", conn.RemoteAddr())
-				_ = conn.Close()
-				continue
-			}
-
-			if s.closing.Load() {
-				<-s.sem
-				_ = conn.Close()
-				return
-			}
-
-			s.connsMu.Lock()
-			s.activeConn[conn] = struct{}{}
-			s.connsMu.Unlock()
-
-			s.connWG.Add(1)
-			go s.serveConn(conn)
-		}
-	}()
+// SetProxySocketListener attaches an optional dedicated Unix Domain Socket listener that unconditionally
+// requires PROXY protocol v2 before TLS (keeping the primary TCP listener purely direct TLS for LAN clients).
+func (s *Server) SetProxySocketListener(ln net.Listener, path string) {
+	s.proxyListener = ln
+	s.proxySocketPath = path
+	if ln != nil {
+		s.proxyAcceptDone = make(chan struct{})
+	}
 }
 
-func (s *Server) serveConn(rawConn net.Conn) {
+func (s *Server) acceptLoop(ln net.Listener, done chan struct{}, forceProxyV2 bool) {
+	defer close(done)
+	var tempDelay time.Duration
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if s.closing.Load() || errors.Is(err, net.ErrClosed) {
+				slog.Info("Network listener closed, stopping connection acceptance.", "force_proxy_v2", forceProxyV2)
+				return
+			}
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay *= 2
+				if tempDelay > 500*time.Millisecond {
+					tempDelay = 500 * time.Millisecond
+				}
+			}
+			slog.Warn("Transient error accepting connection, retrying...", "error", err, "retry_in", tempDelay)
+			time.Sleep(tempDelay)
+			continue
+		}
+		tempDelay = 0
+
+		// Dynamic runtime MaxConns quota admission check (hot-reloadable via /admin/quota).
+		if eng := store.GetEngine(); eng != nil {
+			if q := eng.GetQuota(); q.MaxConns > 0 {
+				s.connsMu.Lock()
+				curConns := len(s.activeConn)
+				s.connsMu.Unlock()
+				if curConns >= q.MaxConns {
+					slog.Warn("Rejecting connection: dynamic /admin/quota max_conns reached", "max_conns", q.MaxConns, "remote_addr", conn.RemoteAddr())
+					_ = conn.Close()
+					continue
+				}
+			}
+		}
+
+		// Non-blocking concurrency admission: reject overflow immediately instead of stalling Accept()!
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			slog.Warn("Rejecting connection: max concurrent connections reached", "remote_addr", conn.RemoteAddr())
+			_ = conn.Close()
+			continue
+		}
+
+		if s.closing.Load() {
+			<-s.sem
+			_ = conn.Close()
+			return
+		}
+
+		s.connsMu.Lock()
+		s.activeConn[conn] = struct{}{}
+		s.connsMu.Unlock()
+
+		s.connWG.Add(1)
+		go s.serveConn(conn, forceProxyV2)
+	}
+}
+
+// Start runs the resilient accept loop(s) with zero head-of-line blocking under saturation.
+func (s *Server) Start() {
+	go s.acceptLoop(s.listener, s.acceptDone, false)
+	if s.proxyListener != nil && s.proxyAcceptDone != nil {
+		go s.acceptLoop(s.proxyListener, s.proxyAcceptDone, true)
+	}
+}
+
+func (s *Server) serveConn(rawConn net.Conn, forceProxyV2 bool) {
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.activeConn, rawConn)
@@ -293,8 +311,18 @@ func (s *Server) serveConn(rawConn net.Conn) {
 	// Meter physical TCP bytes in/out before TLS wrapping.
 	conn := obs.WrapCountingConn(rawConn)
 
-	// Optional PROXY protocol v2 parsing BEFORE TLS handshake (only when peer IP is in LUNADB_TRUSTED_PROXY_CIDRS).
-	if len(s.trustedProxies) > 0 {
+	// PROXY protocol v2 parsing BEFORE TLS handshake:
+	//   - forceProxyV2 (dedicated LUNADB_PROXY_SOCKET UDS): ALWAYS mandatory fail-closed.
+	//   - TCP listener: selective strictly for peer IPs matching LUNADB_TRUSTED_PROXY_CIDRS.
+	if forceProxyV2 {
+		wrapped, pErr := proxyproto.ReadAndWrapMandatory(conn, proxyproto.DefaultReadTimeout)
+		if pErr != nil {
+			slog.Warn("Mandatory UDS PROXY protocol v2 handshake rejected (fail-closed)", "peer_addr", rawConn.RemoteAddr(), "error", pErr)
+			_ = rawConn.Close()
+			return
+		}
+		conn = wrapped
+	} else if len(s.trustedProxies) > 0 {
 		wrapped, pErr := proxyproto.ReadAndWrap(conn, s.trustedProxies, proxyproto.DefaultReadTimeout)
 		if pErr != nil {
 			slog.Warn("PROXY protocol v2 handshake rejected (fail-closed)", "peer_addr", rawConn.RemoteAddr(), "error", pErr)
@@ -425,7 +453,18 @@ func (s *Server) disconnectClients(drainTimeout time.Duration, preserveRepl bool
 func (s *Server) CloseListenerAndDrainClients() error {
 	s.closing.Store(true)
 	closeErr := s.listener.Close()
+	if s.proxyListener != nil {
+		if pErr := s.proxyListener.Close(); pErr != nil && closeErr == nil {
+			closeErr = pErr
+		}
+	}
 	<-s.acceptDone
+	if s.proxyAcceptDone != nil {
+		<-s.proxyAcceptDone
+	}
+	if s.proxySocketPath != "" {
+		_ = os.Remove(s.proxySocketPath)
+	}
 
 	timeout := s.cfg.ShutdownTimeout
 	if timeout <= 0 {
@@ -630,7 +669,7 @@ func main() {
 		AddSource: true,
 		Level:     cfg.LogLevel,
 	})))
-	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "log_dir", logDir, "version", "3.2.0")
+	slog.Info("Logger configured successfully", "level", cfg.LogLevel.String(), "log_dir", logDir, "version", "3.3.0")
 
 	trustedCIDRs, err := proxyproto.ParseTrustedCIDRs(cfg.TrustedProxyCIDRs)
 	if err != nil {
@@ -673,7 +712,10 @@ func main() {
 
 	replMgr := repl.NewManager(cfg.ReplSyncMode, cfg.ReplSyncTimeout, cfg.WALArchiveDir)
 	_ = replMgr.SetReplPolicy(cfg.ReplSyncMode, cfg.ReplMinSyncReplicas, cfg.ReplSyncTimeout)
-	replMgr.SetHotWindowRecords(cfg.ReplHotWindowRecords)
+	replMgr.SetHotWindowPolicy(cfg.ReplHotWindowRecords, cfg.ReplHotWindowMaxMB<<20)
+	replMgr.SetSnapshotMaxMBps(cfg.ReplSnapshotMaxMBps)
+	replMgr.SetWALArchiveMaxBytes(cfg.WALArchiveMaxMB << 20)
+	replMgr.SetReplicaWALArchive(cfg.ReplicaWALArchive)
 	replMgr.ConfigureObjectStore(s3Client, encKey, cfg.WALRetentionHours)
 	defer replMgr.Close()
 
@@ -815,15 +857,24 @@ func main() {
 	var stoppedReplicaCfg *repl.ReplicaClientConfig
 	var stoppedReplicaMinTerm uint64
 	if store.NodeRole(cfg.Role) == store.RoleReplica {
+		if cfg.ReplicaWALArchive {
+			if eng := store.GetEngine(); eng != nil {
+				eng.SetReplicaWALArchive(true)
+			}
+			if cfg.WALArchiveDir != "" || s3Client != nil {
+				replMgr.StartPITRArchiver(2 * time.Second)
+			}
+		}
 		if cfg.PrimaryAddr != "" {
 			replicaClient = repl.NewReplicaClient(repl.ReplicaClientConfig{
-				PrimaryAddr:        cfg.PrimaryAddr,
-				Username:           cfg.ReplUser,
-				Password:           cfg.ReplPassword,
-				CertPath:           cfg.ReplCertPath,
-				ServerName:         cfg.ReplServerName,
-				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
-				OnAuthInvalidated:  handler.SyncReplicaAuthState,
+				PrimaryAddr:         cfg.PrimaryAddr,
+				Username:            cfg.ReplUser,
+				Password:            cfg.ReplPassword,
+				CertPath:            cfg.ReplCertPath,
+				ServerName:          cfg.ReplServerName,
+				InsecureSkipVerify:  cfg.ReplInsecureSkipVerify,
+				MaxReconnectBackoff: cfg.ReplMaxBackoff,
+				OnAuthInvalidated:   handler.SyncReplicaAuthState,
 			}, collectionManager)
 		} else {
 			slog.Warn("Node started in replica role without LUNADB_PRIMARY_ADDR configured")
@@ -873,6 +924,25 @@ func main() {
 
 	srv := NewServer(cfg, collectionManager, transactionManager, rawListener)
 	srv.SetTLSAndProxy(tlsConfig, trustedCIDRs)
+	if sockPath := strings.TrimSpace(cfg.ProxySocket); sockPath != "" {
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0750); err != nil {
+			slog.Error("Fatal error creating LUNADB_PROXY_SOCKET parent dir", "socket", sockPath, "error", err)
+			os.Exit(1)
+		}
+		_ = os.Remove(sockPath)
+		proxyLn, pErr := net.Listen("unix", sockPath)
+		if pErr != nil {
+			slog.Error("Fatal error listening on LUNADB_PROXY_SOCKET", "socket", sockPath, "error", pErr)
+			os.Exit(1)
+		}
+		if cErr := os.Chmod(sockPath, 0660); cErr != nil {
+			_ = proxyLn.Close()
+			slog.Error("Fatal error chmod 0660 LUNADB_PROXY_SOCKET", "socket", sockPath, "error", cErr)
+			os.Exit(1)
+		}
+		srv.SetProxySocketListener(proxyLn, sockPath)
+		slog.Info("Dedicated PROXY protocol v2 Unix socket listening", "socket", sockPath)
+	}
 	if store.NodeRole(cfg.Role) == store.RolePrimary {
 		srv.SetReplStreamer(replMgr.ServeReplStream)
 	}
@@ -947,6 +1017,8 @@ func main() {
 				SyncMode:        snap.SyncMode,
 				MinSyncReplicas: snap.MinSyncReplicas,
 				SyncTimeoutMs:   snap.SyncTimeoutMs,
+				HotWindowMaxMB:  snap.HotWindowMaxMB,
+				SnapshotMaxMBps: snap.SnapshotMaxMBps,
 				PrimaryLSN:      snap.PrimaryLSN,
 				Term:            snap.Term,
 				QuorumHealthy:   snap.QuorumHealthy,
@@ -973,6 +1045,15 @@ func main() {
 		SetReplPolicy: func(syncMode string, minSync int, timeoutMs int64) error {
 			return replMgr.SetReplPolicy(syncMode, minSync, time.Duration(timeoutMs)*time.Millisecond)
 		},
+		SetReplTuning: func(hotWindowMaxMB, snapshotMaxMBps *int64) error {
+			if hotWindowMaxMB != nil {
+				replMgr.SetHotWindowMaxMB(*hotWindowMaxMB)
+			}
+			if snapshotMaxMBps != nil {
+				replMgr.SetSnapshotMaxMBps(*snapshotMaxMBps)
+			}
+			return nil
+		},
 		GetReplicaSelfLag: func() (uint64, float64) {
 			replicaMu.Lock()
 			rc := replicaClient
@@ -990,14 +1071,15 @@ func main() {
 				return replicaClient.Repoint(primaryAddr, primaryCAPEM, serverName, minTerm)
 			}
 			rcCfg := repl.ReplicaClientConfig{
-				PrimaryAddr:        primaryAddr,
-				Username:           cfg.ReplUser,
-				Password:           cfg.ReplPassword,
-				CertPath:           cfg.ReplCertPath,
-				CertPEM:            primaryCAPEM,
-				ServerName:         serverName,
-				InsecureSkipVerify: cfg.ReplInsecureSkipVerify,
-				OnAuthInvalidated:  handler.SyncReplicaAuthState,
+				PrimaryAddr:         primaryAddr,
+				Username:            cfg.ReplUser,
+				Password:            cfg.ReplPassword,
+				CertPath:            cfg.ReplCertPath,
+				CertPEM:             primaryCAPEM,
+				ServerName:          serverName,
+				InsecureSkipVerify:  cfg.ReplInsecureSkipVerify,
+				MaxReconnectBackoff: cfg.ReplMaxBackoff,
+				OnAuthInvalidated:   handler.SyncReplicaAuthState,
 			}
 			if rcCfg.ServerName == "" && primaryAddr == cfg.PrimaryAddr {
 				rcCfg.ServerName = cfg.ReplServerName
@@ -1118,7 +1200,7 @@ func main() {
 	// --- 7. Graceful Shutdown ---
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	fmt.Printf("LunaDB v3.2.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
+	fmt.Printf("LunaDB v3.3.0 (Pebble LSM + MVCC SI, role=%s) ready on %s!\n", cfg.Role, cfg.Port)
 	<-sigChan
 
 	slog.Info("Termination signal received. Starting graceful shutdown...")

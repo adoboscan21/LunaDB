@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -34,10 +35,11 @@ type ReplicaClientConfig struct {
 	ReplicaID          string
 	CertPath           string
 	CertPEM            string
-	ServerName         string
-	InsecureSkipVerify bool
-	UsePlainTCP        bool // Only for local loopback unit/chaos tests without TLS
-	OnAuthInvalidated  func()
+	ServerName          string
+	InsecureSkipVerify  bool
+	UsePlainTCP         bool          // Only for local loopback unit/chaos tests without TLS
+	MaxReconnectBackoff time.Duration // Bounded exponential backoff cap (default 5s; e.g. 15-30s for WAN)
+	OnAuthInvalidated   func()
 }
 
 // ReplicaClient pulls snapshots and live WAL records continuously from the primary node.
@@ -55,6 +57,7 @@ type ReplicaClient struct {
 	wg              sync.WaitGroup
 	connMu          sync.Mutex
 	activeConn      net.Conn
+	dialCancel      context.CancelFunc
 }
 
 // NewReplicaClient creates a streaming WAL consumer for a read-only replica node.
@@ -114,8 +117,12 @@ func (rc *ReplicaClient) Repoint(primaryAddr, certPEM, serverName string, minTer
 		rc.minTerm = minTerm
 	}
 	conn := rc.activeConn
+	dCancel := rc.dialCancel
 	rc.connMu.Unlock()
 
+	if dCancel != nil {
+		dCancel()
+	}
 	if conn != nil {
 		_ = conn.Close()
 	}
@@ -139,27 +146,43 @@ func (rc *ReplicaClient) Start() {
 	rc.wg.Add(1)
 	go func() {
 		defer rc.wg.Done()
-		backoff := 200 * time.Millisecond
+		const baseBackoff = 200 * time.Millisecond
+		backoff := baseBackoff
 		for {
 			select {
 			case <-rc.quit:
 				return
 			default:
 			}
-			err := rc.runOnce()
+			curCfg, _ := rc.snapshotConfig()
+			maxBackoff := curCfg.MaxReconnectBackoff
+			if maxBackoff <= 0 {
+				maxBackoff = 5 * time.Second
+			}
+			if maxBackoff < baseBackoff {
+				maxBackoff = baseBackoff
+			}
+
+			healthy, err := rc.runOnce()
 			select {
 			case <-rc.quit:
 				return
 			default:
 			}
+			if healthy {
+				backoff = baseBackoff
+			}
 			if err != nil {
 				if errors.Is(err, store.ErrReplDivergence) {
 					backoff = 50 * time.Millisecond
 				}
-				curCfg, _ := rc.snapshotConfig()
 				slog.Warn("Replica WAL stream disconnected, retrying...", "primary", curCfg.PrimaryAddr, "error", err, "retry_in", backoff)
 			}
-			timer := time.NewTimer(backoff)
+			wait := backoff
+			if jitterMax := int64(wait / 5); jitterMax > 0 {
+				wait += time.Duration(rand.Int64N(2*jitterMax) - jitterMax)
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-timer.C:
 			case <-rc.wakeCh:
@@ -171,17 +194,20 @@ func (rc *ReplicaClient) Start() {
 				return
 			}
 			backoff *= 2
-			if backoff > 5*time.Second {
-				backoff = 5 * time.Second
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
 	}()
 }
 
-func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
+func (rc *ReplicaClient) dialPrimary(ctx context.Context) (net.Conn, error) {
 	rc.connMu.Lock()
 	cfg := rc.cfg
 	rc.connMu.Unlock()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer dialCancel()
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	network := "tcp"
@@ -191,7 +217,7 @@ func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
 		addr = strings.TrimPrefix(addr, "unix://")
 	}
 	if cfg.UsePlainTCP {
-		return dialer.Dial(network, addr)
+		return dialer.DialContext(dialCtx, network, addr)
 	}
 	serverName := strings.TrimSpace(cfg.ServerName)
 	if serverName == "" && network == "unix" {
@@ -228,7 +254,7 @@ func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
 			tlsCfg.RootCAs = pool
 		}
 	}
-	rawConn, err := dialer.Dial(network, addr)
+	rawConn, err := dialer.DialContext(dialCtx, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -236,8 +262,9 @@ func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
 		_ = tc.SetNoDelay(true)
 	}
 	tlsConn := tls.Client(rawConn, tlsCfg)
-	_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := tlsConn.Handshake(); err != nil {
+	hsCtx, hsCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer hsCancel()
+	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
@@ -245,13 +272,28 @@ func (rc *ReplicaClient) dialPrimary() (net.Conn, error) {
 	return tlsConn, nil
 }
 
-func (rc *ReplicaClient) runOnce() error {
+func (rc *ReplicaClient) runOnce() (bool, error) {
 	cfg, minTerm := rc.snapshotConfig()
-	conn, err := rc.dialPrimary()
-	if err != nil {
-		return err
-	}
+	dialCtx, dialCancel := context.WithCancel(context.Background())
 	rc.connMu.Lock()
+	select {
+	case <-rc.quit:
+		rc.connMu.Unlock()
+		dialCancel()
+		return false, nil
+	default:
+	}
+	rc.dialCancel = dialCancel
+	rc.connMu.Unlock()
+
+	conn, err := rc.dialPrimary(dialCtx)
+	dialCancel()
+	rc.connMu.Lock()
+	rc.dialCancel = nil
+	if err != nil {
+		rc.connMu.Unlock()
+		return false, err
+	}
 	rc.activeConn = conn
 	rc.connMu.Unlock()
 	defer func() {
@@ -270,15 +312,15 @@ func (rc *ReplicaClient) runOnce() error {
 	helloPayload, _ := bson.Marshal(protocol.ClientHello{
 		ProtocolVersion: 3,
 		ClientName:      "lunadb-replica",
-		ClientVersion:   "3.2.0",
+		ClientVersion:   "3.3.0",
 		Capabilities:    protocol.ServerCapabilitiesV3,
 	})
 	if err := protocol.WriteHelloCommand(conn, helloPayload); err != nil {
-		return fmt.Errorf("failed to send HELLO to primary: %w", err)
+		return false, fmt.Errorf("failed to send HELLO to primary: %w", err)
 	}
 	st, msg, helloData, err := protocol.ReadResponse(conn)
 	if err != nil || st != protocol.StatusOk {
-		return fmt.Errorf("primary HELLO rejected: status=%v msg=%q err=%v", st, msg, err)
+		return false, fmt.Errorf("primary HELLO rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
 	if len(helloData) > 0 {
 		var sh protocol.ServerHello
@@ -291,20 +333,20 @@ func (rc *ReplicaClient) runOnce() error {
 	// 1. Authenticate against primary
 	_ = conn.SetDeadline(time.Now().Add(replReadTimeout))
 	if err := protocol.WriteAuthenticateCommand(conn, cfg.Username, cfg.Password); err != nil {
-		return fmt.Errorf("failed to send AUTH to primary: %w", err)
+		return false, fmt.Errorf("failed to send AUTH to primary: %w", err)
 	}
 	st, msg, _, err = protocol.ReadResponse(conn)
 	if err != nil || st != protocol.StatusOk {
-		return fmt.Errorf("primary AUTH rejected: status=%v msg=%q err=%v", st, msg, err)
+		return false, fmt.Errorf("primary AUTH rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
 
 	eng := store.GetEngine()
 	if eng == nil {
-		return store.ErrEngineClosed
+		return false, store.ErrEngineClosed
 	}
 	localTerm := eng.Term()
 	if primaryTerm > 0 && (localTerm > primaryTerm || (minTerm > 0 && primaryTerm < minTerm)) {
-		return fmt.Errorf("refusing to replicate from stale primary term %d (replica local_term=%d min_term=%d)", primaryTerm, localTerm, minTerm)
+		return false, fmt.Errorf("refusing to replicate from stale primary term %d (replica local_term=%d min_term=%d)", primaryTerm, localTerm, minTerm)
 	}
 
 	fromLSN := eng.LastLSN()
@@ -330,19 +372,21 @@ func (rc *ReplicaClient) runOnce() error {
 	// 2. Enter CmdReplStream mode
 	_ = conn.SetDeadline(time.Now().Add(replReadTimeout))
 	if err := protocol.WriteReplStreamCommand(conn, fromLSN, cfg.ReplicaID); err != nil {
-		return fmt.Errorf("failed to send REPL_STREAM: %w", err)
+		return false, fmt.Errorf("failed to send REPL_STREAM: %w", err)
 	}
 	st, msg, _, err = protocol.ReadResponse(conn)
 	if err != nil || st != protocol.StatusOk {
-		return fmt.Errorf("primary REPL_STREAM rejected: status=%v msg=%q err=%v", st, msg, err)
+		return false, fmt.Errorf("primary REPL_STREAM rejected: status=%v msg=%q err=%v", st, msg, err)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	slog.Info("Replica streaming WAL from primary", "primary", cfg.PrimaryAddr, "from_lsn", fromLSN)
 
-	return rc.consumeStream(conn)
+	healthy := false
+	cErr := rc.consumeStream(conn, func() { healthy = true })
+	return healthy, cErr
 }
 
-func (rc *ReplicaClient) consumeStream(conn net.Conn) error {
+func (rc *ReplicaClient) consumeStream(conn net.Conn, onHealthy func()) error {
 	var readTimeout atomic.Int64
 	readTimeout.Store(int64(replSnapshotBootstrapTimeout))
 	awaitingFirstFrame := true
@@ -364,6 +408,9 @@ func (rc *ReplicaClient) consumeStream(conn net.Conn) error {
 		}
 		if awaitingFirstFrame {
 			awaitingFirstFrame = false
+			if onHealthy != nil {
+				onHealthy()
+			}
 			if frameType == protocol.ReplFrameSnapshot {
 				readTimeout.Store(int64(replSnapshotChunkTimeout))
 			} else {
@@ -561,6 +608,9 @@ func (rc *ReplicaClient) Close() {
 	rc.stopOnce.Do(func() {
 		close(rc.quit)
 		rc.connMu.Lock()
+		if rc.dialCancel != nil {
+			rc.dialCancel()
+		}
 		if rc.activeConn != nil {
 			_ = rc.activeConn.Close()
 		}

@@ -164,10 +164,10 @@ func run(ctx context.Context, cfg APIConfig) error {
 		return err
 	}
 	if cfg.ResolverURL != "" {
-		fmt.Printf("LunaDB HTTP/2 Edge API v3.2.0 listening on %s (multi-tenant resolver=%s, tls=%v)\n",
+		fmt.Printf("LunaDB HTTP/2 Edge API v3.3.0 listening on %s (multi-tenant resolver=%s, tls=%v)\n",
 			gw.Addr(), cfg.ResolverURL, !cfg.TLSDisabled)
 	} else {
-		fmt.Printf("LunaDB HTTP/2 Edge API v3.2.0 listening on %s (upstream %s:%d, tls=%v)\n",
+		fmt.Printf("LunaDB HTTP/2 Edge API v3.3.0 listening on %s (upstream %s:%d, tls=%v)\n",
 			gw.Addr(), cfg.UpstreamHost, cfg.UpstreamPort, !cfg.TLSDisabled)
 	}
 

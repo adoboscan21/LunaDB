@@ -122,6 +122,16 @@ func ReadAndWrap(conn net.Conn, trusted []*net.IPNet, timeout time.Duration) (ne
 	if !IsTrustedAddr(conn.RemoteAddr(), trusted) {
 		return conn, nil
 	}
+	return ReadAndWrapMandatory(conn, timeout)
+}
+
+// ReadAndWrapMandatory unconditionally reads and validates a PROXY protocol v2 binary header
+// (LOCAL or PROXY) within timeout before TLS handshake. Designed for dedicated trusted listeners
+// such as LUNADB_PROXY_SOCKET (0660 Unix Domain Socket).
+func ReadAndWrapMandatory(conn net.Conn, timeout time.Duration) (net.Conn, error) {
+	if conn == nil {
+		return nil, ErrInvalidHeader
+	}
 	if timeout <= 0 {
 		timeout = DefaultReadTimeout
 	}

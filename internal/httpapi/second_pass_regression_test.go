@@ -106,7 +106,7 @@ func TestEdgeMGet_CausalMinLSNAndCorruptDecode502(t *testing.T) {
 					switch cmd {
 					case protocol.CmdHello:
 						_, _ = protocol.ReadHelloCommand(c)
-						raw, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, ServerVersion: "3.2.0", Role: "primary", Capabilities: []string{"mget"}})
+						raw, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, ServerVersion: "3.3.0", Role: "primary", Capabilities: []string{"mget"}})
 						_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", raw)
 					case protocol.CmdAuthToken, protocol.CmdAuthenticate:
 						_ = protocol.DiscardCommandPayload(c, cmd)

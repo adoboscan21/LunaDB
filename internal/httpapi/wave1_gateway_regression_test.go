@@ -117,7 +117,7 @@ func TestWave1_GatewayCloseUnblocksActiveWatch(t *testing.T) {
 						_, _ = protocol.ReadHelloCommand(c)
 						raw, _ := bson.Marshal(protocol.ServerHello{
 							ProtocolVersion: 3,
-							ServerVersion:   "3.2.0",
+							ServerVersion:   "3.3.0",
 							Role:            "primary",
 						})
 						_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", raw)
@@ -215,7 +215,7 @@ func TestWave1_HealthHelloCoalescingAndCaching(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 				raw, _ := bson.Marshal(protocol.ServerHello{
 					ProtocolVersion: 3,
-					ServerVersion:   "3.2.0",
+					ServerVersion:   "3.3.0",
 					Role:            "primary",
 					ClusterID:       "cid-test",
 					Term:            7,
@@ -266,7 +266,7 @@ func TestWave1_HealthHelloCoalescingAndCaching(t *testing.T) {
 	// Cached calls within 1.5s TTL must not dial upstream again.
 	for i := 0; i < 5; i++ {
 		sh, hErr := pool.HealthHello(context.Background())
-		if hErr != nil || sh.ServerVersion != "3.2.0" {
+		if hErr != nil || sh.ServerVersion != "3.3.0" {
 			t.Fatalf("cached HealthHello failed: %v %+v", hErr, sh)
 		}
 	}
@@ -327,7 +327,7 @@ func TestWave1_CollectionsRESTEscapedPathAndRollupEmptyBody(t *testing.T) {
 					switch cmd {
 					case protocol.CmdHello:
 						_, _ = protocol.ReadHelloCommand(c)
-						raw, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, ServerVersion: "3.2.0", Role: "primary"})
+						raw, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, ServerVersion: "3.3.0", Role: "primary"})
 						_ = protocol.WriteResponse(c, protocol.StatusOk, "OK", raw)
 					case protocol.CmdAuthToken:
 						_, _ = protocol.ReadAuthTokenCommand(c)

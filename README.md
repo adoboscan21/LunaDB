@@ -1,4 +1,4 @@
-# LunaDB v3.2.0
+# LunaDB v3.3.0
 
 [![License: BSL 1.1](https://img.shields.io/badge/License-BSL%201.1-blue.svg)](LICENSE) [![CLI License: Apache 2.0](https://img.shields.io/badge/CLI-Apache%202.0-green.svg)](cmd/lunadb/LICENSE)
 
@@ -34,7 +34,7 @@ LunaDB is a high-performance, crash-safe, **ACID-compliant Open Core document, f
 
 ## 1. Overview & Internal Architecture
 
-LunaDB v3.2.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
+LunaDB v3.3.0 is built on a single unified **LSM-Tree + WAL** storage engine powered by **CockroachDB Pebble v2** (`github.com/cockroachdb/pebble/v2`, pure Go, zero CGO):
 
 - **Unified Ordered Keyspace (`NewLunaDBComparer` / `"lunadb.v2"`):** Documents (`0x01`), ordered secondary/composite/unique/covering indexes (`0x02`), case-folded prefix indexes (`0x03`), catalog/schemas/statistics/auth metadata (`0x04`), monotonic LSN replication & CDC records (`0x05`), BM25 Full-Text postings/frequencies (`0x06`), and Pebble-paged HNSW vector graphs (`0x07`) share a single globally ordered LSM keyspace with custom prefix splitting (`Comparer.Split`) for 10-bit Prefix Bloom filters.
 - **100% Real Durability & Crash Safety:** Every durable commit executes `pebble.Sync` (`fsync`) with Pebble's native lock-free WAL Group Commit coalescing concurrent writers into sequential disk appends. Every document envelope carries a 22-byte header with a **CRC32C (`crc32.Castagnoli`)** checksum, metadata and backup renames call portable `SyncParentDir()` (`fsync` on parent directories), and an anti-`ENOSPC` safety watermark (`LUNADB_MIN_FREE_DISK_MB`) cleanly switches the node to read-only (`ERR_DISK_FULL`) before exhausting disk space.
@@ -108,11 +108,11 @@ docker compose --profile s3 up -d
 docker compose --profile observability up -d
 
 # Build standalone non-root images manually (CGO_ENABLED=0)
-docker build --target server -t lunadb-server:v3.2.0 .
-docker build --target api -t lunadb-api:v3.2.0 .
+docker build --target server -t lunadb-server:v3.3.0 .
+docker build --target api -t lunadb-api:v3.3.0 .
 ```
 
-> **Storage format:** LunaDB v3.2.0 runs strictly on Protocol v3 (`CmdHello` v3 required) and the unified Pebble v2 LSM keyspace (`0x01..0x08`).
+> **Storage format:** LunaDB v3.3.0 runs strictly on Protocol v3 (`CmdHello` v3 required) and the unified Pebble v2 LSM keyspace (`0x01..0x08`).
 
 ---
 
@@ -512,9 +512,9 @@ Measured end-to-end by the automated parity & benchmark suite (`LunaDB-test`, sc
 
 ## 8. Official Connectors & CLI
 
-- **Go (`github.com/adoboscan21/lunadb-client-go/v3`, `v3.2.0`, Apache-2.0):** Pooled TLS 1.2+ Go client & `httpclient` Edge client with `lunadb://` URI support, atomic `Update()` / `CollectionItemMutate`, `MGET`, `Rollups`, `Watch()` Change Streams, BM25 + HNSW + RRF hybrid queries, causal `ReadSecondaryPreferred` + `SessionLSN()`, and `RunInTx` MVCC retry helper.
-- **Node.js / TypeScript & Edge (`lunadb-client@3.2.0`, Apache-2.0):** Zero-CGO ESM/TypeScript L4 TLS client and zero-`node:*` **`lunadb-client/http`** Web/Serverless Edge client with atomic `collectionItemMutate`, `mget`, `rollups`, Web `ReadableStream` & `AsyncIterable` `watch()`, hybrid BM25 + Vector search, and causal `secondaryPreferred` read routing.
-- **Official CLI (`./cmd/lunadb`, `v3.2.0`, Apache-2.0):** Cloud branching (`lunadb branch`), backups/PITR (`lunadb backup`/`restore`), O(1)-RAM streaming `import`/`export`, declarative `schema pull/diff/apply`, `query`/`explain`, and live `watch`.
+- **Go (`github.com/adoboscan21/lunadb-client-go/v3`, `v3.3.0`, Apache-2.0):** Pooled TLS 1.2+ Go client & `httpclient` Edge client with `lunadb://` URI support, atomic `Update()` / `CollectionItemMutate`, `MGET`, `Rollups`, `Watch()` Change Streams, BM25 + HNSW + RRF hybrid queries, causal `ReadSecondaryPreferred` + `SessionLSN()`, and `RunInTx` MVCC retry helper.
+- **Node.js / TypeScript & Edge (`lunadb-client@3.3.0`, Apache-2.0):** Zero-CGO ESM/TypeScript L4 TLS client and zero-`node:*` **`lunadb-client/http`** Web/Serverless Edge client with atomic `collectionItemMutate`, `mget`, `rollups`, Web `ReadableStream` & `AsyncIterable` `watch()`, hybrid BM25 + Vector search, and causal `secondaryPreferred` read routing.
+- **Official CLI (`./cmd/lunadb`, `v3.3.0`, Apache-2.0):** Cloud branching (`lunadb branch`), backups/PITR (`lunadb backup`/`restore`), O(1)-RAM streaming `import`/`export`, declarative `schema pull/diff/apply`, `query`/`explain`, and live `watch`.
 
 ---
 

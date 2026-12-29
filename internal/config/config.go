@@ -69,8 +69,14 @@ type Config struct {
 	ReplServerName         string
 	ReplInsecureSkipVerify bool
 	ReplHotWindowRecords   int
+	ReplHotWindowMaxMB     int64
+	ReplSnapshotMaxMBps    int64
+	ReplMaxBackoff         time.Duration
 	WALArchiveDir          string
+	WALArchiveMaxMB        int64
+	ReplicaWALArchive      bool
 	WALRetentionHours      int
+	ProxySocket            string
 	S3Endpoint             string
 	S3Region               string
 	S3Bucket               string
@@ -120,6 +126,8 @@ func NewDefaultConfig() Config {
 		ReplSyncTimeout:      5 * time.Second,
 		ReplCertPath:         "certificates/server.crt",
 		ReplHotWindowRecords: 16384,
+		ReplHotWindowMaxMB:   32,
+		ReplMaxBackoff:       5 * time.Second,
 		WALRetentionHours:    168, // 7 days default (0 disables automatic pruning)
 	}
 }
@@ -255,6 +263,9 @@ func applyEnvConfig(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("LUNADB_ADMIN_SOCKET")); v != "" {
 		cfg.AdminSocket = v
 	}
+	if v := strings.TrimSpace(os.Getenv("LUNADB_PROXY_SOCKET")); v != "" {
+		cfg.ProxySocket = v
+	}
 	if v := strings.TrimSpace(os.Getenv("LUNADB_CHECKPOINT_BASE_DIR")); v != "" {
 		cfg.CheckpointBaseDir = v
 	}
@@ -297,6 +308,17 @@ func applyEnvConfig(cfg *Config) {
 	}
 	overrideBool("LUNADB_REPL_INSECURE_SKIP_VERIFY", &cfg.ReplInsecureSkipVerify)
 	overridePositiveInt("LUNADB_REPL_HOT_WINDOW_RECORDS", &cfg.ReplHotWindowRecords)
+	overridePositiveInt64("LUNADB_REPL_HOT_WINDOW_MAX_MB", &cfg.ReplHotWindowMaxMB)
+	overrideNonNegativeInt64("LUNADB_REPL_SNAPSHOT_MAX_MBPS", &cfg.ReplSnapshotMaxMBps)
+	overrideNonNegativeInt64("LUNADB_WAL_ARCHIVE_MAX_MB", &cfg.WALArchiveMaxMB)
+	overrideBool("LUNADB_REPLICA_WAL_ARCHIVE", &cfg.ReplicaWALArchive)
+	overrideDuration("LUNADB_REPL_MAX_BACKOFF", &cfg.ReplMaxBackoff)
+	if cfg.ReplMaxBackoff < 200*time.Millisecond {
+		cfg.ReplMaxBackoff = 200 * time.Millisecond
+	}
+	if cfg.ReplMaxBackoff > 60*time.Second {
+		cfg.ReplMaxBackoff = 60 * time.Second
+	}
 	if v := os.Getenv("LUNADB_WAL_ARCHIVE_DIR"); v != "" {
 		cfg.WALArchiveDir = v
 	}
@@ -360,6 +382,16 @@ func overridePositiveInt64(envKey string, target *int64) {
 			*target = i
 		} else {
 			slog.Warn("Invalid positive integer in env var, keeping default", "key", envKey, "value", envVal, "default", *target)
+		}
+	}
+}
+
+func overrideNonNegativeInt64(envKey string, target *int64) {
+	if envVal := os.Getenv(envKey); envVal != "" {
+		if i, err := strconv.ParseInt(envVal, 10, 64); err == nil && i >= 0 {
+			*target = i
+		} else {
+			slog.Warn("Invalid non-negative integer in env var, keeping default", "key", envKey, "value", envVal, "default", *target)
 		}
 	}
 }

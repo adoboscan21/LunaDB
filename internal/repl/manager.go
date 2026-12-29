@@ -63,16 +63,17 @@ type lsnTimeEntry struct {
 }
 
 type replicaSession struct {
-	id                string
-	remoteAddr        string
-	conn              net.Conn
-	connectedAt       time.Time
-	appliedLSN        atomic.Uint64
-	lastAckAt         atomic.Int64 // UnixNano of latest ReplAckApplied (incl. heartbeat ACKs)
-	bootstrapping     atomic.Bool
-	snapshotTargetLSN atomic.Uint64
-	snapshotSent      atomic.Bool
-	notifyCh          chan struct{}
+	id                   string
+	remoteAddr           string
+	conn                 net.Conn
+	connectedAt          time.Time
+	appliedLSN           atomic.Uint64
+	lastAckAt            atomic.Int64 // UnixNano of latest ReplAckApplied (incl. heartbeat ACKs)
+	bootstrapping        atomic.Bool
+	snapshotTargetLSN    atomic.Uint64
+	snapshotSent         atomic.Bool
+	snapshotTransferDone atomic.Bool
+	notifyCh             chan struct{}
 }
 
 // ReplPolicy describes the hot-reloadable synchronous replication durability policy.
@@ -80,6 +81,8 @@ type ReplPolicy struct {
 	SyncMode        string `json:"sync_mode"`
 	MinSyncReplicas int    `json:"min_sync_replicas"`
 	SyncTimeoutMs   int64  `json:"sync_timeout_ms"`
+	HotWindowMaxMB  int64  `json:"hot_window_max_mb"`
+	SnapshotMaxMBps int64  `json:"snapshot_max_mbps"`
 }
 
 // ReplicaStatus captures per-replica live lag and quorum health telemetry.
@@ -99,6 +102,8 @@ type ReplStatusSnapshot struct {
 	SyncMode        string          `json:"sync_mode"`
 	MinSyncReplicas int             `json:"min_sync_replicas"`
 	SyncTimeoutMs   int64           `json:"sync_timeout_ms"`
+	HotWindowMaxMB  int64           `json:"hot_window_max_mb"`
+	SnapshotMaxMBps int64           `json:"snapshot_max_mbps"`
 	PrimaryLSN      uint64          `json:"primary_lsn"`
 	Term            uint64          `json:"term"`
 	QuorumHealthy   bool            `json:"quorum_healthy"`
@@ -115,11 +120,15 @@ type Manager struct {
 	minSyncReplicas  int    // >= 1 (protected by mu)
 	syncTimeout      time.Duration
 	strictSyncArmed  atomic.Bool
-	archiveDir       string
-	objClient        *objstore.Client
-	encKey           []byte
-	retentionHours   int
-	hotWindowRecords int
+	archiveDir         string
+	objClient          *objstore.Client
+	encKey             []byte
+	retentionHours     int
+	hotWindowRecords   int
+	hotWindowMaxBytes  atomic.Int64
+	snapshotMaxMBps    atomic.Int64
+	walArchiveMaxBytes atomic.Int64
+	replicaWALArchive  atomic.Bool
 
 	mu              sync.Mutex
 	replicas        map[string]*replicaSession
@@ -181,8 +190,82 @@ func NewManager(syncMode string, syncTimeout time.Duration, archiveDir string) *
 		archiverNotify:   make(chan struct{}, 1),
 		quit:             make(chan struct{}),
 	}
+	m.hotWindowMaxBytes.Store(defaultMaxHotWindowBytes)
 	m.ackCond = sync.NewCond(&m.mu)
 	return m
+}
+
+// SetHotWindowPolicy configures both the record-count and byte-size caps for retained hot NSRepl entries.
+func (m *Manager) SetHotWindowPolicy(records int, maxBytes int64) {
+	if m == nil {
+		return
+	}
+	if records > 0 {
+		m.mu.Lock()
+		m.hotWindowRecords = records
+		m.mu.Unlock()
+	}
+	if maxBytes > 0 {
+		m.hotWindowMaxBytes.Store(maxBytes)
+	}
+}
+
+// SetHotWindowMaxMB updates the retained NSRepl byte cap in MiB.
+func (m *Manager) SetHotWindowMaxMB(mb int64) {
+	if m == nil || mb <= 0 {
+		return
+	}
+	m.hotWindowMaxBytes.Store(mb << 20)
+}
+
+// HotWindowMaxMB returns the configured NSRepl byte cap in MiB.
+func (m *Manager) HotWindowMaxMB() int64 {
+	if m == nil {
+		return defaultMaxHotWindowBytes >> 20
+	}
+	b := m.hotWindowMaxBytes.Load()
+	if b <= 0 {
+		return defaultMaxHotWindowBytes >> 20
+	}
+	return b >> 20
+}
+
+// SetSnapshotMaxMBps sets the WAN snapshot streaming bandwidth limit in MiB/s (0 = unlimited).
+func (m *Manager) SetSnapshotMaxMBps(mbps int64) {
+	if m == nil {
+		return
+	}
+	if mbps < 0 {
+		mbps = 0
+	}
+	m.snapshotMaxMBps.Store(mbps)
+}
+
+// SnapshotMaxMBps returns the current WAN snapshot streaming rate cap in MiB/s.
+func (m *Manager) SnapshotMaxMBps() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.snapshotMaxMBps.Load()
+}
+
+// SetWALArchiveMaxBytes configures the local disk ring cap for .lwal.zst[.enc] files (0 = disabled).
+func (m *Manager) SetWALArchiveMaxBytes(maxBytes int64) {
+	if m == nil {
+		return
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	m.walArchiveMaxBytes.Store(maxBytes)
+}
+
+// SetReplicaWALArchive enables or disables archiving replicated WAL records from a replica node.
+func (m *Manager) SetReplicaWALArchive(enabled bool) {
+	if m == nil {
+		return
+	}
+	m.replicaWALArchive.Store(enabled)
 }
 
 func normalizeSyncMode(mode string) string {
@@ -216,6 +299,8 @@ func (m *Manager) GetReplPolicy() ReplPolicy {
 		SyncMode:        m.syncMode,
 		MinSyncReplicas: m.minSyncReplicas,
 		SyncTimeoutMs:   m.syncTimeout.Milliseconds(),
+		HotWindowMaxMB:  m.HotWindowMaxMB(),
+		SnapshotMaxMBps: m.SnapshotMaxMBps(),
 	}
 }
 
@@ -310,6 +395,7 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 			SyncMode:        "async",
 			MinSyncReplicas: 1,
 			SyncTimeoutMs:   5000,
+			HotWindowMaxMB:  defaultMaxHotWindowBytes >> 20,
 			Term:            1,
 			QuorumHealthy:   true,
 			Replicas:        []ReplicaStatus{},
@@ -406,6 +492,8 @@ func (m *Manager) StatusSnapshot() ReplStatusSnapshot {
 		SyncMode:        mode,
 		MinSyncReplicas: minSync,
 		SyncTimeoutMs:   timeout.Milliseconds(),
+		HotWindowMaxMB:  m.HotWindowMaxMB(),
+		SnapshotMaxMBps: m.SnapshotMaxMBps(),
 		PrimaryLSN:      primaryLSN,
 		Term:            term,
 		QuorumHealthy:   quorumHealthy,
@@ -684,7 +772,10 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 
 	// Determine whether the replica needs an initial Checkpoint() snapshot bootstrap (or forced timeline resync)
 	// BEFORE inserting sess into m.replicas so strict_sync never observes a half-initialized replica.
+	// Before falling back to a full snapshot, check whether contiguous local .lwal.zst[.enc] archive segments cover the gap.
 	needsSnapshot := false
+	var archiveReplaySegs []walArchiveSeg
+	var archiveReplayStop uint64
 	if fromLSN == protocol.ReplForceSnapshotLSN || fromLSN > lastLSN {
 		needsSnapshot = true
 	} else if lastLSN > 0 {
@@ -693,7 +784,25 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 		} else if fromLSN < lastLSN {
 			firstAvail, hasAny := firstAvailableReplLSN(eng)
 			if !hasAny || firstAvail > fromLSN+1 {
-				needsSnapshot = true
+				stopEnd := lastLSN
+				if hasAny && firstAvail-1 < stopEnd {
+					stopEnd = firstAvail - 1
+				}
+				m.mu.Lock()
+				archDir := m.archiveDir
+				encKey := append([]byte(nil), m.encKey...)
+				m.mu.Unlock()
+				if archDir != "" {
+					if segs, ok := findContiguousArchiveSegments(archDir, fromLSN, stopEnd); ok {
+						archiveReplaySegs = segs
+						archiveReplayStop = stopEnd
+						_ = encKey
+					} else {
+						needsSnapshot = true
+					}
+				} else {
+					needsSnapshot = true
+				}
 			}
 		}
 	}
@@ -743,17 +852,33 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	bw := bufio.NewWriterSize(replDeadlineWriter{conn: conn, timeout: replWriteTimeout}, 64*1024)
 
 	// Background ACK reader
+	streamDone := make(chan struct{})
+	defer close(streamDone)
 	ackClosed := make(chan struct{})
 	go func() {
 		defer close(ackClosed)
 		var hdr [9]byte
 		for {
+			boot := sess.bootstrapping.Load()
+			txDone := sess.snapshotTransferDone.Load()
 			readTO := replReadTimeout
-			if sess.bootstrapping.Load() {
+			if boot && txDone {
 				readTO = replSnapshotBootstrapTimeout
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readTO))
 			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+				// While snapshot archive bytes are still actively streaming over a slow WAN link,
+				// read timeouts are expected because the replica only ACKs after transfer + restore.
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && boot && !sess.snapshotTransferDone.Load() {
+					select {
+					case <-streamDone:
+						return
+					case <-m.quit:
+						return
+					default:
+						continue
+					}
+				}
 				return
 			}
 			if hdr[0] == protocol.ReplAckApplied {
@@ -797,7 +922,7 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	}()
 
 	if needsSnapshot {
-		snapLSN, err := sendSnapshotFrame(bw, eng, func(baseLSN uint64) {
+		snapLSN, err := sendSnapshotFrame(bw, eng, m.snapshotMaxMBps.Load(), m.quit, func(baseLSN uint64) {
 			// Publish target LSN + snapshotSent BEFORE any archive bytes flush onto the socket
 			// (including auto-flushes from bufio.Writer on exact 64 KiB boundaries and final bw.Flush())
 			// so an immediate replica ACK is never discarded.
@@ -810,8 +935,23 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 		if err := bw.Flush(); err != nil {
 			return err
 		}
+		// Start post-transfer restore ACK countdown only AFTER every snapshot byte is flushed on the wire.
+		sess.snapshotTransferDone.Store(true)
 		cursorLSN = snapLSN
-		slog.Info("Streamed base snapshot checkpoint to replica", "replica_id", replicaID, "base_lsn", snapLSN)
+		slog.Info("Streamed base snapshot checkpoint to replica", "replica_id", replicaID, "base_lsn", snapLSN, "max_mbps", m.snapshotMaxMBps.Load())
+	} else if len(archiveReplaySegs) > 0 {
+		m.mu.Lock()
+		encKey := append([]byte(nil), m.encKey...)
+		m.mu.Unlock()
+		newCursor, err := streamArchivedReplRecords(bw, archiveReplaySegs, encKey, cursorLSN, archiveReplayStop)
+		if err != nil {
+			return fmt.Errorf("failed to replay local WAL archive to replica %s: %w", replicaID, err)
+		}
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		cursorLSN = newCursor
+		slog.Info("Replayed contiguous local WAL archive segments to replica", "replica_id", replicaID, "segments", len(archiveReplaySegs), "up_to_lsn", cursorLSN)
 	}
 
 	heartbeat := time.NewTicker(3 * time.Second)
@@ -889,7 +1029,157 @@ func firstAvailableReplLSN(eng *store.Engine) (uint64, bool) {
 	return lsn, ok
 }
 
-func sendSnapshotFrame(w io.Writer, eng *store.Engine, onBeforeFlush func(snapLSN uint64)) (uint64, error) {
+type walArchiveSeg struct {
+	path     string
+	name     string
+	startLSN uint64
+	endLSN   uint64
+	size     int64
+	modTime  time.Time
+}
+
+func listWALArchiveSegs(dir string) []walArchiveSeg {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var segs []walArchiveSeg
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		startLSN, endLSN, ok := store.ParseWALSegmentLSNBounds(name)
+		if !ok {
+			continue
+		}
+		fi, fErr := e.Info()
+		if fErr != nil {
+			continue
+		}
+		segs = append(segs, walArchiveSeg{
+			path:     filepath.Join(dir, name),
+			name:     name,
+			startLSN: startLSN,
+			endLSN:   endLSN,
+			size:     fi.Size(),
+			modTime:  fi.ModTime(),
+		})
+	}
+	sort.Slice(segs, func(i, j int) bool {
+		if segs[i].startLSN != segs[j].startLSN {
+			return segs[i].startLSN < segs[j].startLSN
+		}
+		if segs[i].endLSN != segs[j].endLSN {
+			return segs[i].endLSN < segs[j].endLSN
+		}
+		return segs[i].modTime.Before(segs[j].modTime)
+	})
+	return segs
+}
+
+func findContiguousArchiveSegments(dir string, fromLSN, stopEnd uint64) ([]walArchiveSeg, bool) {
+	if stopEnd <= fromLSN {
+		return nil, false
+	}
+	all := listWALArchiveSegs(dir)
+	if len(all) == 0 {
+		return nil, false
+	}
+	expected := fromLSN + 1
+	var chosen []walArchiveSeg
+	for _, seg := range all {
+		if seg.endLSN < expected {
+			continue
+		}
+		if seg.startLSN > expected {
+			return nil, false
+		}
+		chosen = append(chosen, seg)
+		expected = seg.endLSN + 1
+		if expected > stopEnd {
+			return chosen, true
+		}
+	}
+	return nil, false
+}
+
+func streamArchivedReplRecords(w io.Writer, segs []walArchiveSeg, encKey []byte, afterLSN, stopEnd uint64) (uint64, error) {
+	cur := afterLSN
+	var hdr [13]byte
+	for _, seg := range segs {
+		f, err := os.Open(seg.path)
+		if err != nil {
+			return cur, err
+		}
+		rawRecs, rErr := store.ReadWALArchiveSegmentFromReader(f, encKey, seg.name)
+		_ = f.Close()
+		if rErr != nil {
+			return cur, rErr
+		}
+		for _, raw := range rawRecs {
+			rec, dErr := store.DecodeReplRecord(raw)
+			if dErr != nil {
+				return cur, dErr
+			}
+			if rec.LSN <= cur {
+				continue
+			}
+			if rec.LSN > stopEnd {
+				return cur, nil
+			}
+			if rec.LSN != cur+1 {
+				return cur, fmt.Errorf("non-contiguous WAL archive record: got %d want %d", rec.LSN, cur+1)
+			}
+			hdr[0] = protocol.ReplFrameRecord
+			binary.LittleEndian.PutUint64(hdr[1:9], rec.LSN)
+			binary.LittleEndian.PutUint32(hdr[9:13], uint32(len(raw)))
+			if _, err := w.Write(hdr[:]); err != nil {
+				return cur, err
+			}
+			if _, err := w.Write(raw); err != nil {
+				return cur, err
+			}
+			cur = rec.LSN
+		}
+	}
+	if cur < stopEnd {
+		return cur, fmt.Errorf("WAL archive ended early at LSN %d (wanted %d)", cur, stopEnd)
+	}
+	return cur, nil
+}
+
+type pacedReader struct {
+	r           io.Reader
+	bytesPerSec int64
+	quit        <-chan struct{}
+	start       time.Time
+	readTotal   int64
+}
+
+func (p *pacedReader) Read(buf []byte) (int, error) {
+	const maxChunk = 64 * 1024
+	if len(buf) > maxChunk {
+		buf = buf[:maxChunk]
+	}
+	n, err := p.r.Read(buf)
+	if n > 0 && p.bytesPerSec > 0 {
+		p.readTotal += int64(n)
+		target := time.Duration(float64(p.readTotal) / float64(p.bytesPerSec) * float64(time.Second))
+		if wait := target - time.Since(p.start); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-p.quit:
+				timer.Stop()
+				return n, fmt.Errorf("snapshot stream aborted during shutdown")
+			}
+		}
+	}
+	return n, err
+}
+
+func sendSnapshotFrame(w io.Writer, eng *store.Engine, maxMBps int64, quit <-chan struct{}, onBeforeFlush func(snapLSN uint64)) (uint64, error) {
 	tmpDir := filepath.Join(eng.DataDir(), "tmp")
 	if err := os.MkdirAll(tmpDir, 0750); err != nil {
 		return 0, err
@@ -921,7 +1211,16 @@ func sendSnapshotFrame(w io.Writer, eng *store.Engine, onBeforeFlush func(snapLS
 	if _, err := w.Write(hdr[:]); err != nil {
 		return 0, err
 	}
-	if _, err := io.Copy(w, f); err != nil {
+	var src io.Reader = f
+	if maxMBps > 0 {
+		src = &pacedReader{
+			r:           f,
+			bytesPerSec: maxMBps << 20,
+			quit:        quit,
+			start:       time.Now(),
+		}
+	}
+	if _, err := io.Copy(w, src); err != nil {
 		return 0, err
 	}
 	return manifest.BaseLSN, nil
@@ -1035,7 +1334,7 @@ func (m *Manager) ArchiveOnce() {
 		return
 	}
 	eng := store.GetEngine()
-	if eng == nil || eng.IsReplica() {
+	if eng == nil || (eng.IsReplica() && !m.replicaWALArchive.Load()) {
 		return
 	}
 	st, err := eng.Storage()
@@ -1061,6 +1360,7 @@ func (m *Manager) ArchiveOnce() {
 	const maxSegmentRawBytes = 4 << 20 // 4 MiB per archived segment to bound peak memory under low-memory cgroups
 	var lastArchived uint64
 
+	s3UploadFailed := false
 	for {
 		startLSN := m.archivedLSN.Load() + 1
 		if durableWatermark < startLSN {
@@ -1130,6 +1430,7 @@ func (m *Manager) ArchiveOnce() {
 			cancel()
 			if upErr != nil {
 				slog.Warn("S3 PITR WAL segment upload failed", "key", s3Key, "error", upErr)
+				s3UploadFailed = true
 				break
 			}
 		}
@@ -1146,7 +1447,21 @@ func (m *Manager) ArchiveOnce() {
 		}
 	}
 
+	if archDir != "" {
+		m.enforceLocalWALArchiveCap(archDir)
+	}
+
 	if lastArchived == 0 {
+		// Emergency anti-ErrDiskFull pruning when S3 is unreachable while a disk ring cap is active.
+		if s3UploadFailed && m.walArchiveMaxBytes.Load() > 0 {
+			m.mu.Lock()
+			hw := m.hotWindowRecords
+			m.mu.Unlock()
+			if hw <= 0 {
+				hw = 2048
+			}
+			m.pruneNSReplWithWatermark(st, durableWatermark, uint64(hw))
+		}
 		return
 	}
 
@@ -1164,12 +1479,40 @@ func (m *Manager) ArchiveOnce() {
 		hw = 2048
 	}
 
-	// Retain a bounded hot window (hotWindowRecords, capped at <= 32 MiB) for brief replica/CDC reconnects.
+	// Retain a bounded hot window (hotWindowRecords, capped at configured hotWindowMaxBytes) for brief replica/CDC reconnects.
 	// Store commits already persist monotonic MetaRepl/last_lsn atomically, so pruners never overwrite it.
 	m.pruneNSReplWithWatermark(st, safePruneLSN, uint64(hw))
 }
 
-const maxHotWindowBytes = 32 << 20 // 32 MiB hard ceiling on retained NSRepl window
+const defaultMaxHotWindowBytes = 32 << 20 // 32 MiB default ceiling on retained NSRepl window
+
+func (m *Manager) enforceLocalWALArchiveCap(dir string) {
+	capBytes := m.walArchiveMaxBytes.Load()
+	if capBytes <= 0 || strings.TrimSpace(dir) == "" {
+		return
+	}
+	segs := listWALArchiveSegs(dir)
+	var total int64
+	for _, s := range segs {
+		total += s.size
+	}
+	if total <= capBytes {
+		return
+	}
+	pruned := 0
+	for len(segs) > 1 && total > capBytes {
+		oldest := segs[0]
+		segs = segs[1:]
+		if err := os.Remove(oldest.path); err == nil {
+			total -= oldest.size
+			pruned++
+		}
+	}
+	if pruned > 0 {
+		slog.Warn("Pruned oldest local WAL archive segments to enforce LUNADB_WAL_ARCHIVE_MAX_MB ring cap",
+			"archive_dir", dir, "pruned", pruned, "remaining_bytes", total, "cap_bytes", capBytes)
+	}
+}
 
 func (m *Manager) schedulePrune(safePruneLSN, hotWindow uint64) {
 	m.mu.Lock()
@@ -1211,7 +1554,7 @@ func (m *Manager) schedulePrune(safePruneLSN, hotWindow uint64) {
 
 func (m *Manager) pruneNSReplUpTo(safePruneLSN, hotWindow uint64) {
 	eng := store.GetEngine()
-	if eng == nil || eng.IsReplica() {
+	if eng == nil || (eng.IsReplica() && !m.replicaWALArchive.Load()) {
 		return
 	}
 	st, err := eng.Storage()
@@ -1236,7 +1579,11 @@ func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLS
 	if safePruneLSN > hotWindow {
 		pruneEnd = safePruneLSN - hotWindow
 	}
-	// Also enforce the <= 32 MiB byte ceiling over retained NSRepl records [pruneEnd+1 .. safePruneLSN].
+	// Also enforce the configured byte ceiling over retained NSRepl records [pruneEnd+1 .. safePruneLSN].
+	maxBytes := m.hotWindowMaxBytes.Load()
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxHotWindowBytes
+	}
 	it, err := st.NewIter(context.Background(), storage.IterOptions{
 		LowerBound: storage.EncodeReplKey(pruneEnd + 1),
 		UpperBound: storage.EncodeReplKey(safePruneLSN + 1),
@@ -1249,7 +1596,7 @@ func (m *Manager) pruneNSReplWithWatermark(st storage.StorageEngine, safePruneLS
 				continue
 			}
 			retainedBytes += int64(len(it.Key()) + len(it.Value()))
-			if retainedBytes > maxHotWindowBytes && lsn > pruneEnd {
+			if retainedBytes > maxBytes && lsn > pruneEnd {
 				pruneEnd = lsn
 				break
 			}

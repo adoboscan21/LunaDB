@@ -266,6 +266,7 @@ type Engine struct {
 	ckptMu             sync.RWMutex
 	replCommitMu       sync.Mutex
 	replEnabled        atomic.Bool
+	replicaWALArchive  atomic.Bool
 	lastLSN            atomic.Uint64 // highest CONTIGUOUSLY durable LSN (1..lastLSN all committed)
 	replMu             sync.Mutex
 	assignedLSN        uint64 // highest LSN published to Pebble memtable (protected by replMu)
@@ -547,6 +548,22 @@ func (e *Engine) LastLSN() uint64 {
 
 // ResetLSNToBase aligns the engine's contiguous LSN state to a restored checkpoint's BaseLSN
 // and removes any stray out-of-order NSRepl keys above baseLSN from the restored snapshot.
+// SetReplicaWALArchive enables or disables archiving replicated WAL records on a replica for cloud-side PITR.
+func (e *Engine) SetReplicaWALArchive(enabled bool) {
+	if e == nil {
+		return
+	}
+	e.replicaWALArchive.Store(enabled)
+}
+
+// ReplicaWALArchive reports whether replica-side WAL archiving is enabled.
+func (e *Engine) ReplicaWALArchive() bool {
+	if e == nil {
+		return false
+	}
+	return e.replicaWALArchive.Load()
+}
+
 func (e *Engine) ResetLSNToBase(baseLSN uint64) error {
 	e.ckptMu.Lock()
 	defer e.ckptMu.Unlock()
@@ -2200,7 +2217,7 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 				}
 			}
 			const replicaHotWindowRecords uint64 = 4096
-			if lastRec.LSN > replicaHotWindowRecords && (lastRec.LSN/128 > firstRec.LSN/128 || lastRec.LSN%128 == 0) {
+			if !e.replicaWALArchive.Load() && lastRec.LSN > replicaHotWindowRecords && (lastRec.LSN/128 > firstRec.LSN/128 || lastRec.LSN%128 == 0) {
 				pruneEnd := lastRec.LSN - replicaHotWindowRecords
 				if err := b.DeleteRange(storage.EncodeReplKey(1), storage.EncodeReplKey(pruneEnd+1)); err != nil {
 					invalidateReplDocCache()

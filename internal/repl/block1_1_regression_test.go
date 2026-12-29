@@ -168,8 +168,11 @@ func TestServeReplStreamBootstrapTimeoutAndEarlyACK(t *testing.T) {
 	if len(dls) < 2 {
 		t.Fatalf("expected at least 2 read deadline updates (bootstrap then normal), got %v", dls)
 	}
-	if dls[0] < replSnapshotBootstrapTimeout-time.Minute {
-		t.Fatalf("expected bootstrapping read deadline ~%v, got %v", replSnapshotBootstrapTimeout, dls[0])
+	// v3.3.0 two-phase ACK deadline: while snapshot bytes are still transferring,
+	// the ACK reader polls with replReadTimeout (non-fatal on timeout); once flushed
+	// (snapshotTransferDone=true), it switches to replSnapshotBootstrapTimeout until ACK.
+	if dls[0] > replReadTimeout+5*time.Second {
+		t.Fatalf("expected transfer-phase polling read deadline ~%v, got %v", replReadTimeout, dls[0])
 	}
 	lastDL := dls[len(dls)-1]
 	if lastDL > replReadTimeout+5*time.Second {
@@ -225,7 +228,7 @@ func TestReplicaClientConsumeStreamSnapshotTimeouts(t *testing.T) {
 	rc := NewReplicaClient(ReplicaClientConfig{ReplicaID: "to-rep"}, cm)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- rc.consumeStream(clientConn)
+		errCh <- rc.consumeStream(clientConn, nil)
 	}()
 
 	// Wait until awaitingFirstFrame sets replSnapshotBootstrapTimeout on the socket.

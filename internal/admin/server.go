@@ -40,6 +40,8 @@ type ReplAdminStatus struct {
 	SyncMode        string             `json:"sync_mode"`
 	MinSyncReplicas int                `json:"min_sync_replicas"`
 	SyncTimeoutMs   int64              `json:"sync_timeout_ms"`
+	HotWindowMaxMB  int64              `json:"hot_window_max_mb"`
+	SnapshotMaxMBps int64              `json:"snapshot_max_mbps"`
 	PrimaryLSN      uint64             `json:"primary_lsn"`
 	Term            uint64             `json:"term"`
 	QuorumHealthy   bool               `json:"quorum_healthy"`
@@ -65,6 +67,7 @@ type ControlConfig struct {
 	OnRepoint           func(primaryAddr, primaryCAPEM, serverName string, minTerm uint64) error
 	GetReplStatus       func() ReplAdminStatus
 	SetReplPolicy       func(syncMode string, minSync int, timeoutMs int64) error
+	SetReplTuning       func(hotWindowMaxMB, snapshotMaxMBps *int64) error
 	GetReplicaSelfLag   func() (lagLSN uint64, lagMs float64)
 }
 
@@ -854,6 +857,8 @@ type replPolicyRequest struct {
 	SyncMode        string `json:"sync_mode"`
 	MinSyncReplicas int    `json:"min_sync_replicas"`
 	SyncTimeoutMs   int64  `json:"sync_timeout_ms"`
+	HotWindowMaxMB  *int64 `json:"hot_window_max_mb,omitempty"`
+	SnapshotMaxMBps *int64 `json:"snapshot_max_mbps,omitempty"`
 }
 
 func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
@@ -902,9 +907,25 @@ func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
 			writeAdminErr(w, http.StatusBadRequest, "min_sync_replicas must be >= 1 and sync_timeout_ms must be >= 50")
 			return
 		}
-		if err := cs.cfg.SetReplPolicy(req.SyncMode, req.MinSyncReplicas, req.SyncTimeoutMs); err != nil {
-			writeAdminErr(w, http.StatusBadRequest, err.Error())
+		if req.HotWindowMaxMB != nil && *req.HotWindowMaxMB <= 0 {
+			writeAdminErr(w, http.StatusBadRequest, "hot_window_max_mb must be > 0")
 			return
+		}
+		if req.SnapshotMaxMBps != nil && *req.SnapshotMaxMBps < 0 {
+			writeAdminErr(w, http.StatusBadRequest, "snapshot_max_mbps must be >= 0")
+			return
+		}
+		if req.SyncMode != "" || req.HotWindowMaxMB == nil && req.SnapshotMaxMBps == nil {
+			if err := cs.cfg.SetReplPolicy(req.SyncMode, req.MinSyncReplicas, req.SyncTimeoutMs); err != nil {
+				writeAdminErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if (req.HotWindowMaxMB != nil || req.SnapshotMaxMBps != nil) && cs.cfg.SetReplTuning != nil {
+			if err := cs.cfg.SetReplTuning(req.HotWindowMaxMB, req.SnapshotMaxMBps); err != nil {
+				writeAdminErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		var st ReplAdminStatus
 		if cs.cfg.GetReplStatus != nil {

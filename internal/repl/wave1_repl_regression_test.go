@@ -408,7 +408,7 @@ func TestReplicaClientRejectsOversizedRecLen(t *testing.T) {
 		ReplicaID:   "oversized-test",
 		UsePlainTCP: true,
 	}, nil)
-	err = rc.runOnce()
+	_, err = rc.runOnce()
 	if err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("expected oversized recLen rejection error, got %v", err)
 	}

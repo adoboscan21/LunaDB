@@ -74,3 +74,27 @@ func TestMemoryProfileAndPreHashedBootstrapPasswords(t *testing.T) {
 			cfg.CacheSizeMB, cfg.MemTableSizeMB, cfg.MaxOpenFiles, cfg.MaxQueryMemoryMB)
 	}
 }
+
+func TestV33HybridWANAndDualListenerConfig(t *testing.T) {
+	t.Setenv("LUNADB_REPL_HOT_WINDOW_MAX_MB", "512")
+	t.Setenv("LUNADB_REPL_SNAPSHOT_MAX_MBPS", "12")
+	t.Setenv("LUNADB_WAL_ARCHIVE_MAX_MB", "2048")
+	t.Setenv("LUNADB_REPLICA_WAL_ARCHIVE", "true")
+	t.Setenv("LUNADB_REPL_MAX_BACKOFF", "25s")
+	t.Setenv("LUNADB_PROXY_SOCKET", "/run/lunadb/proxy.sock")
+
+	cfg := LoadConfig()
+	if cfg.ReplHotWindowMaxMB != 512 || cfg.ReplSnapshotMaxMBps != 12 || cfg.WALArchiveMaxMB != 2048 {
+		t.Fatalf("unexpected hybrid WAL config: hotMB=%d snapMBps=%d archMB=%d",
+			cfg.ReplHotWindowMaxMB, cfg.ReplSnapshotMaxMBps, cfg.WALArchiveMaxMB)
+	}
+	if !cfg.ReplicaWALArchive {
+		t.Fatal("expected ReplicaWALArchive=true")
+	}
+	if cfg.ReplMaxBackoff != 25*time.Second {
+		t.Fatalf("expected ReplMaxBackoff=25s, got %v", cfg.ReplMaxBackoff)
+	}
+	if cfg.ProxySocket != "/run/lunadb/proxy.sock" {
+		t.Fatalf("expected ProxySocket=/run/lunadb/proxy.sock, got %q", cfg.ProxySocket)
+	}
+}
