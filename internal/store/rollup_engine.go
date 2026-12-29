@@ -788,25 +788,6 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 		cleanupOwnedIndexes()
 		return RollupSpec{}, err
 	}
-	if commitErr := tb1.Commit(ctx); commitErr != nil {
-		committed := tb1.CommittedLocally()
-		_ = tb1.Close()
-		if !committed {
-			s.rollups = s.rollups[:len(s.rollups)-1]
-			s.metaMu.Unlock()
-			unlockPhase1()
-			cleanupOwnedIndexes()
-			return RollupSpec{}, commitErr
-		}
-		s.metaMu.Unlock()
-		unlockPhase1()
-		return RollupSpec{}, commitErr
-	}
-	_ = tb1.Close()
-	snap, snapErr := engStorage.NewSnapshot(ctx)
-	s.metaMu.Unlock()
-	unlockPhase1()
-
 	rollbackBuilding := func() {
 		unlockRoll := s.engine.LockAllStripes()
 		s.metaMu.Lock()
@@ -821,18 +802,51 @@ func (s *PebbleStore) CreateRollup(ctx context.Context, spec RollupSpec) (Rollup
 				filtered = append(filtered, r)
 			}
 		}
-		s.rollups = filtered
+		origRollups := s.rollups
+		rolledBack := false
 		if tbRoll, rErr := s.engine.NewTrackedBatch(false); rErr == nil {
 			rStart, rEnd := storage.IndexRange(storage.NSRollup, s.colID, spec.ID)
 			_ = tbRoll.DeleteRange(rStart, rEnd)
-			_ = s.persistCatalogLocked(context.Background(), tbRoll)
-			_ = tbRoll.Commit(context.Background())
+			mStart, mEnd := rollupBuildMarkerRange(s.colID, spec.ID)
+			_ = tbRoll.DeleteRange(mStart, mEnd)
+			s.rollups = filtered
+			pErr := s.persistCatalogLocked(context.Background(), tbRoll)
+			s.rollups = origRollups
+			if pErr == nil {
+				cErr := tbRoll.Commit(context.Background())
+				if cErr == nil || tbRoll.CommittedLocally() {
+					s.rollups = filtered
+					rolledBack = true
+				}
+			}
 			_ = tbRoll.Close()
 		}
 		s.metaMu.Unlock()
 		unlockRoll()
-		cleanupOwnedIndexes()
+		if rolledBack {
+			cleanupOwnedIndexes()
+		}
 	}
+
+	if commitErr := tb1.Commit(ctx); commitErr != nil {
+		committed := tb1.CommittedLocally()
+		_ = tb1.Close()
+		if !committed {
+			s.rollups = s.rollups[:len(s.rollups)-1]
+		}
+		s.metaMu.Unlock()
+		unlockPhase1()
+		if committed {
+			rollbackBuilding()
+		} else {
+			cleanupOwnedIndexes()
+		}
+		return RollupSpec{}, commitErr
+	}
+	_ = tb1.Close()
+	snap, snapErr := engStorage.NewSnapshot(ctx)
+	s.metaMu.Unlock()
+	unlockPhase1()
 
 	if snapErr != nil {
 		rollbackBuilding()

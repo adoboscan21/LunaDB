@@ -19,9 +19,26 @@ import (
 
 func TestCLIWave1_EdgeInsertBatchDocsAndUpsertFormat(t *testing.T) {
 	var mu sync.Mutex
+	var ops []string
 	var payloads []bson.M
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/collections/users/mget" {
+			var req struct {
+				Keys []string `json:"keys"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			ops = append(ops, "mget")
+			mu.Unlock()
+			raw, _ := bson.Marshal(bson.M{
+				"results": bson.A{bson.M{"_id": "a", "doc": bson.M{"_id": "a", "name": "old", "n": int64(0)}}},
+				"missing": bson.A{"b"},
+			})
+			w.Header().Set("Content-Type", "application/bson")
+			_, _ = w.Write(raw)
+			return
+		}
 		if r.URL.Path != "/v1/rpc" {
 			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
@@ -33,6 +50,7 @@ func TestCLIWave1_EdgeInsertBatchDocsAndUpsertFormat(t *testing.T) {
 			return
 		}
 		mu.Lock()
+		ops = append(ops, m["op"].(string))
 		payloads = append(payloads, m)
 		mu.Unlock()
 
@@ -41,12 +59,12 @@ func TestCLIWave1_EdgeInsertBatchDocsAndUpsertFormat(t *testing.T) {
 		case "set_many":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":      true,
-				"message": "OK: 1 items set. 1 duplicates skipped. 0 invalid.",
+				"message": "OK: 1 items set. 0 duplicates skipped. 0 invalid.",
 			})
 		case "update_many":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":      true,
-				"message": "OK: 2 items updated. 0 failed.",
+				"message": "OK: 1 items updated. 0 failed.",
 			})
 		default:
 			http.Error(w, "unexpected op", http.StatusBadRequest)
@@ -66,17 +84,20 @@ func TestCLIWave1_EdgeInsertBatchDocsAndUpsertFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
-	if ins != 1 || upd != 2 || skp != 0 {
-		t.Fatalf("expected parsed counts ins=1 upd=2 skp=0, got ins=%d upd=%d skp=%d", ins, upd, skp)
+	if ins != 1 || upd != 1 || skp != 0 {
+		t.Fatalf("expected parsed counts ins=1 upd=1 skp=0, got ins=%d upd=%d skp=%d", ins, upd, skp)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
+	if strings.Join(ops, ",") != "mget,set_many,update_many" {
+		t.Fatalf("expected op order mget,set_many,update_many, got %v", ops)
+	}
 	if len(payloads) != 2 {
 		t.Fatalf("expected 2 RPC payloads (set_many + update_many), got %d", len(payloads))
 	}
 
-	// 1. set_many sends canonical "docs" (NOT "items").
+	// 1. set_many sends canonical "docs" (NOT "items") containing only new key "b".
 	setMany := payloads[0]
 	if setMany["op"] != "set_many" {
 		t.Fatalf("expected first op set_many, got %v", setMany["op"])
@@ -84,41 +105,37 @@ func TestCLIWave1_EdgeInsertBatchDocsAndUpsertFormat(t *testing.T) {
 	if _, hasItems := setMany["items"]; hasItems {
 		t.Fatalf("set_many must NOT send legacy 'items' key")
 	}
-	if docs, ok := setMany["docs"].(bson.A); !ok || len(docs) != 2 {
-		t.Fatalf("expected set_many 'docs' array of len 2, got %#v", setMany["docs"])
+	docs, ok := setMany["docs"].(bson.A)
+	if !ok || len(docs) != 1 || docs[0].(bson.M)["_id"] != "b" {
+		t.Fatalf("expected set_many 'docs' array containing only 'b', got %#v", setMany["docs"])
 	}
 
-	// 2. update_many sends {"_id": k, "patch": {"$set": docWithoutID}} (no "_id" inside patch).
+	// 2. update_many sends {"_id": "a", "patch": {"$set": docWithoutID}} (only existing key "a", no "_id" inside patch).
 	updMany := payloads[1]
 	if updMany["op"] != "update_many" {
 		t.Fatalf("expected second op update_many, got %v", updMany["op"])
 	}
 	updItems, ok := updMany["items"].(bson.A)
-	if !ok || len(updItems) != 2 {
-		t.Fatalf("expected update_many 'items' array of len 2, got %#v", updMany["items"])
+	if !ok || len(updItems) != 1 {
+		t.Fatalf("expected update_many 'items' array of len 1, got %#v", updMany["items"])
 	}
-	for _, rawEl := range updItems {
-		el, ok := rawEl.(bson.M)
-		if !ok {
-			t.Fatalf("expected bson.M element, got %T", rawEl)
-		}
-		if el["_id"] == "" {
-			t.Fatalf("missing _id in update_many item: %#v", el)
-		}
-		patch, ok := el["patch"].(bson.M)
-		if !ok {
-			t.Fatalf("missing patch map in update_many item: %#v", el)
-		}
-		if _, hasID := patch["_id"]; hasID {
-			t.Fatalf("patch must not contain _id: %#v", patch)
-		}
-		setMap, ok := patch["$set"].(bson.M)
-		if !ok {
-			t.Fatalf("expected patch to use $set operator for CompileUpdateSpec compatibility: %#v", patch)
-		}
-		if _, hasID := setMap["_id"]; hasID {
-			t.Fatalf("patch.$set must not contain _id: %#v", setMap)
-		}
+	el, ok := updItems[0].(bson.M)
+	if !ok || el["_id"] != "a" {
+		t.Fatalf("expected update_many item for 'a', got %#v", updItems[0])
+	}
+	patch, ok := el["patch"].(bson.M)
+	if !ok {
+		t.Fatalf("missing patch map in update_many item: %#v", el)
+	}
+	if _, hasID := patch["_id"]; hasID {
+		t.Fatalf("patch must not contain _id: %#v", patch)
+	}
+	setMap, ok := patch["$set"].(bson.M)
+	if !ok {
+		t.Fatalf("expected patch to use $set operator for CompileUpdateSpec compatibility: %#v", patch)
+	}
+	if _, hasID := setMap["_id"]; hasID {
+		t.Fatalf("patch.$set must not contain _id: %#v", setMap)
 	}
 }
 

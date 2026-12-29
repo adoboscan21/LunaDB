@@ -27,6 +27,8 @@ type Config struct {
 	RestoreFile              string
 	RestoreTargetTime        string
 	RestoreTargetLSN         uint64
+	RestoreExitAfter         bool
+	RestoreNewClusterID      string
 	LogLevel                 slog.Level
 
 	// Pebble v2 Storage Engine parameters
@@ -235,6 +237,10 @@ func applyEnvConfig(cfg *Config) {
 		cfg.RestoreTargetTime = v
 	}
 	overrideNonNegativeUint64("LUNADB_RESTORE_TARGET_LSN", &cfg.RestoreTargetLSN)
+	overrideBool("LUNADB_RESTORE_EXIT_AFTER", &cfg.RestoreExitAfter)
+	if v := strings.TrimSpace(os.Getenv("LUNADB_RESTORE_NEW_CLUSTER_ID")); v != "" {
+		cfg.RestoreNewClusterID = v
+	}
 
 	if v := os.Getenv("LUNADB_METRICS_ADDR"); v != "" {
 		cfg.MetricsAddr = v

@@ -25,20 +25,27 @@ import (
 )
 
 const (
-	lsnTimeRingSize  = 4096
-	replReadTimeout  = 15 * time.Second
-	replWriteTimeout = 10 * time.Second
+	lsnTimeRingSize              = 4096
+	replReadTimeout              = 15 * time.Second
+	replWriteTimeout             = 10 * time.Second
+	replSnapshotBootstrapTimeout = 10 * time.Minute
+	replSnapshotChunkTimeout     = 30 * time.Second
 )
 
-type replDeadlineReader struct {
+type replDynamicDeadlineReader struct {
 	conn    net.Conn
-	timeout time.Duration
+	timeout *atomic.Int64
 }
 
-func (r replDeadlineReader) Read(p []byte) (int, error) {
-	_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
+func (r replDynamicDeadlineReader) Read(p []byte) (int, error) {
+	d := time.Duration(r.timeout.Load())
+	if d <= 0 {
+		d = replReadTimeout
+	}
+	_ = r.conn.SetReadDeadline(time.Now().Add(d))
 	return r.conn.Read(p)
 }
+
 
 type replDeadlineWriter struct {
 	conn    net.Conn
@@ -741,7 +748,11 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 		defer close(ackClosed)
 		var hdr [9]byte
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(replReadTimeout))
+			readTO := replReadTimeout
+			if sess.bootstrapping.Load() {
+				readTO = replSnapshotBootstrapTimeout
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(readTO))
 			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 				return
 			}
@@ -786,15 +797,19 @@ func (m *Manager) ServeReplStream(conn net.Conn, fromLSN uint64, replicaID strin
 	}()
 
 	if needsSnapshot {
-		snapLSN, err := sendSnapshotFrame(bw, eng)
+		snapLSN, err := sendSnapshotFrame(bw, eng, func(baseLSN uint64) {
+			// Publish target LSN + snapshotSent BEFORE any archive bytes flush onto the socket
+			// (including auto-flushes from bufio.Writer on exact 64 KiB boundaries and final bw.Flush())
+			// so an immediate replica ACK is never discarded.
+			sess.snapshotTargetLSN.Store(baseLSN)
+			sess.snapshotSent.Store(true)
+		})
 		if err != nil {
 			return fmt.Errorf("failed to stream base snapshot to replica %s: %w", replicaID, err)
 		}
 		if err := bw.Flush(); err != nil {
 			return err
 		}
-		sess.snapshotTargetLSN.Store(snapLSN)
-		sess.snapshotSent.Store(true)
 		cursorLSN = snapLSN
 		slog.Info("Streamed base snapshot checkpoint to replica", "replica_id", replicaID, "base_lsn", snapLSN)
 	}
@@ -874,7 +889,7 @@ func firstAvailableReplLSN(eng *store.Engine) (uint64, bool) {
 	return lsn, ok
 }
 
-func sendSnapshotFrame(w io.Writer, eng *store.Engine) (uint64, error) {
+func sendSnapshotFrame(w io.Writer, eng *store.Engine, onBeforeFlush func(snapLSN uint64)) (uint64, error) {
 	tmpDir := filepath.Join(eng.DataDir(), "tmp")
 	if err := os.MkdirAll(tmpDir, 0750); err != nil {
 		return 0, err
@@ -894,6 +909,9 @@ func sendSnapshotFrame(w io.Writer, eng *store.Engine) (uint64, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return 0, err
+	}
+	if onBeforeFlush != nil {
+		onBeforeFlush(manifest.BaseLSN)
 	}
 
 	var hdr [17]byte

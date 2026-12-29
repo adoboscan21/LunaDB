@@ -710,6 +710,7 @@ func main() {
 			ObjectStore:   s3Client,
 			EncryptionKey: encKey,
 			TargetLSN:     cfg.RestoreTargetLSN,
+			NewClusterID:  cfg.RestoreNewClusterID,
 		}
 		if cfg.RestoreTargetTime != "" {
 			tParsed, parseErr := time.Parse(time.RFC3339Nano, cfg.RestoreTargetTime)
@@ -749,11 +750,19 @@ func main() {
 				os.Exit(1)
 			}
 			slog.Info("Boot-time S3 PITR restore completed cleanly", "s3_key", cfg.RestoreS3Key)
+			if cfg.RestoreExitAfter {
+				if err := store.CloseEngine(); err != nil {
+					slog.Error("Error closing engine after restore-exit-after", "error", err)
+					os.Exit(1)
+				}
+				slog.Info("Exiting cleanly after boot-time S3 restore (LUNADB_RESTORE_EXIT_AFTER=true)")
+				os.Exit(0)
+			}
 		}
 	} else if cfg.RestoreFile != "" {
 		slog.Warn("Boot-time restore requested before accepting connections", "file", cfg.RestoreFile)
 		restoreOpts := store.RestoreOptions{EncryptionKey: encKey}
-		if (cfg.WALArchiveDir != "" || s3Client != nil) && (cfg.RestoreTargetTime != "" || cfg.RestoreTargetLSN > 0) {
+		if ((cfg.WALArchiveDir != "" || s3Client != nil) && (cfg.RestoreTargetTime != "" || cfg.RestoreTargetLSN > 0)) || cfg.RestoreNewClusterID != "" {
 			restoreOpts = buildRestoreOpts()
 		}
 
@@ -764,6 +773,15 @@ func main() {
 		if eng := store.GetEngine(); eng != nil {
 			eng.SetReplPreCommitHook(replMgr.PreCommitCheck)
 			eng.SetReplCommitHook(replMgr.OnCommitHook)
+		}
+
+		if cfg.RestoreExitAfter {
+			if err := store.CloseEngine(); err != nil {
+				slog.Error("Error closing engine after restore-exit-after", "error", err)
+				os.Exit(1)
+			}
+			slog.Info("Boot-time restore completed cleanly; exiting without renaming restore file (LUNADB_RESTORE_EXIT_AFTER=true)", "file", cfg.RestoreFile)
+			os.Exit(0)
 		}
 
 		processedName := cfg.RestoreFile + ".restored"

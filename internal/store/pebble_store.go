@@ -2316,21 +2316,6 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 		unlockPhase1()
 		return IndexSpec{}, err
 	}
-	if commitErr := tb1.Commit(ctx); commitErr != nil {
-		committed := tb1.CommittedLocally()
-		_ = tb1.Close()
-		if !committed {
-			s.indexes = s.indexes[:len(s.indexes)-1]
-		}
-		s.metaMu.Unlock()
-		unlockPhase1()
-		return IndexSpec{}, commitErr
-	}
-	_ = tb1.Close()
-	snap, snapErr := engStorage.NewSnapshot(ctx)
-	s.metaMu.Unlock()
-	unlockPhase1()
-
 	rollbackBuilding := func() {
 		unlockRoll := s.engine.LockAllStripes()
 		if specType == IndexTypeVector {
@@ -2351,7 +2336,6 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 				filtered = append(filtered, idx)
 			}
 		}
-		s.indexes = filtered
 		if tbRoll, rErr := s.engine.NewTrackedBatch(false); rErr == nil {
 			iStart, iEnd := storage.IndexRange(storage.NSIndex, s.colID, spec.ID)
 			_ = tbRoll.DeleteRange(iStart, iEnd)
@@ -2363,8 +2347,12 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 			_ = tbRoll.DeleteRange(ftStart, ftEnd)
 			vecStart, vecEnd := storage.IndexRange(storage.NSVector, s.colID, spec.ID)
 			_ = tbRoll.DeleteRange(vecStart, vecEnd)
-			_ = s.persistCatalogLocked(context.Background(), tbRoll)
-			_ = tbRoll.Commit(context.Background())
+			if pErr := s.persistCatalogMetaLocked(tbRoll, filtered, s.schema); pErr == nil {
+				cErr := tbRoll.Commit(context.Background())
+				if cErr == nil || tbRoll.CommittedLocally() {
+					s.indexes = filtered
+				}
+			}
 			_ = tbRoll.Close()
 		}
 		s.metaMu.Unlock()
@@ -2373,6 +2361,24 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 		}
 		unlockRoll()
 	}
+
+	if commitErr := tb1.Commit(ctx); commitErr != nil {
+		committed := tb1.CommittedLocally()
+		_ = tb1.Close()
+		if !committed {
+			s.indexes = s.indexes[:len(s.indexes)-1]
+		}
+		s.metaMu.Unlock()
+		unlockPhase1()
+		if committed {
+			rollbackBuilding()
+		}
+		return IndexSpec{}, commitErr
+	}
+	_ = tb1.Close()
+	snap, snapErr := engStorage.NewSnapshot(ctx)
+	s.metaMu.Unlock()
+	unlockPhase1()
 
 	// Phase 2: Online paginated Snapshot backfill (500 docs/chunk for B-Tree/BM25; 128 docs/chunk for HNSW vector)
 	if snapErr != nil {
@@ -2628,6 +2634,7 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	if err != nil {
 		s.metaMu.Unlock()
 		unlockPhase3()
+		rollbackBuilding()
 		return IndexSpec{}, err
 	}
 	if specType == IndexTypeFullText {
@@ -2638,6 +2645,7 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 		_ = tb3.Close()
 		s.metaMu.Unlock()
 		unlockPhase3()
+		rollbackBuilding()
 		return IndexSpec{}, err
 	}
 	commitErr := tb3.Commit(ctx)
@@ -2650,6 +2658,9 @@ func (s *PebbleStore) CreateIndexEx(ctx context.Context, rawSpec IndexSpec) (Ind
 	s.metaMu.Unlock()
 	unlockPhase3()
 	if commitErr != nil {
+		if !committedLocally {
+			rollbackBuilding()
+		}
 		return IndexSpec{}, commitErr
 	}
 	return readySpec, nil

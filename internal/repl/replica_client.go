@@ -339,7 +339,15 @@ func (rc *ReplicaClient) runOnce() error {
 	_ = conn.SetDeadline(time.Time{})
 	slog.Info("Replica streaming WAL from primary", "primary", cfg.PrimaryAddr, "from_lsn", fromLSN)
 
-	br := bufio.NewReaderSize(replDeadlineReader{conn: conn, timeout: replReadTimeout}, 64*1024)
+	return rc.consumeStream(conn)
+}
+
+func (rc *ReplicaClient) consumeStream(conn net.Conn) error {
+	var readTimeout atomic.Int64
+	readTimeout.Store(int64(replSnapshotBootstrapTimeout))
+	awaitingFirstFrame := true
+
+	br := bufio.NewReaderSize(replDynamicDeadlineReader{conn: conn, timeout: &readTimeout}, 64*1024)
 	sendAck := func(lsn uint64) error {
 		var ack [9]byte
 		ack[0] = protocol.ReplAckApplied
@@ -354,8 +362,19 @@ func (rc *ReplicaClient) runOnce() error {
 		if err != nil {
 			return err
 		}
+		if awaitingFirstFrame {
+			awaitingFirstFrame = false
+			if frameType == protocol.ReplFrameSnapshot {
+				readTimeout.Store(int64(replSnapshotChunkTimeout))
+			} else {
+				readTimeout.Store(int64(replReadTimeout))
+			}
+		}
 		switch frameType {
 		case protocol.ReplFrameSnapshot:
+			// Refresh a per-chunk read deadline during snapshot streaming so large transfers
+			// never hit a total-duration timeout while stalled links still fail cleanly.
+			readTimeout.Store(int64(replSnapshotChunkTimeout))
 			var hdr [16]byte
 			if _, err := io.ReadFull(br, hdr[:]); err != nil {
 				return err
@@ -363,7 +382,7 @@ func (rc *ReplicaClient) runOnce() error {
 			baseLSN := binary.LittleEndian.Uint64(hdr[0:8])
 			archiveLen := int64(binary.LittleEndian.Uint64(hdr[8:16]))
 
-			eng = store.GetEngine()
+			eng := store.GetEngine()
 			if eng == nil {
 				return store.ErrEngineClosed
 			}
@@ -405,6 +424,7 @@ func (rc *ReplicaClient) runOnce() error {
 			if err := sendAck(rc.appliedLSN.Load()); err != nil {
 				return err
 			}
+			readTimeout.Store(int64(replReadTimeout))
 
 		case protocol.ReplFrameRecord:
 			const maxBatchRecords = 128
@@ -453,7 +473,7 @@ func (rc *ReplicaClient) runOnce() error {
 				batchBytes += len(nextRaw)
 			}
 
-			eng = store.GetEngine()
+			eng := store.GetEngine()
 			if eng == nil {
 				return store.ErrEngineClosed
 			}

@@ -165,6 +165,7 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 		if cErr != nil {
 			return cErr
 		}
+		tbClean.SetSkipFencing(true)
 		for _, cl := range pendingCleanups {
 			for _, orphan := range cl.orphans {
 				iStart, iEnd := storage.IndexRange(storage.NSIndex, cl.meta.ID, orphan.ID)
@@ -313,12 +314,14 @@ func (cm *CollectionManager) ReloadFromDisk(eng *Engine) error {
 	// Ensure _system collection exists (colID=0) on primary nodes.
 	if _, hasSys := cm.collections[globalconst.SystemCollectionName]; !hasSys && !eng.IsReplica() {
 		ps, err := cm.createCollectionLocked(eng, globalconst.SystemCollectionName, true)
+		if ps != nil {
+			cm.collections[globalconst.SystemCollectionName] = ps
+			cm.byID[ps.colID] = ps
+			cm.historicalNames[ps.colID] = globalconst.SystemCollectionName
+		}
 		if err != nil {
 			return fmt.Errorf("failed to initialize _system collection: %w", err)
 		}
-		cm.collections[globalconst.SystemCollectionName] = ps
-		cm.byID[ps.colID] = ps
-		cm.historicalNames[ps.colID] = globalconst.SystemCollectionName
 	}
 
 	slog.Info("Collection catalog initialized from Pebble", "collections", len(cm.collections))

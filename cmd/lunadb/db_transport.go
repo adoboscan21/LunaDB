@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -58,23 +59,56 @@ type dbClient interface {
 	Watch(ctx context.Context, opts map[string]any, onEvent func(event map[string]any) error) error
 }
 
-func openDBClient(ctx context.Context, opts dbConnectOptions) (dbClient, error) {
-	rawURI := firstNonEmpty(opts.URI, os.Getenv("LUNADB_URI"))
-	rawEdge := firstNonEmpty(opts.EdgeURL, os.Getenv("LUNADB_EDGE_URL"))
-	tok := firstNonEmpty(opts.Token, os.Getenv("LUNADB_AUTH_TOKEN"), os.Getenv("LUNADB_TOKEN"))
-	user := firstNonEmpty(opts.Username, os.Getenv("LUNADB_USER"))
-	pass := firstNonEmpty(opts.Password, os.Getenv("LUNADB_PASSWORD"))
+func resolveDBTransport(opts dbConnectOptions) (useEdge bool, rawURI, rawEdge, tok, user, pass string, ok bool) {
+	flagURI := strings.TrimSpace(opts.URI)
+	flagEdge := strings.TrimSpace(opts.EdgeURL)
+	envURI := strings.TrimSpace(os.Getenv("LUNADB_URI"))
+	envEdge := strings.TrimSpace(os.Getenv("LUNADB_EDGE_URL"))
+	envTok := firstNonEmpty(os.Getenv("LUNADB_AUTH_TOKEN"), os.Getenv("LUNADB_TOKEN"))
+	envUser := strings.TrimSpace(os.Getenv("LUNADB_USER"))
+	envPass := strings.TrimSpace(os.Getenv("LUNADB_PASSWORD"))
 
-	if rawEdge != "" && opts.URI == "" {
+	rawURI = firstNonEmpty(flagURI, envURI)
+	rawEdge = firstNonEmpty(flagEdge, envEdge)
+	tok = firstNonEmpty(opts.Token, envTok)
+	user = firstNonEmpty(opts.Username, envUser)
+	pass = firstNonEmpty(opts.Password, envPass)
+
+	// Explicit CLI target flags always take precedence over environment variables.
+	if flagURI != "" {
+		return false, rawURI, rawEdge, tok, user, pass, true
+	}
+	if flagEdge != "" {
+		return true, rawURI, rawEdge, tok, user, pass, true
+	}
+
+	// Neither --uri nor --edge-url flag was passed: prefer LUNADB_URI unless it lacks credentials
+	// and explicit Edge credentials were supplied alongside LUNADB_EDGE_URL.
+	if envURI != "" {
+		hasExplicitEdgeCreds := envTok != "" || (envUser != "" && envPass != "")
+		if parsed, err := parseLunaDBURI(envURI); err == nil {
+			uriHasCreds := parsed.Token != "" || (parsed.Username != "" && parsed.Password != "")
+			if !uriHasCreds && envEdge != "" && hasExplicitEdgeCreds {
+				return true, rawURI, rawEdge, tok, user, pass, true
+			}
+		}
+		return false, rawURI, rawEdge, tok, user, pass, true
+	}
+	if envEdge != "" {
+		return true, rawURI, rawEdge, tok, user, pass, true
+	}
+	return false, "", "", tok, user, pass, false
+}
+
+func openDBClient(ctx context.Context, opts dbConnectOptions) (dbClient, error) {
+	useEdge, rawURI, rawEdge, tok, user, pass, ok := resolveDBTransport(opts)
+	if !ok {
+		return nil, errors.New("database target required: pass --uri <lunadb://...> (or LUNADB_URI) or --edge-url <https://...> (or LUNADB_EDGE_URL)")
+	}
+	if useEdge {
 		return newEdgeDBClient(rawEdge, tok, user, pass, opts.CertPath, opts.ServerName, opts.Insecure)
 	}
-	if rawURI != "" {
-		return dialL4DBClientWithRetry(ctx, rawURI, tok, user, pass, opts.CertPath, opts.ServerName, opts.Insecure)
-	}
-	if rawEdge != "" {
-		return newEdgeDBClient(rawEdge, tok, user, pass, opts.CertPath, opts.ServerName, opts.Insecure)
-	}
-	return nil, errors.New("database target required: pass --uri <lunadb://...> (or LUNADB_URI) or --edge-url <https://...> (or LUNADB_EDGE_URL)")
+	return dialL4DBClientWithRetry(ctx, rawURI, tok, user, pass, opts.CertPath, opts.ServerName, opts.Insecure)
 }
 
 // ============================================================================
@@ -465,73 +499,190 @@ func (c *l4DBClient) InsertBatch(ctx context.Context, col string, items map[stri
 	}
 	sort.Strings(keys)
 
-	rawArr := make([]bson.Raw, 0, len(keys))
-	for _, k := range keys {
-		rawArr = append(rawArr, bson.Raw(items[k]))
-	}
-	payload, err := bson.Marshal(bson.M{"array": rawArr})
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
-		return protocol.WriteCollectionItemSetManyCommand(w, col, payload)
+	return runInsertBatch(ctx, col, keys, items, onDuplicate, batchTransportOps{
+		getMany: func(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
+			return c.GetMany(ctx, col, keys, "", 0)
+		},
+		setMany: func(ctx context.Context, col string, subKeys []string, items map[string][]byte) (int, int, int, error) {
+			rawArr := make([]bson.Raw, 0, len(subKeys))
+			for _, k := range subKeys {
+				rawArr = append(rawArr, bson.Raw(items[k]))
+			}
+			payload, err := bson.Marshal(bson.M{"array": rawArr})
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			st, msg, data, err := c.roundTrip(ctx, func(w io.Writer) error {
+				return protocol.WriteCollectionItemSetManyCommand(w, col, payload)
+			})
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			if st != protocol.StatusOk {
+				return 0, 0, 0, formatWireErr(st, msg, data)
+			}
+			ins, dup, inv := parseSetManySummaryEx(msg, len(subKeys))
+			return ins, dup, inv, nil
+		},
+		updateMany: func(ctx context.Context, col string, updateItems []bson.M) (int, int, error) {
+			uPayload, err := bson.Marshal(bson.M{"array": updateItems})
+			if err != nil {
+				return 0, 0, err
+			}
+			uSt, uMsg, uData, uErr := c.roundTrip(ctx, func(w io.Writer) error {
+				return protocol.WriteCollectionItemUpdateManyCommand(w, col, uPayload)
+			})
+			if uErr != nil {
+				return 0, 0, uErr
+			}
+			if uSt != protocol.StatusOk {
+				return 0, 0, formatWireErr(uSt, uMsg, uData)
+			}
+			upd, failed := parseUpdateManySummary(uMsg)
+			return upd, failed, nil
+		},
 	})
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	if st != protocol.StatusOk {
-		return 0, 0, 0, formatWireErr(st, msg, data)
-	}
-
-	inserted, duplicated := parseSetManySummary(msg, len(items))
-	switch onDuplicate {
-	case "skip":
-		return inserted, 0, duplicated, nil
-	case "fail":
-		if duplicated > 0 {
-			return inserted, 0, duplicated, fmt.Errorf("duplicate key conflict: %d document(s) already exist in %q", duplicated, col)
-		}
-		return inserted, 0, 0, nil
-	case "upsert":
-		if duplicated == 0 {
-			return inserted, 0, 0, nil
-		}
-		updateItems, uBuildErr := buildUpdateManyPayload(keys, items)
-		if uBuildErr != nil {
-			return inserted, 0, 0, uBuildErr
-		}
-		if len(updateItems) == 0 {
-			return inserted, 0, duplicated, nil
-		}
-		uPayload, uMarshalErr := bson.Marshal(bson.M{"array": updateItems})
-		if uMarshalErr != nil {
-			return inserted, 0, 0, uMarshalErr
-		}
-		uSt, uMsg, uData, uErr := c.roundTrip(ctx, func(w io.Writer) error {
-			return protocol.WriteCollectionItemUpdateManyCommand(w, col, uPayload)
-		})
-		if uErr != nil {
-			return inserted, 0, 0, uErr
-		}
-		if uSt != protocol.StatusOk {
-			return inserted, 0, 0, formatWireErr(uSt, uMsg, uData)
-		}
-		updated, failed := parseUpdateManySummary(uMsg)
-		return inserted, updated, failed, nil
-	default:
-		return inserted, 0, duplicated, nil
-	}
 }
 
-func buildUpdateManyPayload(keys []string, items map[string][]byte) ([]bson.M, error) {
+type batchTransportOps struct {
+	getMany    func(ctx context.Context, col string, keys []string) ([]bson.M, []string, error)
+	setMany    func(ctx context.Context, col string, keys []string, items map[string][]byte) (inserted, duplicated, invalid int, err error)
+	updateMany func(ctx context.Context, col string, updateItems []bson.M) (updated, failed int, err error)
+}
+
+func runInsertBatch(ctx context.Context, col string, keys []string, items map[string][]byte, onDuplicate string, ops batchTransportOps) (int, int, int, error) {
+	if onDuplicate != "upsert" {
+		inserted, duplicated, invalid, err := ops.setMany(ctx, col, keys, items)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		switch onDuplicate {
+		case "skip":
+			return inserted, 0, duplicated + invalid, nil
+		case "fail":
+			if duplicated > 0 {
+				return inserted, 0, duplicated + invalid, fmt.Errorf("duplicate key conflict: %d document(s) already exist in %q", duplicated, col)
+			}
+			return inserted, 0, invalid, nil
+		default:
+			return inserted, 0, duplicated + invalid, nil
+		}
+	}
+
+	// Upsert: batch-read existing keys via MGET first so new inserts go only to SetMany
+	// and existing documents go only to UpdateMany (avoiding redundant updates, double-counting,
+	// and spurious updated_at/CDC mutations on freshly inserted docs).
+	_, missingKeys, err := ops.getMany(ctx, col, keys)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	missingSet := make(map[string]struct{}, len(missingKeys))
+	for _, k := range missingKeys {
+		missingSet[k] = struct{}{}
+	}
+	newKeys := make([]string, 0, len(missingKeys))
+	existingKeys := make([]string, 0, max(0, len(keys)-len(missingKeys)))
+	for _, k := range keys {
+		if _, isMissing := missingSet[k]; isMissing {
+			newKeys = append(newKeys, k)
+		} else {
+			existingKeys = append(existingKeys, k)
+		}
+	}
+
+	updateItems, skippedCount, err := buildUpdateManyPayload(existingKeys, items)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	var inserted, invalidCount int
+	if len(newKeys) > 0 {
+		var raceDup int
+		inserted, raceDup, invalidCount, err = ops.setMany(ctx, col, newKeys, items)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if raceDup > 0 {
+			var racedKeys []string
+			if raceDup >= len(newKeys) {
+				racedKeys = newKeys
+			} else {
+				afterDocs, _, mErr := ops.getMany(ctx, col, newKeys)
+				if mErr != nil {
+					return inserted, 0, skippedCount + invalidCount, mErr
+				}
+				racedKeys = detectRacedKeys(newKeys, items, afterDocs)
+			}
+			if len(racedKeys) > 0 {
+				raceUpdates, raceOnlyID, bErr := buildUpdateManyPayload(racedKeys, items)
+				if bErr != nil {
+					return inserted, 0, skippedCount + invalidCount, bErr
+				}
+				updateItems = append(updateItems, raceUpdates...)
+				skippedCount += raceOnlyID
+			}
+			if raceDup > len(racedKeys) {
+				skippedCount += raceDup - len(racedKeys)
+			}
+		}
+	}
+
+	var updated, failedCount int
+	if len(updateItems) > 0 {
+		updated, failedCount, err = ops.updateMany(ctx, col, updateItems)
+		if err != nil {
+			return inserted, 0, skippedCount + invalidCount, err
+		}
+	}
+	return inserted, updated, skippedCount + invalidCount + failedCount, nil
+}
+
+func detectRacedKeys(newKeys []string, items map[string][]byte, storedDocs []bson.M) []string {
+	storedByID := make(map[string]bson.M, len(storedDocs))
+	for _, d := range storedDocs {
+		if id, ok := d["_id"].(string); ok && id != "" {
+			storedByID[id] = d
+		}
+	}
+	var raced []string
+	for _, k := range newKeys {
+		stored, ok := storedByID[k]
+		if !ok {
+			continue
+		}
+		var want bson.M
+		if err := bson.Unmarshal(items[k], &want); err != nil {
+			continue
+		}
+		differs := false
+		for fk, fv := range want {
+			if fk == "_id" {
+				continue
+			}
+			sv, exists := stored[fk]
+			if !exists || !reflect.DeepEqual(sv, fv) {
+				differs = true
+				break
+			}
+		}
+		if differs {
+			raced = append(raced, k)
+		}
+	}
+	return raced
+}
+
+func buildUpdateManyPayload(keys []string, items map[string][]byte) ([]bson.M, int, error) {
 	updateItems := make([]bson.M, 0, len(keys))
+	onlyIDSkipped := 0
 	for _, k := range keys {
 		var doc bson.M
 		if err := bson.Unmarshal(items[k], &doc); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		delete(doc, "_id")
 		if len(doc) == 0 {
+			onlyIDSkipped++
 			continue
 		}
 		updateItems = append(updateItems, bson.M{
@@ -539,17 +690,19 @@ func buildUpdateManyPayload(keys []string, items map[string][]byte) ([]bson.M, e
 			"patch": bson.M{"$set": doc},
 		})
 	}
-	return updateItems, nil
+	return updateItems, onlyIDSkipped, nil
 }
 
-func parseSetManySummary(msg string, total int) (inserted int, duplicated int) {
+func parseSetManySummaryEx(msg string, total int) (inserted int, duplicated int, invalid int) {
 	// Server returns: "OK: %d items set. %d duplicates skipped. %d invalid."
-	var invalid int
 	n, _ := fmt.Sscanf(msg, "OK: %d items set. %d duplicates skipped. %d invalid.", &inserted, &duplicated, &invalid)
 	if n == 3 {
-		return inserted, duplicated
+		return inserted, duplicated, invalid
 	}
-	return total, 0
+	if n == 2 {
+		return inserted, duplicated, 0
+	}
+	return total, 0, 0
 }
 
 func parseUpdateManySummary(msg string) (updated int, failed int) {
@@ -1092,14 +1245,6 @@ func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[st
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	docs := make([]bson.M, 0, len(keys))
-	for _, k := range keys {
-		var m bson.M
-		if err := bson.Unmarshal(items[k], &m); err != nil {
-			return 0, 0, 0, err
-		}
-		docs = append(docs, m)
-	}
 
 	sendBSONRPC := func(payload bson.M) (string, error) {
 		bodyBytes, err := bson.Marshal(payload)
@@ -1117,47 +1262,43 @@ func (e *edgeDBClient) InsertBatch(ctx context.Context, col string, items map[st
 		return out.Message, nil
 	}
 
-	msg, err := sendBSONRPC(bson.M{
-		"op":         "set_many",
-		"collection": col,
-		"docs":       docs,
+	return runInsertBatch(ctx, col, keys, items, onDuplicate, batchTransportOps{
+		getMany: func(ctx context.Context, col string, keys []string) ([]bson.M, []string, error) {
+			return e.GetMany(ctx, col, keys, "", 0)
+		},
+		setMany: func(ctx context.Context, col string, subKeys []string, items map[string][]byte) (int, int, int, error) {
+			docs := make([]bson.M, 0, len(subKeys))
+			for _, k := range subKeys {
+				var m bson.M
+				if err := bson.Unmarshal(items[k], &m); err != nil {
+					return 0, 0, 0, err
+				}
+				docs = append(docs, m)
+			}
+			msg, err := sendBSONRPC(bson.M{
+				"op":         "set_many",
+				"collection": col,
+				"docs":       docs,
+			})
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			ins, dup, inv := parseSetManySummaryEx(msg, len(subKeys))
+			return ins, dup, inv, nil
+		},
+		updateMany: func(ctx context.Context, col string, updateItems []bson.M) (int, int, error) {
+			uMsg, err := sendBSONRPC(bson.M{
+				"op":         "update_many",
+				"collection": col,
+				"items":      updateItems,
+			})
+			if err != nil {
+				return 0, 0, err
+			}
+			upd, failed := parseUpdateManySummary(uMsg)
+			return upd, failed, nil
+		},
 	})
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	inserted, duplicated := parseSetManySummary(msg, len(items))
-	switch onDuplicate {
-	case "skip":
-		return inserted, 0, duplicated, nil
-	case "fail":
-		if duplicated > 0 {
-			return inserted, 0, duplicated, fmt.Errorf("duplicate key conflict: %d document(s) already exist in %q", duplicated, col)
-		}
-		return inserted, 0, 0, nil
-	case "upsert":
-		if duplicated == 0 {
-			return inserted, 0, 0, nil
-		}
-		updateItems, uBuildErr := buildUpdateManyPayload(keys, items)
-		if uBuildErr != nil {
-			return inserted, 0, 0, uBuildErr
-		}
-		if len(updateItems) == 0 {
-			return inserted, 0, duplicated, nil
-		}
-		uMsg, err := sendBSONRPC(bson.M{
-			"op":         "update_many",
-			"collection": col,
-			"items":      updateItems,
-		})
-		if err != nil {
-			return inserted, 0, 0, err
-		}
-		updated, failed := parseUpdateManySummary(uMsg)
-		return inserted, updated, failed, nil
-	default:
-		return inserted, 0, duplicated, nil
-	}
 }
 
 func (e *edgeDBClient) QueryPage(ctx context.Context, col string, query map[string]any) ([]bson.M, string, bson.M, error) {

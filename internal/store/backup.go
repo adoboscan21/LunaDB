@@ -31,6 +31,7 @@ type RestoreOptions struct {
 	RequireEncrypted bool             // Fail closed if archive lacks LENC header when EncryptionKey is configured
 	TargetTime       time.Time        // Optional PITR stop timestamp (UTC); zero = replay all archived segments
 	TargetLSN        uint64           // Optional PITR stop LSN; 0 = ignore LSN ceiling
+	NewClusterID     string           // Optional new ClusterID for forked PITR restores (purges NSRepl/MetaRepl, sets Term=1)
 }
 
 // CreateBackup creates a 100% online, non-blocking standalone .tar.zst backup archive with SHA-256 manifest.
@@ -323,24 +324,45 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	}
 	savedOpts := eng.Options()
 	savedLeaseRequired := eng.IsLeaseRequired()
+	savedLease, hasSavedLease := eng.SnapshotLease()
 	savedRole := eng.Role()
+	savedReplEnabled := eng.replEnabled.Load()
+	eng.replMu.Lock()
+	savedPreHook := eng.onReplPreHook
+	savedCommitHook := eng.onReplHook
+	eng.replMu.Unlock()
 	savedQuota := eng.GetQuota()
 	savedSuspended, savedSuspReason, _ := eng.IsSuspended()
-	savedOpts.LeaseRequired = savedLeaseRequired
+	// Defer LeaseRequired arming until after reloadActiveCM finishes so catalog initialization
+	// never self-fences during restore or rollback.
+	savedOpts.LeaseRequired = false
 	savedOpts.Role = savedRole
+	savedOpts.ReplicationEnabled = savedReplEnabled
+	savedOpts.OnReplPreCommit = savedPreHook
+	savedOpts.OnReplCommit = savedCommitHook
 	dataDir := eng.DataDir()
 
-	reapplyRuntimeState := func(e *Engine) {
+	reapplyRuntimeState := func(e *Engine, applyLeaseReq, restoreLease bool) {
 		if e == nil {
 			return
 		}
-		e.SetLeaseRequired(savedLeaseRequired)
 		e.SetRole(savedRole)
+		e.SetReplicationEnabled(savedReplEnabled)
+		e.SetReplPreCommitHook(savedPreHook)
+		e.SetReplCommitHook(savedCommitHook)
 		e.SetQuota(savedQuota)
 		if savedSuspended {
 			e.Suspend(savedSuspReason)
 		} else {
 			e.Resume()
+		}
+		if restoreLease && hasSavedLease {
+			e.RestoreLease(savedLease)
+		}
+		if applyLeaseReq {
+			e.SetLeaseRequired(savedLeaseRequired)
+		} else {
+			e.SetLeaseRequired(false)
 		}
 	}
 
@@ -422,7 +444,9 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		return nil
 	}
 
+	reinitPath := filepath.Join(dataDir, ".reinit_branch")
 	restoreOldAndReopen := func() {
+		_ = os.Remove(reinitPath)
 		if GetEngine() != nil {
 			_ = CloseEngine()
 		}
@@ -444,8 +468,9 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		_ = storage.SyncDir(dataDir)
 		if reErr := InitEngine(savedOpts); reErr == nil {
 			reEng := GetEngine()
-			reapplyRuntimeState(reEng)
+			reapplyRuntimeState(reEng, false, true)
 			_ = reloadActiveCM(reEng)
+			reapplyRuntimeState(reEng, true, true)
 		}
 	}
 
@@ -482,7 +507,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		restoreOldAndReopen()
 		return ErrEngineClosed
 	}
-	reapplyRuntimeState(newEng)
+	reapplyRuntimeState(newEng, false, true)
 	if err := newEng.ResetLSNToBase(manifest.BaseLSN); err != nil {
 		restoreOldAndReopen()
 		return fmt.Errorf("failed to align restored engine LSN to base %d: %w", manifest.BaseLSN, err)
@@ -513,12 +538,59 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		return fmt.Errorf("%w: incomplete PITR WAL chain (replayed up to LSN %d, requested TargetLSN %d)", ErrInvalidBackup, newEng.LastLSN(), opts.TargetLSN)
 	}
 
+	// 4b. Optional ClusterID rotation for forked PITR restores (reuses storage.OpenPebble .reinit_branch hygiene
+	// to atomically purge NSRepl + MetaRepl with pebble.Sync, set ParentClusterID/BranchLSN/Term=1, and reset LSN=0).
+	clusterRotated := false
+	if newCID := strings.TrimSpace(opts.NewClusterID); newCID != "" && newCID != manifest.ClusterID {
+		restoredLSN := newEng.LastLSN()
+		branchSpec := storage.BranchReinitSpec{
+			NewClusterID:    newCID,
+			ParentClusterID: manifest.ClusterID,
+			BranchLSN:       restoredLSN,
+		}
+		specBytes, sErr := json.Marshal(branchSpec)
+		if sErr != nil {
+			restoreOldAndReopen()
+			return fmt.Errorf("failed to encode cluster rotation metadata: %w", sErr)
+		}
+		if wErr := storage.AtomicWriteFile(reinitPath, specBytes, 0640); wErr != nil {
+			restoreOldAndReopen()
+			return fmt.Errorf("failed to write .reinit_branch for cluster rotation: %w", wErr)
+		}
+		if cErr := CloseEngine(); cErr != nil {
+			restoreOldAndReopen()
+			return fmt.Errorf("failed to close engine for cluster rotation: %w", cErr)
+		}
+		if rErr := InitEngine(savedOpts); rErr != nil {
+			restoreOldAndReopen()
+			return fmt.Errorf("failed to reopen engine for cluster rotation: %w", rErr)
+		}
+		newEng = GetEngine()
+		if newEng == nil {
+			restoreOldAndReopen()
+			return ErrEngineClosed
+		}
+		reapplyRuntimeState(newEng, false, false)
+		if rErr := newEng.ResetLSNToBase(0); rErr != nil {
+			restoreOldAndReopen()
+			return fmt.Errorf("failed to reset LSN after cluster rotation: %w", rErr)
+		}
+		newEng.SetLatestVerifiedBackupLSN(0)
+		clusterRotated = true
+		slog.Info("Rotated cluster identity after restore",
+			"parent_cluster_id", manifest.ClusterID,
+			"new_cluster_id", newCID,
+			"branch_lsn", restoredLSN,
+			"term", newEng.Term(),
+		)
+	}
+
 	// 5. Reload CollectionManager cleanly before retiring backupOldPebble.
 	if err := reloadActiveCM(newEng); err != nil {
 		restoreOldAndReopen()
 		return fmt.Errorf("failed to reload catalog after restore: %w", err)
 	}
-	reapplyRuntimeState(newEng)
+	reapplyRuntimeState(newEng, true, !clusterRotated)
 	if hadOldPebble {
 		_ = os.RemoveAll(backupOldPebble)
 	}

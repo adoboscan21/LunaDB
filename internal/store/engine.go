@@ -746,19 +746,73 @@ func (e *Engine) LatestVerifiedBackupLSN() uint64 {
 }
 
 func (e *Engine) SetReplicationEnabled(enabled bool) {
+	e.mu.Lock()
+	e.opts.ReplicationEnabled = enabled
+	e.mu.Unlock()
 	e.replEnabled.Store(enabled)
 }
 
 func (e *Engine) SetReplPreCommitHook(fn func() error) {
+	e.mu.Lock()
+	e.opts.OnReplPreCommit = fn
+	e.mu.Unlock()
 	e.replMu.Lock()
 	e.onReplPreHook = fn
 	e.replMu.Unlock()
 }
 
 func (e *Engine) SetReplCommitHook(fn func(lsn uint64, recBytes []byte) error) {
+	e.mu.Lock()
+	e.opts.OnReplCommit = fn
+	e.mu.Unlock()
 	e.replMu.Lock()
 	e.onReplHook = fn
 	e.replMu.Unlock()
+}
+
+// LeaseSnapshot captures the engine's lease fencing state for lossless reopen/rollback.
+type LeaseSnapshot struct {
+	Term           uint64
+	LeaseID        string
+	ExpiresAt      time.Time
+	HadValidLease  bool
+	FenceSweepDone bool
+}
+
+// SnapshotLease returns the current lease state when a lease has been set (!expiresAt.IsZero()).
+func (e *Engine) SnapshotLease() (LeaseSnapshot, bool) {
+	if e == nil {
+		return LeaseSnapshot{}, false
+	}
+	e.leaseMu.RLock()
+	st := e.lease
+	e.leaseMu.RUnlock()
+	if st.expiresAt.IsZero() {
+		return LeaseSnapshot{}, false
+	}
+	return LeaseSnapshot{
+		Term:           st.term,
+		LeaseID:        st.leaseID,
+		ExpiresAt:      st.expiresAt,
+		HadValidLease:  e.hadValidLease.Load(),
+		FenceSweepDone: e.fenceSweepDone.Load(),
+	}, true
+}
+
+// RestoreLease restores a previously captured lease state when !snap.ExpiresAt.IsZero().
+func (e *Engine) RestoreLease(snap LeaseSnapshot) {
+	if e == nil || snap.ExpiresAt.IsZero() {
+		return
+	}
+	e.leaseMu.Lock()
+	e.lease = leaseState{
+		term:      snap.Term,
+		leaseID:   snap.LeaseID,
+		expiresAt: snap.ExpiresAt,
+	}
+	e.leaseMu.Unlock()
+	e.hadValidLease.Store(snap.HadValidLease)
+	e.fenceSweepDone.Store(snap.FenceSweepDone)
 }
 
 func (e *Engine) Stats() storage.EngineStats {
@@ -2173,19 +2227,29 @@ func (e *Engine) applyReplRecordsInternal(ctx context.Context, rawRecords [][]by
 			e.vecCache.EndWrite()
 			return err
 		}
-		invalidateReplDocCache()
-		e.docCache.EndWrite()
-		invalidateReplVecCache()
-		e.vecCache.EndWrite()
+		// Advance nextSeq strictly BEFORE releasing vecCache/docCache write barriers so any snapshot
+		// opened before this commit (readSeq <= old nextSeq) cannot poison vecPageCache with stale bytes,
+		// including after demotion or ResetLSNToBase where nextSeq may already exceed lastRec.LSN.
+		for {
+			cur := e.nextSeq.Load()
+			target := cur + 1
+			if lastRec.LSN+1 > target {
+				target = lastRec.LSN + 1
+			}
+			if e.nextSeq.CompareAndSwap(cur, target) {
+				break
+			}
+		}
 		e.replMu.Lock()
 		e.lastLSN.Store(lastRec.LSN)
 		e.assignedLSN = lastRec.LSN
 		e.lastAppliedReplCRC = lastRec.CRC32C
 		e.lastEncodedReplCRC = lastRec.CRC32C
 		e.replMu.Unlock()
-		if lastRec.LSN >= e.nextSeq.Load() {
-			e.nextSeq.Store(lastRec.LSN + 1)
-		}
+		invalidateReplDocCache()
+		e.docCache.EndWrite()
+		invalidateReplVecCache()
+		e.vecCache.EndWrite()
 		return nil
 	}
 
