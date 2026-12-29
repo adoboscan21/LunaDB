@@ -52,7 +52,7 @@ LunaDB v3.2.0 is built on a single unified **LSM-Tree + WAL** storage engine pow
 
 ### Prerequisites
 
-- **Go 1.24+** (verified on Go 1.26.1 with `CGO_ENABLED=0` on both Linux and Windows)
+- **Go 1.27.5+** (verified on Go 1.27.5 with `CGO_ENABLED=0` on both Linux and Windows)
 - **OpenSSL** (for local TLS certificate generation)
 
 ### Build from Source

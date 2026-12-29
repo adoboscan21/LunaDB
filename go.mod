@@ -1,6 +1,6 @@
 module lunadb
 
-go 1.24.4
+go 1.27.5
 
 require (
 	github.com/cockroachdb/pebble/v2 v2.1.7
