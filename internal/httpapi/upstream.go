@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -698,7 +699,7 @@ func isTransientDialError(err error) bool {
 	return errors.Is(err, ErrUpstreamUnavailable)
 }
 
-func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamConn, error) {
+func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamConn, bool, error) {
 	acqDeadline := time.Now().Add(p.cfg.AcquireTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(acqDeadline) {
 		acqDeadline = dl
@@ -710,13 +711,13 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
-			return nil, ErrPoolClosed
+			return nil, false, ErrPoolClosed
 		}
 
 		// 1. Prune stale idle connections (forward compaction -> safe in-place) and pop newest matching session (LIFO).
@@ -756,7 +757,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			for _, sc := range staleToClose {
 				sc.close()
 			}
-			return matched, nil
+			return matched, true, nil
 		}
 
 		// If our previous dial failed and ALL active/dialing sockets have now vanished, fail fast with 503.
@@ -772,7 +773,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 			for _, sc := range staleToClose {
 				sc.close()
 			}
-			return nil, errOut
+			return nil, false, errOut
 		}
 
 		totalSlots := p.establishedConns + p.dialingConns
@@ -791,7 +792,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 				p.dialingConns--
 				if p.closed {
 					p.mu.Unlock()
-					return nil, ErrPoolClosed
+					return nil, false, ErrPoolClosed
 				}
 				if !isTransientDialError(err) {
 					if p.establishedConns == 0 && p.dialingConns == 0 {
@@ -799,7 +800,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 					}
 					p.notifyOneWaiterLocked()
 					p.mu.Unlock()
-					return nil, err
+					return nil, false, err
 				}
 				p.lastDialErr = err
 				if p.establishedConns > 0 || p.dialingConns > 0 {
@@ -822,20 +823,20 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 				p.dialBackoffUntil = time.Time{}
 				p.broadcastWaitersLocked()
 				p.mu.Unlock()
-				return nil, err
+				return nil, false, err
 			}
 			p.mu.Lock()
 			p.dialingConns--
 			if p.closed {
 				p.mu.Unlock()
 				uc.close()
-				return nil, ErrPoolClosed
+				return nil, false, ErrPoolClosed
 			}
 			p.establishedConns++
 			p.dialBackoffUntil = time.Time{}
 			p.lastDialErr = nil
 			p.mu.Unlock()
-			return uc, nil
+			return uc, false, nil
 		}
 
 		// 3. Pool full (not in backoff), but another identity has an idle socket -> LRU evict oldest idle socket and dial.
@@ -858,7 +859,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 				p.dialingConns--
 				if p.closed {
 					p.mu.Unlock()
-					return nil, ErrPoolClosed
+					return nil, false, ErrPoolClosed
 				}
 				if !isTransientDialError(err) {
 					if p.establishedConns == 0 && p.dialingConns == 0 {
@@ -866,7 +867,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 					}
 					p.notifyOneWaiterLocked()
 					p.mu.Unlock()
-					return nil, err
+					return nil, false, err
 				}
 				p.lastDialErr = err
 				if p.establishedConns > 0 || p.dialingConns > 0 {
@@ -886,20 +887,20 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 				p.dialBackoffUntil = time.Time{}
 				p.broadcastWaitersLocked()
 				p.mu.Unlock()
-				return nil, err
+				return nil, false, err
 			}
 			p.mu.Lock()
 			p.dialingConns--
 			if p.closed {
 				p.mu.Unlock()
 				uc.close()
-				return nil, ErrPoolClosed
+				return nil, false, ErrPoolClosed
 			}
 			p.establishedConns++
 			p.dialBackoffUntil = time.Time{}
 			p.lastDialErr = nil
 			p.mu.Unlock()
-			return uc, nil
+			return uc, false, nil
 		}
 
 		// 4. All usable slots are busy (either at maxPoolSize or during dial backoff) -> wait until release or deadline.
@@ -954,7 +955,7 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 		remaining := time.Until(waitDeadline)
 		if remaining <= 0 {
 			p.removeWaiter(waitCh)
-			return nil, resolveWaitTimeout()
+			return nil, false, resolveWaitTimeout()
 		}
 
 		timer := time.NewTimer(remaining)
@@ -964,14 +965,14 @@ func (p *UpstreamPool) acquire(ctx context.Context, cred AuthCreds) (*upstreamCo
 		case <-ctx.Done():
 			timer.Stop()
 			p.removeWaiter(waitCh)
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		case <-p.baseCtx.Done():
 			timer.Stop()
 			p.removeWaiter(waitCh)
-			return nil, ErrPoolClosed
+			return nil, false, ErrPoolClosed
 		case <-timer.C:
 			p.removeWaiter(waitCh)
-			return nil, resolveWaitTimeout()
+			return nil, false, resolveWaitTimeout()
 		}
 	}
 }
@@ -1219,10 +1220,24 @@ func (p *UpstreamPool) HealthHello(ctx context.Context) (*protocol.ServerHello, 
 	}
 }
 
+func isStaleConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset")
+}
+
 // Exec borrows an authenticated persistent connection matching cred, executes writeFn,
 // and returns the decoded response. Connections are never retried after bytes are written.
 func (p *UpstreamPool) Exec(ctx context.Context, cred AuthCreds, writeFn func(io.Writer) error) (UpstreamResponse, error) {
-	uc, err := p.acquire(ctx, cred)
+	uc, _, err := p.acquire(ctx, cred)
 	if err != nil {
 		return UpstreamResponse{}, err
 	}
@@ -1233,6 +1248,35 @@ func (p *UpstreamPool) Exec(ctx context.Context, cred AuthCreds, writeFn func(io
 	}
 	healthy := !serverWillCloseConn(resp)
 	p.release(uc, healthy)
+	return resp, nil
+}
+
+// ExecRead executes an idempotent read command and transparently retries ONCE on a fresh
+// connection if a reused idle pooled socket was closed server-side (e.g. /admin/suspend -> /admin/resume).
+func (p *UpstreamPool) ExecRead(ctx context.Context, cred AuthCreds, writeFn func(io.Writer) error) (UpstreamResponse, error) {
+	uc, reused, err := p.acquire(ctx, cred)
+	if err != nil {
+		return UpstreamResponse{}, err
+	}
+	resp, rtErr := p.roundTripRaw(ctx, uc.conn, writeFn)
+	if rtErr != nil {
+		p.release(uc, false)
+		if reused && (ctx == nil || ctx.Err() == nil) && isStaleConnErr(rtErr) {
+			uc2, _, err2 := p.acquire(ctx, cred)
+			if err2 != nil {
+				return UpstreamResponse{}, err2
+			}
+			resp2, rtErr2 := p.roundTripRaw(ctx, uc2.conn, writeFn)
+			if rtErr2 != nil {
+				p.release(uc2, false)
+				return UpstreamResponse{}, rtErr2
+			}
+			p.release(uc2, !serverWillCloseConn(resp2))
+			return resp2, nil
+		}
+		return UpstreamResponse{}, rtErr
+	}
+	p.release(uc, !serverWillCloseConn(resp))
 	return resp, nil
 }
 

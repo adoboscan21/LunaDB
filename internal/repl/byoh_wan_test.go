@@ -162,10 +162,10 @@ func TestV33_PacedReaderThrottlingAndQuitCancel(t *testing.T) {
 	data := bytes.Repeat([]byte("a"), 192*1024) // 192 KiB
 	quit := make(chan struct{})
 	pr := &pacedReader{
-		r:           bytes.NewReader(data),
-		bytesPerSec: 1 << 20, // 1 MiB/s -> 192 KiB takes ~187ms
-		quit:        quit,
-		start:       time.Now(),
+		r:         bytes.NewReader(data),
+		staticBPS: 1 << 20, // 1 MiB/s -> 192 KiB takes ~187ms
+		cancel:    quit,
+		start:     time.Now(),
 	}
 	start := time.Now()
 	n, err := io.Copy(io.Discard, pr)
@@ -180,10 +180,10 @@ func TestV33_PacedReaderThrottlingAndQuitCancel(t *testing.T) {
 	// Verify immediate abort when quit closes.
 	q2 := make(chan struct{})
 	pr2 := &pacedReader{
-		r:           bytes.NewReader(bytes.Repeat([]byte("b"), 256*1024)),
-		bytesPerSec: 1024, // intentionally slow
-		quit:        q2,
-		start:       time.Now(),
+		r:         bytes.NewReader(bytes.Repeat([]byte("b"), 256*1024)),
+		staticBPS: 1024, // intentionally slow
+		cancel:    q2,
+		start:     time.Now(),
 	}
 	go func() {
 		time.Sleep(30 * time.Millisecond)

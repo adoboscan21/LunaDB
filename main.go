@@ -314,6 +314,9 @@ func (s *Server) serveConn(rawConn net.Conn, forceProxyV2 bool) {
 	// PROXY protocol v2 parsing BEFORE TLS handshake:
 	//   - forceProxyV2 (dedicated LUNADB_PROXY_SOCKET UDS): ALWAYS mandatory fail-closed.
 	//   - TCP listener: selective strictly for peer IPs matching LUNADB_TRUSTED_PROXY_CIDRS.
+	// Force IsLocalhostConn=false whenever traffic arrived through PROXY protocol v2 / UDS proxy
+	// so a proxied client asserting 127.0.0.1 / ::1 / ::ffff:127.0.0.1 can never bypass remote root restrictions.
+	fromProxy := forceProxyV2
 	if forceProxyV2 {
 		wrapped, pErr := proxyproto.ReadAndWrapMandatory(conn, proxyproto.DefaultReadTimeout)
 		if pErr != nil {
@@ -328,6 +331,9 @@ func (s *Server) serveConn(rawConn net.Conn, forceProxyV2 bool) {
 			slog.Warn("PROXY protocol v2 handshake rejected (fail-closed)", "peer_addr", rawConn.RemoteAddr(), "error", pErr)
 			_ = rawConn.Close()
 			return
+		}
+		if proxyproto.IsWrapped(wrapped) {
+			fromProxy = true
 		}
 		conn = wrapped
 	}
@@ -364,6 +370,9 @@ func (s *Server) serveConn(rawConn net.Conn, forceProxyV2 bool) {
 		activityTracker{},
 		conn,
 	)
+	if fromProxy {
+		h.IsLocalhostConn = false
+	}
 	h.Timeouts = handler.ConnectionTimeouts{
 		ReadTimeout:  s.cfg.ReadTimeout,
 		WriteTimeout: s.cfg.WriteTimeout,
@@ -463,7 +472,7 @@ func (s *Server) CloseListenerAndDrainClients() error {
 		<-s.proxyAcceptDone
 	}
 	if s.proxySocketPath != "" {
-		_ = os.Remove(s.proxySocketPath)
+		removeSocketIfUnixSocket(s.proxySocketPath)
 	}
 
 	timeout := s.cfg.ShutdownTimeout
@@ -728,6 +737,7 @@ func main() {
 		MemoryProfile:       cfg.MemoryProfile,
 		Role:                store.NodeRole(cfg.Role),
 		ReplicationEnabled:  cfg.ReplEnabled || cfg.WALArchiveDir != "" || s3Client != nil,
+		ReplicaWALArchive:   cfg.ReplicaWALArchive,
 		LeaseRequired:       false, // Armed right before opening the client TCP listener so local pre-listener bootstrap & PITR restores succeed cleanly.
 		WALArchiveDir:       cfg.WALArchiveDir,
 		ObjectStore:         s3Client,
@@ -875,6 +885,7 @@ func main() {
 				InsecureSkipVerify:  cfg.ReplInsecureSkipVerify,
 				MaxReconnectBackoff: cfg.ReplMaxBackoff,
 				OnAuthInvalidated:   handler.SyncReplicaAuthState,
+				OnSnapshotRestored:  replMgr.ResetArchivedLSN,
 			}, collectionManager)
 		} else {
 			slog.Warn("Node started in replica role without LUNADB_PRIMARY_ADDR configured")
@@ -918,6 +929,9 @@ func main() {
 	rawListener, err := net.Listen("tcp", cfg.Port)
 	if err != nil {
 		slog.Error("Fatal error starting TCP listener", "port", cfg.Port, "error", err)
+		replMgr.Close()
+		_ = store.CloseEngine()
+		tlsReloader.Close()
 		os.Exit(1)
 	}
 	slog.Info("TLS TCP server listening securely", "port", cfg.Port, "role", cfg.Role, "proxy_protocol_v2", len(trustedCIDRs) > 0)
@@ -925,19 +939,13 @@ func main() {
 	srv := NewServer(cfg, collectionManager, transactionManager, rawListener)
 	srv.SetTLSAndProxy(tlsConfig, trustedCIDRs)
 	if sockPath := strings.TrimSpace(cfg.ProxySocket); sockPath != "" {
-		if err := os.MkdirAll(filepath.Dir(sockPath), 0750); err != nil {
-			slog.Error("Fatal error creating LUNADB_PROXY_SOCKET parent dir", "socket", sockPath, "error", err)
-			os.Exit(1)
-		}
-		_ = os.Remove(sockPath)
-		proxyLn, pErr := net.Listen("unix", sockPath)
+		proxyLn, pErr := listenProxySocket(sockPath)
 		if pErr != nil {
-			slog.Error("Fatal error listening on LUNADB_PROXY_SOCKET", "socket", sockPath, "error", pErr)
-			os.Exit(1)
-		}
-		if cErr := os.Chmod(sockPath, 0660); cErr != nil {
-			_ = proxyLn.Close()
-			slog.Error("Fatal error chmod 0660 LUNADB_PROXY_SOCKET", "socket", sockPath, "error", cErr)
+			slog.Error("Fatal error setting up LUNADB_PROXY_SOCKET", "socket", sockPath, "error", pErr)
+			_ = rawListener.Close()
+			replMgr.Close()
+			_ = store.CloseEngine()
+			tlsReloader.Close()
 			os.Exit(1)
 		}
 		srv.SetProxySocketListener(proxyLn, sockPath)
@@ -1009,6 +1017,14 @@ func main() {
 		OnDemote: func() {
 			replMgr.ArmStrictSync(false)
 			srv.SetReplStreamer(nil)
+			if cfg.ReplicaWALArchive {
+				if eng := store.GetEngine(); eng != nil {
+					eng.SetReplicaWALArchive(true)
+				}
+				if cfg.WALArchiveDir != "" || s3Client != nil {
+					replMgr.StartPITRArchiver(2 * time.Second)
+				}
+			}
 			srv.DisconnectAllClientsForce(100 * time.Millisecond)
 		},
 		GetReplStatus: func() admin.ReplAdminStatus {
@@ -1080,6 +1096,7 @@ func main() {
 				InsecureSkipVerify:  cfg.ReplInsecureSkipVerify,
 				MaxReconnectBackoff: cfg.ReplMaxBackoff,
 				OnAuthInvalidated:   handler.SyncReplicaAuthState,
+				OnSnapshotRestored:  replMgr.ResetArchivedLSN,
 			}
 			if rcCfg.ServerName == "" && primaryAddr == cfg.PrimaryAddr {
 				rcCfg.ServerName = cfg.ReplServerName

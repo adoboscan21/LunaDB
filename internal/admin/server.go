@@ -37,19 +37,21 @@ type ReplicaLagStatus struct {
 
 // ReplAdminStatus describes the live replication policy, quorum health, and per-replica lag.
 type ReplAdminStatus struct {
-	SyncMode        string             `json:"sync_mode"`
-	MinSyncReplicas int                `json:"min_sync_replicas"`
-	SyncTimeoutMs   int64              `json:"sync_timeout_ms"`
-	HotWindowMaxMB  int64              `json:"hot_window_max_mb"`
-	SnapshotMaxMBps int64              `json:"snapshot_max_mbps"`
-	PrimaryLSN      uint64             `json:"primary_lsn"`
-	Term            uint64             `json:"term"`
-	QuorumHealthy   bool               `json:"quorum_healthy"`
-	InSyncCount     int                `json:"in_sync_count"`
-	ConnectedCount  int                `json:"connected_count"`
-	MaxLagLSN       uint64             `json:"max_lag_lsn"`
-	MaxLagMs        float64            `json:"max_lag_ms"`
-	Replicas        []ReplicaLagStatus `json:"replicas"`
+	SyncMode                string             `json:"sync_mode"`
+	MinSyncReplicas         int                `json:"min_sync_replicas"`
+	SyncTimeoutMs           int64              `json:"sync_timeout_ms"`
+	HotWindowMaxMB          int64              `json:"hot_window_max_mb"`
+	SnapshotMaxMBps         int64              `json:"snapshot_max_mbps"`
+	PrimaryLSN              uint64             `json:"primary_lsn"`
+	Term                    uint64             `json:"term"`
+	QuorumHealthy           bool               `json:"quorum_healthy"`
+	InSyncCount             int                `json:"in_sync_count"`
+	ConnectedCount          int                `json:"connected_count"`
+	MaxLagLSN               uint64             `json:"max_lag_lsn"`
+	MaxLagMs                float64            `json:"max_lag_ms"`
+	LatestVerifiedBackupLSN uint64             `json:"latest_verified_backup_lsn"`
+	ReplicaWALArchive       bool               `json:"replica_wal_archive"`
+	Replicas                []ReplicaLagStatus `json:"replicas"`
 }
 
 // ControlConfig wires the local Unix Domain Socket /admin/* server into engine, transaction, and server hooks.
@@ -886,6 +888,8 @@ func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
 		if st.Replicas == nil {
 			st.Replicas = []ReplicaLagStatus{}
 		}
+		st.LatestVerifiedBackupLSN = eng.LatestVerifiedBackupLSN()
+		st.ReplicaWALArchive = eng.ReplicaWALArchive()
 		writeAdminJSON(w, http.StatusOK, st)
 	case http.MethodPost:
 		if cs.cfg.SetReplPolicy == nil {
@@ -907,12 +911,13 @@ func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
 			writeAdminErr(w, http.StatusBadRequest, "min_sync_replicas must be >= 1 and sync_timeout_ms must be >= 50")
 			return
 		}
-		if req.HotWindowMaxMB != nil && *req.HotWindowMaxMB <= 0 {
-			writeAdminErr(w, http.StatusBadRequest, "hot_window_max_mb must be > 0")
+		const maxMBValue int64 = 1 << 20 // 1 TiB in MiB (prevents int64 << 20 overflow)
+		if req.HotWindowMaxMB != nil && (*req.HotWindowMaxMB <= 0 || *req.HotWindowMaxMB > maxMBValue) {
+			writeAdminErr(w, http.StatusBadRequest, "hot_window_max_mb must be in [1, 1048576]")
 			return
 		}
-		if req.SnapshotMaxMBps != nil && *req.SnapshotMaxMBps < 0 {
-			writeAdminErr(w, http.StatusBadRequest, "snapshot_max_mbps must be >= 0")
+		if req.SnapshotMaxMBps != nil && (*req.SnapshotMaxMBps < 0 || *req.SnapshotMaxMBps > maxMBValue) {
+			writeAdminErr(w, http.StatusBadRequest, "snapshot_max_mbps must be in [0, 1048576]")
 			return
 		}
 		if req.SyncMode != "" || req.HotWindowMaxMB == nil && req.SnapshotMaxMBps == nil {
@@ -934,6 +939,8 @@ func (cs *ControlServer) handleRepl(w http.ResponseWriter, r *http.Request) {
 		if st.Replicas == nil {
 			st.Replicas = []ReplicaLagStatus{}
 		}
+		st.LatestVerifiedBackupLSN = eng.LatestVerifiedBackupLSN()
+		st.ReplicaWALArchive = eng.ReplicaWALArchive()
 		writeAdminJSON(w, http.StatusOK, st)
 	default:
 		writeAdminErr(w, http.StatusMethodNotAllowed, fmt.Sprintf("method %s not allowed (expected GET or POST)", r.Method))

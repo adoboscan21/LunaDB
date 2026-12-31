@@ -40,6 +40,7 @@ type ReplicaClientConfig struct {
 	UsePlainTCP         bool          // Only for local loopback unit/chaos tests without TLS
 	MaxReconnectBackoff time.Duration // Bounded exponential backoff cap (default 5s; e.g. 15-30s for WAN)
 	OnAuthInvalidated   func()
+	OnSnapshotRestored  func(baseLSN uint64)
 }
 
 // ReplicaClient pulls snapshots and live WAL records continuously from the primary node.
@@ -460,6 +461,9 @@ func (rc *ReplicaClient) consumeStream(conn net.Conn, onHealthy func()) error {
 				rc.appliedLSN.Store(newEng.LastLSN())
 			} else {
 				rc.appliedLSN.Store(baseLSN)
+			}
+			if rc.cfg.OnSnapshotRestored != nil {
+				rc.cfg.OnSnapshotRestored(rc.appliedLSN.Load())
 			}
 			if rc.cm != nil {
 				_ = rc.cm.InitializeFromDisk()

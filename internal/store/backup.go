@@ -41,11 +41,22 @@ type RestoreOptions struct {
 // and by internal Primary -> Replica wire snapshot frames). Use CreateEncryptedOrPlainLocalBackup or
 // CreateBackupToS3 when optional AES-256-GCM encryption at rest is desired.
 func CreateBackup(destArchivePath string) (*storage.BackupManifest, error) {
-	return CreateEncryptedOrPlainLocalBackup(destArchivePath, nil)
+	return createBackupArchive(destArchivePath, nil, true)
+}
+
+// CreateEphemeralSnapshotBackup creates an unencrypted .tar.zst checkpoint archive strictly for
+// Primary -> Replica wire bootstrapping WITHOUT advancing LatestVerifiedBackupLSN (so S3 PITR WAL
+// retention pruning never treats an ephemeral wire snapshot as a durable base backup).
+func CreateEphemeralSnapshotBackup(destArchivePath string) (*storage.BackupManifest, error) {
+	return createBackupArchive(destArchivePath, nil, false)
 }
 
 // CreateEncryptedOrPlainLocalBackup creates an online local .tar.zst (or LENC AES-256-GCM encrypted) backup.
 func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*storage.BackupManifest, error) {
+	return createBackupArchive(destArchivePath, encKey, true)
+}
+
+func createBackupArchive(destArchivePath string, encKey []byte, markVerified bool) (*storage.BackupManifest, error) {
 	if strings.TrimSpace(destArchivePath) == "" {
 		return nil, fmt.Errorf("%w: empty destination backup path", ErrInvalidBackup)
 	}
@@ -82,7 +93,9 @@ func CreateEncryptedOrPlainLocalBackup(destArchivePath string, encKey []byte) (*
 		if err != nil {
 			return nil, fmt.Errorf("failed to archive backup: %w", err)
 		}
-		eng.SetLatestVerifiedBackupLSN(baseLSN)
+		if markVerified {
+			eng.SetLatestVerifiedBackupLSN(baseLSN)
+		}
 		return manifest, nil
 	}
 
@@ -327,6 +340,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	savedLease, hasSavedLease := eng.SnapshotLease()
 	savedRole := eng.Role()
 	savedReplEnabled := eng.replEnabled.Load()
+	savedReplicaWALArchive := eng.ReplicaWALArchive()
 	eng.replMu.Lock()
 	savedPreHook := eng.onReplPreHook
 	savedCommitHook := eng.onReplHook
@@ -338,6 +352,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 	savedOpts.LeaseRequired = false
 	savedOpts.Role = savedRole
 	savedOpts.ReplicationEnabled = savedReplEnabled
+	savedOpts.ReplicaWALArchive = savedReplicaWALArchive
 	savedOpts.OnReplPreCommit = savedPreHook
 	savedOpts.OnReplCommit = savedCommitHook
 	dataDir := eng.DataDir()
@@ -348,6 +363,7 @@ func RestoreBackupFromReader(ctx context.Context, src io.Reader, opts RestoreOpt
 		}
 		e.SetRole(savedRole)
 		e.SetReplicationEnabled(savedReplEnabled)
+		e.SetReplicaWALArchive(savedReplicaWALArchive)
 		e.SetReplPreCommitHook(savedPreHook)
 		e.SetReplCommitHook(savedCommitHook)
 		e.SetQuota(savedQuota)
@@ -802,9 +818,9 @@ func ReadWALArchiveSegmentFromReader(src io.Reader, encKey []byte, label string)
 }
 
 // ParseWALSegmentLSNBounds extracts (startLSN, endLSN, ok) from segment names like:
-//   - "lsn_0000000000000001_0000000000000050.lwal.zst"
-//   - "term_00000002_lsn_0000000000000051_0000000000000100.lwal.zst.enc"
-func ParseWALSegmentLSNBounds(nameOrKey string) (uint64, uint64, bool) {
+// ParseWALSegmentMeta parses term, startLSN, and endLSN from a WAL segment filename or S3 key.
+// Legacy names without a "term_" prefix return term=0.
+func ParseWALSegmentMeta(nameOrKey string) (term, startLSN, endLSN uint64, ok bool) {
 	base := path.Base(filepath.ToSlash(nameOrKey))
 	var trimmed string
 	switch {
@@ -813,22 +829,38 @@ func ParseWALSegmentLSNBounds(nameOrKey string) (uint64, uint64, bool) {
 	case strings.HasSuffix(base, ".lwal.zst"):
 		trimmed = strings.TrimSuffix(base, ".lwal.zst")
 	default:
-		return 0, 0, false
+		return 0, 0, 0, false
+	}
+	if strings.HasPrefix(trimmed, "term_") {
+		rest := strings.TrimPrefix(trimmed, "term_")
+		if uIdx := strings.IndexByte(rest, '_'); uIdx > 0 {
+			if tVal, err := strconv.ParseUint(rest[:uIdx], 10, 64); err == nil {
+				term = tVal
+			}
+		}
 	}
 	idx := strings.Index(trimmed, "lsn_")
 	if idx < 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	parts := strings.Split(trimmed[idx+4:], "_")
 	if len(parts) != 2 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	startLSN, err1 := strconv.ParseUint(parts[0], 10, 64)
 	endLSN, err2 := strconv.ParseUint(parts[1], 10, 64)
 	if err1 != nil || err2 != nil || endLSN < startLSN {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return startLSN, endLSN, true
+	return term, startLSN, endLSN, true
+}
+
+// ParseWALSegmentLSNBounds extracts (startLSN, endLSN, ok) from:
+//   - "lsn_0000000000000001_0000000000000050.lwal.zst"
+//   - "term_00000002_lsn_0000000000000051_0000000000000100.lwal.zst.enc"
+func ParseWALSegmentLSNBounds(nameOrKey string) (uint64, uint64, bool) {
+	_, startLSN, endLSN, ok := ParseWALSegmentMeta(nameOrKey)
+	return startLSN, endLSN, ok
 }
 
 func isWALSegmentFilename(name string) bool {
@@ -871,19 +903,27 @@ func replayPITRSegments(ctx context.Context, eng *Engine, archiveDir string, bas
 	}
 	type segItem struct {
 		path     string
+		term     uint64
 		startLSN uint64
 		endLSN   uint64
+		modTime  time.Time
 	}
 	var segs []segItem
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		if sLSN, eLSN, ok := ParseWALSegmentLSNBounds(entry.Name()); ok && eLSN > baseLSN {
+		if tVal, sLSN, eLSN, ok := ParseWALSegmentMeta(entry.Name()); ok && eLSN > baseLSN {
+			var mt time.Time
+			if fi, fErr := entry.Info(); fErr == nil {
+				mt = fi.ModTime()
+			}
 			segs = append(segs, segItem{
 				path:     filepath.Join(archiveDir, entry.Name()),
+				term:     tVal,
 				startLSN: sLSN,
 				endLSN:   eLSN,
+				modTime:  mt,
 			})
 		}
 	}
@@ -891,8 +931,22 @@ func replayPITRSegments(ctx context.Context, eng *Engine, archiveDir string, bas
 		if segs[i].startLSN != segs[j].startLSN {
 			return segs[i].startLSN < segs[j].startLSN
 		}
-		return segs[i].endLSN < segs[j].endLSN
+		if segs[i].endLSN != segs[j].endLSN {
+			return segs[i].endLSN < segs[j].endLSN
+		}
+		if segs[i].term != segs[j].term {
+			return segs[i].term > segs[j].term // Prefer higher term on identical LSN range
+		}
+		return segs[i].modTime.After(segs[j].modTime)
 	})
+	deduped := make([]segItem, 0, len(segs))
+	for _, sg := range segs {
+		if len(deduped) > 0 && deduped[len(deduped)-1].startLSN == sg.startLSN && deduped[len(deduped)-1].endLSN == sg.endLSN {
+			continue
+		}
+		deduped = append(deduped, sg)
+	}
+	segs = deduped
 
 	totalReplayed := 0
 	for _, sg := range segs {
@@ -924,21 +978,37 @@ func replayS3PITRSegments(ctx context.Context, eng *Engine, client *objstore.Cli
 	}
 	type s3Seg struct {
 		key      string
+		term     uint64
 		startLSN uint64
 		endLSN   uint64
+		modTime  time.Time
 	}
 	var segs []s3Seg
 	for _, o := range objs {
-		if sLSN, eLSN, ok := ParseWALSegmentLSNBounds(o.Key); ok && eLSN > baseLSN {
-			segs = append(segs, s3Seg{key: o.Key, startLSN: sLSN, endLSN: eLSN})
+		if tVal, sLSN, eLSN, ok := ParseWALSegmentMeta(o.Key); ok && eLSN > baseLSN {
+			segs = append(segs, s3Seg{key: o.Key, term: tVal, startLSN: sLSN, endLSN: eLSN, modTime: o.LastModified})
 		}
 	}
 	sort.Slice(segs, func(i, j int) bool {
 		if segs[i].startLSN != segs[j].startLSN {
 			return segs[i].startLSN < segs[j].startLSN
 		}
-		return segs[i].endLSN < segs[j].endLSN
+		if segs[i].endLSN != segs[j].endLSN {
+			return segs[i].endLSN < segs[j].endLSN
+		}
+		if segs[i].term != segs[j].term {
+			return segs[i].term > segs[j].term // Prefer higher term on identical LSN range
+		}
+		return segs[i].modTime.After(segs[j].modTime)
 	})
+	deduped := make([]s3Seg, 0, len(segs))
+	for _, sg := range segs {
+		if len(deduped) > 0 && deduped[len(deduped)-1].startLSN == sg.startLSN && deduped[len(deduped)-1].endLSN == sg.endLSN {
+			continue
+		}
+		deduped = append(deduped, sg)
+	}
+	segs = deduped
 
 	totalReplayed := 0
 	for _, sg := range segs {

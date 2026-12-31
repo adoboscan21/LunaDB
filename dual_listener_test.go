@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -175,4 +176,127 @@ func TestV33_DualListener_LANPureTLSAndUDSMandatoryProxyV2(t *testing.T) {
 	}
 	hello(proxyTLS)
 	_ = proxyTLS.Close()
+}
+
+func TestPreCloud_P1_1_P1_2_ProxySocketBlocksRootAndProtectsNonSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain socket permissions test is Unix-only")
+	}
+	tmpDir := t.TempDir()
+	// P1-2a: listenProxySocket MUST refuse to unlink a non-socket regular file.
+	regFile := filepath.Join(tmpDir, "not_a_socket.txt")
+	if err := os.WriteFile(regFile, []byte("precious"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenProxySocket(regFile); err == nil {
+		t.Fatal("expected listenProxySocket to refuse unlinking regular file")
+	}
+	if data, err := os.ReadFile(regFile); err != nil || string(data) != "precious" {
+		t.Fatalf("regular file was modified/deleted: err=%v data=%q", err, string(data))
+	}
+
+	// P1-2b: listenProxySocket MUST create socket with 0660 mode.
+	sockPath := filepath.Join(tmpDir, "safe_proxy.sock")
+	udsLn, err := listenProxySocket(sockPath)
+	if err != nil {
+		t.Fatalf("listenProxySocket: %v", err)
+	}
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		_ = udsLn.Close()
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0660 {
+		_ = udsLn.Close()
+		t.Fatalf("expected socket mode 0660, got %04o", fi.Mode().Perm())
+	}
+
+	// P1-1: UDS PROXY v2 asserting 127.0.0.1 / ::1 / ::ffff:127.0.0.1 MUST NOT allow root login.
+	p := storage.DefaultPebbleOptions(tmpDir)
+	if err := store.InitEngine(store.EngineOptions{
+		DataDir:           tmpDir,
+		CacheSizeBytes:    p.CacheSizeBytes,
+		MemTableSizeBytes: p.MemTableSizeBytes,
+		MaxOpenFiles:      p.MaxOpenFiles,
+		MinFreeDiskBytes:  0,
+		MemoryProfile:     "low",
+		Role:              store.RolePrimary,
+	}); err != nil {
+		_ = udsLn.Close()
+		t.Fatalf("InitEngine: %v", err)
+	}
+	defer func() { _ = store.CloseEngine() }()
+	cm := store.NewCollectionManager()
+	if err := cm.InitializeFromDisk(); err != nil {
+		_ = udsLn.Close()
+		t.Fatalf("InitializeFromDisk: %v", err)
+	}
+	cfg := config.NewDefaultConfig()
+	cfg.DefaultRootPassword = "TestRootPass!2026"
+	cfg.DefaultAdminPassword = "TestAdminPass!2026"
+	cfg.DisableRemoteRoot = false
+	if err := BootstrapDefaultUsers(cm, cfg); err != nil {
+		_ = udsLn.Close()
+		t.Fatalf("BootstrapDefaultUsers: %v", err)
+	}
+	tm := store.NewTransactionManager(cm)
+	defer tm.StopGC()
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = udsLn.Close()
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, cm, tm, tcpLn)
+	srv.SetTLSAndProxy(&tls.Config{Certificates: []tls.Certificate{selfSignedTestCert(t)}, MinVersion: tls.VersionTLS12}, nil)
+	srv.SetProxySocketListener(udsLn, sockPath)
+	srv.Start()
+	defer func() { _ = srv.Shutdown() }()
+
+	spoofIPs := []string{"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+	for _, ipStr := range spoofIPs {
+		raw, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatalf("dial unix (%s): %v", ipStr, err)
+		}
+		hdr, err := proxyproto.BuildV2Header(false,
+			&net.TCPAddr{IP: net.ParseIP(ipStr), Port: 54321},
+			&net.TCPAddr{IP: net.ParseIP("10.225.0.2"), Port: 5876},
+		)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("BuildV2Header(%s): %v", ipStr, err)
+		}
+		if _, err := raw.Write(hdr); err != nil {
+			_ = raw.Close()
+			t.Fatalf("write hdr(%s): %v", ipStr, err)
+		}
+		tc := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, ServerName: "localhost"})
+		if err := tc.Handshake(); err != nil {
+			_ = tc.Close()
+			t.Fatalf("tls(%s): %v", ipStr, err)
+		}
+		hb, _ := bson.Marshal(protocol.ClientHello{ProtocolVersion: 3, Capabilities: protocol.ServerCapabilitiesV3})
+		if err := protocol.WriteHelloCommand(tc, hb); err != nil {
+			_ = tc.Close()
+			t.Fatal(err)
+		}
+		if st, _, _, err := protocol.ReadResponse(tc); err != nil || st != protocol.StatusOk {
+			_ = tc.Close()
+			t.Fatalf("hello(%s): st=%v err=%v", ipStr, st, err)
+		}
+		if err := protocol.WriteAuthenticateCommand(tc, "root", cfg.DefaultRootPassword); err != nil {
+			_ = tc.Close()
+			t.Fatal(err)
+		}
+		st, msg, _, err := protocol.ReadResponse(tc)
+		_ = tc.Close()
+		if err != nil {
+			t.Fatalf("auth read(%s): %v", ipStr, err)
+		}
+		if st == protocol.StatusOk {
+			t.Fatalf("P1-1 SECURITY FAILURE: root login succeeded over UDS PROXY v2 claiming %s", ipStr)
+		}
+		_ = msg
+	}
 }

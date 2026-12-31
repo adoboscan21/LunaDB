@@ -2,18 +2,23 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 
 	"lunadb/internal/httpapi"
+	"lunadb/internal/protocol"
 )
 
 func TestPhase1_EdgeMGetBSONPassthroughAndRootTokenCache(t *testing.T) {
@@ -153,5 +158,132 @@ func TestPhase1_EdgeMGetBSONPassthroughAndRootTokenCache(t *testing.T) {
 		if rResp.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected HTTP 403 on root bearer attempt %d, got %d", i, rResp.StatusCode)
 		}
+	}
+}
+
+func TestExecReadRetriesOnceOnStaleIdleConn(t *testing.T) {
+	_, certPath, keyPath, stopSrv := startTempLunaServer(t, nil)
+	defer stopSrv()
+	tlsCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var conns atomic.Int32
+	var mgetCalls atomic.Int32
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			connNum := conns.Add(1)
+			go func(conn net.Conn, id int32) {
+				defer conn.Close()
+				for {
+					cmd, rErr := protocol.ReadCommandType(conn)
+					if rErr != nil {
+						return
+					}
+					switch cmd {
+					case protocol.CmdHello:
+						_, _ = protocol.ReadHelloCommand(conn)
+						raw, _ := bson.Marshal(protocol.ServerHello{ProtocolVersion: 3, Role: "primary"})
+						_ = protocol.WriteResponse(conn, protocol.StatusOk, "OK", raw)
+					case protocol.CmdAuthenticate:
+						_, _, _ = protocol.ReadAuthenticateCommand(conn)
+						_ = protocol.WriteResponse(conn, protocol.StatusOk, "OK", nil)
+					case protocol.CmdCollectionItemGetMany:
+						_, _, _ = protocol.ReadCollectionItemGetManyCommand(conn)
+						call := mgetCalls.Add(1)
+						if id == 1 && call == 2 {
+							// Simulate server closing idle pooled connection (e.g. /admin/suspend -> /admin/resume)
+							return
+						}
+						raw, _ := bson.Marshal(bson.D{
+							{Key: "results", Value: bson.A{bson.D{{Key: "_id", Value: "k1"}, {Key: "doc", Value: bson.M{"_id": "k1", "ok": true}}}}},
+							{Key: "missing", Value: bson.A{}},
+						})
+						_ = protocol.WriteResponse(conn, protocol.StatusOk, "OK", raw)
+					default:
+						return
+					}
+				}
+			}(c, connNum)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+	pool, err := httpapi.NewUpstreamPool(httpapi.UpstreamConfig{
+		Host:               host,
+		Port:               port,
+		CACertPath:         certPath,
+		PoolSize:           1,
+		IdleTimeout:        30 * time.Second,
+		DialTimeout:        5 * time.Second,
+		RequestTimeout:     5 * time.Second,
+		AcquireTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewUpstreamPool: %v", err)
+	}
+	defer pool.Close()
+
+	gw, err := httpapi.StartGateway(httpapi.GatewayConfig{
+		ListenAddr: "127.0.0.1:0",
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{tlsCert},
+			MinVersion:   tls.VersionTLS12,
+		},
+		Upstream: httpapi.UpstreamConfig{
+			Host:           host,
+			Port:           port,
+			CACertPath:     certPath,
+			PoolSize:       1,
+			IdleTimeout:    30 * time.Second,
+			DialTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+			AcquireTimeout: 5 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer func() { _ = gw.Close() }()
+
+	hc := newHTTP2TestClient(certPath)
+	baseURL := "https://" + gw.Addr()
+	doMGet := func() int {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/v1/collections/c/mget", bytes.NewReader([]byte(`{"keys":["k1"]}`)))
+		req.SetBasicAuth("admin", "pw")
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := hc.Do(req)
+		if dErr != nil {
+			t.Fatalf("mget request failed: %v", dErr)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if st := doMGet(); st != http.StatusOK {
+		t.Fatalf("first MGET expected 200, got %d", st)
+	}
+	// Second MGET hits the closed idle pooled socket on conn #1 -> MUST transparently retry once on conn #2 -> 200 OK!
+	if st := doMGet(); st != http.StatusOK {
+		t.Fatalf("second MGET after stale idle EOF expected 200 (transparent ExecRead retry), got %d", st)
+	}
+	if conns.Load() < 2 {
+		t.Fatalf("expected >=2 upstream connections after stale-socket retry, got %d", conns.Load())
 	}
 }

@@ -38,6 +38,7 @@ type EngineOptions struct {
 	MemoryProfile       string
 	Role                NodeRole
 	ReplicationEnabled  bool
+	ReplicaWALArchive   bool
 	LeaseRequired       bool
 	WALArchiveDir       string
 	ObjectStore         *objstore.Client
@@ -392,6 +393,7 @@ func InitEngine(opts EngineOptions) error {
 	e.analyticalScanSem.Store(&semCh)
 	e.role.Store(opts.Role)
 	e.replEnabled.Store(opts.ReplicationEnabled || opts.WALArchiveDir != "" || opts.ObjectStore != nil)
+	e.replicaWALArchive.Store(opts.ReplicaWALArchive)
 	e.leaseRequired.Store(opts.LeaseRequired)
 	e.quotaPtr.Store(&RuntimeQuota{})
 	e.rateLastRefill = time.Now()

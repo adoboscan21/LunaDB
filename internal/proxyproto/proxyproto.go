@@ -110,6 +110,12 @@ func (p *proxyConn) Unwrap() net.Conn {
 	return p.Conn
 }
 
+// IsWrapped reports whether conn was wrapped by ReadAndWrap / ReadAndWrapMandatory (originated behind a proxy).
+func IsWrapped(conn net.Conn) bool {
+	_, ok := conn.(*proxyConn)
+	return ok
+}
+
 // ReadAndWrap inspects the peer TCP IP against trusted:
 //   - Untrusted peer (or empty trusted list): returns conn untouched without reading any bytes
 //     (preventing untrusted clients from spoofing source IPs; any PROXY header bytes will fail TLS ClientHello).

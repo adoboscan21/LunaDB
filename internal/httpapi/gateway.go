@@ -1081,6 +1081,18 @@ func (g *Gateway) execUpstream(r *http.Request, pool *UpstreamPool, creds AuthCr
 	return resp, nil
 }
 
+func (g *Gateway) execUpstreamRead(r *http.Request, pool *UpstreamPool, creds AuthCreds, writeFn func(io.Writer) error) (UpstreamResponse, error) {
+	resp, err := pool.ExecRead(r.Context(), creds, writeFn)
+	if err != nil {
+		if errors.Is(err, ErrUpstreamAuthFailed) {
+			g.recordClientAuthOutcome(r, true)
+		}
+		return UpstreamResponse{}, err
+	}
+	g.recordClientAuthOutcome(r, false)
+	return resp, nil
+}
+
 func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErrorJSON(w, http.StatusMethodNotAllowed, "ERR_METHOD", "POST required", false)
@@ -1142,7 +1154,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Op {
 	case "collection_list":
-		resp, err := g.execUpstream(r, pool, creds, protocol.WriteCollectionListCommand)
+		resp, err := g.execUpstreamRead(r, pool, creds, protocol.WriteCollectionListCommand)
 		if err != nil {
 			writeTransportErrHTTP(w, err)
 			return
@@ -1201,7 +1213,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			if mErr != nil {
 				return UpstreamResponse{}, mErr
 			}
-			return g.execUpstream(r, targetPool, creds, func(wr io.Writer) error {
+			return g.execUpstreamRead(r, targetPool, creds, func(wr io.Writer) error {
 				return protocol.WriteCollectionQueryCommand(wr, req.Collection, qBytes)
 			})
 		}
@@ -1244,7 +1256,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else {
-				repResp, repErr := g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+				repResp, repErr := g.execUpstreamRead(r, repPool, creds, func(wr io.Writer) error {
 					return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
 				})
 				if !shouldFallbackReplicaReadToPrimary(repResp, repErr) {
@@ -1296,7 +1308,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 			writeCausalGetResp(resp, src)
 			return
 		}
-		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+		resp, err := g.execUpstreamRead(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetCommand(wr, req.Collection, req.Key)
 		})
 		if err != nil {
@@ -1549,7 +1561,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true, "index": created})
 
 	case "index_list":
-		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+		resp, err := g.execUpstreamRead(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionIndexListCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -1617,7 +1629,7 @@ func (g *Gateway) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeResponseEncoded(w, r, http.StatusOK, map[string]any{"ok": true})
 
 	case "schema_get":
-		resp, err := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+		resp, err := g.execUpstreamRead(r, pool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionSchemaGetCommand(wr, req.Collection)
 		})
 		if err != nil {
@@ -1871,7 +1883,7 @@ func (g *Gateway) executeMGetOverUpstream(
 		if mErr != nil {
 			return UpstreamResponse{}, mErr
 		}
-		qResp, qErr := g.execUpstream(r, targetPool, creds, func(wr io.Writer) error {
+		qResp, qErr := g.execUpstreamRead(r, targetPool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionQueryCommand(wr, collection, qBytes)
 		})
 		if qErr != nil || qResp.Status != protocol.StatusOk {
@@ -1916,7 +1928,7 @@ func (g *Gateway) executeMGetOverUpstream(
 		if minLSN > 0 {
 			repResp, repErr = execCausalMGet(repPool)
 		} else {
-			repResp, repErr = g.execUpstream(r, repPool, creds, func(wr io.Writer) error {
+			repResp, repErr = g.execUpstreamRead(r, repPool, creds, func(wr io.Writer) error {
 				return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
 			})
 		}
@@ -1943,7 +1955,7 @@ func (g *Gateway) executeMGetOverUpstream(
 	if minLSN > 0 {
 		resp, err = execCausalMGet(primPool)
 	} else {
-		resp, err = g.execUpstream(r, primPool, creds, func(wr io.Writer) error {
+		resp, err = g.execUpstreamRead(r, primPool, creds, func(wr io.Writer) error {
 			return protocol.WriteCollectionItemGetManyCommand(wr, collection, keys)
 		})
 	}
@@ -2129,7 +2141,7 @@ func (g *Gateway) handleCollectionRollupsREST(w http.ResponseWriter, r *http.Req
 		}
 		switch r.Method {
 		case http.MethodGet:
-			resp, execErr := g.execUpstream(r, pool, creds, func(wr io.Writer) error {
+			resp, execErr := g.execUpstreamRead(r, pool, creds, func(wr io.Writer) error {
 				return protocol.WriteRollupListCommand(wr, colName)
 			})
 			if execErr != nil {
